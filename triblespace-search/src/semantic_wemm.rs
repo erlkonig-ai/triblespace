@@ -586,9 +586,9 @@ impl<E: BlobEncoding> WemmIndex<E> {
         View<[f32]>: TryFromBlob<E>,
         <View<[f32]> as TryFromBlob<E>>::Error: fmt::Display + Send + Sync + 'static,
     {
-        match classify(encoded) {
-            Some(Input::Text(text)) => self.reconstructed_cosines(index, &text),
-            Some(Input::Image(bytes)) => self.reconstructed_cosines_image(index, bytes),
+        match content_input(encoded) {
+            Some(ContentInput::Text(text)) => self.reconstructed_cosines(index, &text),
+            Some(ContentInput::Image(bytes)) => self.reconstructed_cosines_image(index, bytes),
             None => Err(fatal("WeMM reads no text or image in this content")),
         }
     }
@@ -703,9 +703,9 @@ where
             let mut texts = Vec::new();
             for raw in values.iter_ordered() {
                 let bytes = content_bytes(reader, Inline::new(*raw))?;
-                match classify(bytes.as_ref()) {
-                    Some(Input::Text(text)) => texts.push((*raw, text.into_owned())),
-                    Some(Input::Image(image)) => rows.extend(
+                match content_input(bytes.as_ref()) {
+                    Some(ContentInput::Text(text)) => texts.push((*raw, text.into_owned())),
+                    Some(ContentInput::Image(image)) => rows.extend(
                         runtime
                             .encode_image(image)?
                             .into_iter()
@@ -780,17 +780,25 @@ fn content_bytes<R: BlobStoreGet>(
     })
 }
 
-enum Input<'a> {
+/// What a WeMM index reads in content bytes ([`content_input`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ContentInput<'a> {
+    /// The text it embeds: UTF-8 as it is, an HTML page's text, or a PDF's
+    /// text layer.
     Text(Cow<'a, str>),
+    /// A PNG or JPEG, embedded whole.
     Image(&'a [u8]),
 }
+
 /// What this mapping reads in content bytes, decided by the bytes alone: a
 /// PNG/JPEG whole, or the text of UTF-8 (an HTML page without its markup) or
 /// of a PDF's text layer. `None` is everything else: binary, blank, a PDF
-/// without a text layer.
-fn classify(bytes: &[u8]) -> Option<Input<'_>> {
+/// without a text layer. Public so that a content query
+/// ([`WemmRuntime::embed_content`]) reads content by the same function as
+/// the index's derivation.
+pub fn content_input(bytes: &[u8]) -> Option<ContentInput<'_>> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff") {
-        return Some(Input::Image(bytes));
+        return Some(ContentInput::Image(bytes));
     }
     let text = if bytes.starts_with(b"%PDF") {
         Cow::Owned(pdf_text(bytes))
@@ -810,7 +818,7 @@ fn classify(bytes: &[u8]) -> Option<Input<'_>> {
             Cow::Borrowed(text)
         }
     };
-    (!text.trim().is_empty()).then_some(Input::Text(text))
+    (!text.trim().is_empty()).then_some(ContentInput::Text(text))
 }
 
 /// The first `cap` windows of `text`, in order. Each is the longest run of
@@ -1183,7 +1191,7 @@ impl WemmRuntime {
     {
         #[cfg(feature = "semantic-wemm-cuda")]
         {
-            if !matches!(classify(encoded), Some(Input::Image(_))) {
+            if !matches!(content_input(encoded), Some(ContentInput::Image(_))) {
                 return Err(fatal("image query is not PNG/JPEG"));
             }
             self.forwards += 1;
@@ -1199,6 +1207,67 @@ impl WemmRuntime {
         #[cfg(not(feature = "semantic-wemm-cuda"))]
         {
             let _ = (index, encoded);
+            Err(fatal("native WeMM CUDA runtime is not compiled"))
+        }
+    }
+
+    /// A content query's embedding, read back to the host as f32 from the
+    /// model's BF16 output, for a process that scores on the CPU
+    /// (`NvFp4CosineIndex::reconstructed_cosines`). The content is read by
+    /// [`content_input`], as derivation reads it, and embedded by the forward
+    /// [`WemmIndex::reconstructed_cosines_content`] prepares on the device:
+    /// an image whole, the read text as one query (it must fit the text
+    /// limit; windows are a derivation's, not a query's). `Ok(Err(reason))`
+    /// when the content itself has none: nothing read in it, a text over the
+    /// limit, an image the fixed preparation cannot decode. Nothing is
+    /// encoded, published or cached.
+    pub fn embed_content(
+        &mut self,
+        encoded: &[u8],
+    ) -> Result<Result<Vec<f32>, String>, CollectionOperationError> {
+        #[cfg(feature = "semantic-wemm-cuda")]
+        {
+            use mary::models::qwen3_5::image_prepare::DecodedRgba;
+            let embedding = match content_input(encoded) {
+                None => return Ok(Err("WeMM reads no text or image in this content".into())),
+                Some(ContentInput::Text(text)) => {
+                    if let Err(error) = self.codec.text(&text) {
+                        return Ok(Err(format!("WeMM text preparation: {error}")));
+                    }
+                    self.forwards += 1;
+                    self.native.embed_text(&text).map_err(fatal)?
+                }
+                Some(ContentInput::Image(image)) => {
+                    if let Err(error) = DecodedRgba::decode(image) {
+                        return Ok(Err(format!("WeMM image codec: {error}")));
+                    }
+                    self.forwards += 1;
+                    self.native.embed_image(image, None).map_err(fatal)?
+                }
+            };
+            let bytes = embedding.meta.shape().as_slice().iter().product::<usize>() * 2;
+            let read = embedding
+                .client
+                .read_one(embedding.handle.clone())
+                .map_err(|e| fatal(format!("WeMM content query readback: {e:?}")))?;
+            let read: &[u8] = &read;
+            let read = read
+                .get(..bytes)
+                .ok_or_else(|| fatal("WeMM content query readback is shorter than its tensor"))?;
+            if read.len() != DIMENSION * 2 {
+                return Err(fatal(format!(
+                    "a WeMM content query embedding of {} bytes, not {DIMENSION} BF16 values",
+                    read.len()
+                )));
+            }
+            return Ok(Ok(read
+                .chunks_exact(2)
+                .map(|bf16| f32::from_bits(u32::from(u16::from_le_bytes([bf16[0], bf16[1]])) << 16))
+                .collect()));
+        }
+        #[cfg(not(feature = "semantic-wemm-cuda"))]
+        {
+            let _ = encoded;
             Err(fatal("native WeMM CUDA runtime is not compiled"))
         }
     }
@@ -2049,9 +2118,9 @@ mod tests {
     }
 
     fn text(bytes: &[u8]) -> Option<String> {
-        match classify(bytes)? {
-            Input::Text(text) => Some(text.into_owned()),
-            Input::Image(_) => None,
+        match content_input(bytes)? {
+            ContentInput::Text(text) => Some(text.into_owned()),
+            ContentInput::Image(_) => None,
         }
     }
 
@@ -2109,7 +2178,7 @@ mod tests {
             b"  \n",
             b"%PDF-1.7 without a text layer",
         ] {
-            assert!(classify(input).is_none(), "{input:?}");
+            assert!(content_input(input).is_none(), "{input:?}");
         }
         for note in [
             "BM25 ranks documents",
@@ -2119,10 +2188,13 @@ mod tests {
             assert_eq!(text(note.as_bytes()).as_deref(), Some(note));
         }
         assert!(matches!(
-            classify(b"\x89PNG\r\n\x1a\n"),
-            Some(Input::Image(_))
+            content_input(b"\x89PNG\r\n\x1a\n"),
+            Some(ContentInput::Image(_))
         ));
-        assert!(matches!(classify(b"\xff\xd8\xff"), Some(Input::Image(_))));
+        assert!(matches!(
+            content_input(b"\xff\xd8\xff"),
+            Some(ContentInput::Image(_))
+        ));
         let long = "exact raw text ".repeat(10_000);
         assert_eq!(
             text(long.as_bytes()),
@@ -2139,6 +2211,49 @@ mod tests {
                 && layer.contains("Berths are narrow."),
             "{layer:?}"
         );
+    }
+
+    /// A content query reads content by the public [`content_input`], the
+    /// same function the derivation reads it by: text as it is (borrowed,
+    /// never cut), an HTML page's text, a PDF's text layer, an image whole
+    /// (the same bytes, not a copy), and nothing for bytes it reads nothing
+    /// in, which [`WemmRuntime::embed_content`] refuses.
+    #[test]
+    fn a_content_query_reads_content_as_the_index_does() {
+        let note = "Quarterly tax receipts\nfiled in March.";
+        assert_eq!(
+            content_input(note.as_bytes()),
+            Some(ContentInput::Text(Cow::Borrowed(note)))
+        );
+        assert!(matches!(
+            content_input(note.as_bytes()),
+            Some(ContentInput::Text(Cow::Borrowed(_)))
+        ));
+        let html = "<!doctype html><html><head><style>p{}</style></head><body><p>Night &amp; day</p><script>x()</script></body></html>";
+        assert_eq!(
+            content_input(html.as_bytes()),
+            Some(ContentInput::Text(Cow::Owned(strip_html(html))))
+        );
+        let read = strip_html(html);
+        assert!(
+            read.contains("Night & day") && !read.contains("x()") && !read.contains('<'),
+            "{read:?}"
+        );
+        let pdf = pdf(&["The night train leaves at nine.", "Berths are narrow."]);
+        assert_eq!(
+            content_input(&pdf),
+            Some(ContentInput::Text(Cow::Owned(pdf_text(&pdf))))
+        );
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        let Some(ContentInput::Image(image)) = content_input(&png) else {
+            panic!("a PNG is an image");
+        };
+        assert!(
+            std::ptr::eq(image, png.as_slice()),
+            "an image is read whole"
+        );
+        assert_eq!(content_input(b"\0\x01binary"), None);
     }
 
     /// The live models collection on sky (TRIBLESPACE_COLLECTION_MODELS).
@@ -2338,7 +2453,7 @@ mod tests {
             text(page.as_bytes()).as_deref(),
             Some("Hydra Two robot heads & a desk.")
         );
-        assert!(classify(b"<html><body><script>only();</script></body></html>").is_none());
+        assert!(content_input(b"<html><body><script>only();</script></body></html>").is_none());
         let markup = "<p>a paragraph that is not a whole page</p>";
         assert_eq!(text(markup.as_bytes()).as_deref(), Some(markup));
     }
@@ -2492,10 +2607,10 @@ mod tests {
             let bytes = std::fs::read(path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy();
             let started = std::time::Instant::now();
-            let input = classify(&bytes);
+            let input = content_input(&bytes);
             let classify_s = started.elapsed().as_secs_f64();
             let (kind, text_len, report) = match &input {
-                Some(Input::Text(text)) => {
+                Some(ContentInput::Text(text)) => {
                     let mut report = String::new();
                     let mut first: Option<Vec<&str>> = None;
                     for (variant, total) in cuts.iter().zip(&mut totals) {
@@ -2512,7 +2627,7 @@ mod tests {
                     windows_total += n;
                     ("text", text.len(), format!(" windows={n}{report}"))
                 }
-                Some(Input::Image(_)) => ("image", 0, String::new()),
+                Some(ContentInput::Image(_)) => ("image", 0, String::new()),
                 None => ("none", 0, String::new()),
             };
             eprintln!(
@@ -2550,7 +2665,7 @@ mod tests {
         let mut texts = Vec::new();
         for path in &paths {
             let bytes = std::fs::read(path).unwrap();
-            if let Some(Input::Text(text)) = classify(&bytes) {
+            if let Some(ContentInput::Text(text)) = content_input(&bytes) {
                 let raw = *blake3::hash(&bytes).as_bytes();
                 texts.push((raw, text.into_owned()));
             }
@@ -2856,6 +2971,45 @@ mod tests {
             assert_eq!(result.len(), cosines.len());
             for handle in &handles {
                 assert_eq!(result.cosine(handle), cosines.cosine(handle));
+            }
+        }
+
+        // A content query embedded to the host and scored on the CPU, as the
+        // resident maintainer answers it, ranks as the device-prepared
+        // content query does; content with no query embedding is refused.
+        for ((name, bytes, _), handle) in items.iter().zip(&handles) {
+            let embedded = runtime.lock().unwrap().embed_content(bytes).unwrap();
+            let device = with_wemm_runtime(Arc::clone(&runtime), || {
+                mapping.reconstructed_cosines_content(&index, bytes)
+            })
+            .unwrap();
+            match (embedded, device) {
+                (Ok(vector), Ok(device)) => {
+                    assert_eq!(vector.len(), DIMENSION);
+                    let host = index.reconstructed_cosines(&vector).unwrap();
+                    assert_eq!(host.len(), device.len(), "{name}");
+                    for other in &handles {
+                        match (host.cosine(other), device.cosine(other)) {
+                            (Some(a), Some(b)) => {
+                                assert!((a - b).abs() < 1e-3, "{name}: {a} vs {b}")
+                            }
+                            (a, b) => assert_eq!(a.is_some(), b.is_some(), "{name}"),
+                        }
+                    }
+                    eprintln!("content query {name} self cosine {:?}", host.cosine(handle));
+                }
+                (Err(reason), Err(_)) => {
+                    assert!(
+                        !matches!(*name, "short" | "png"),
+                        "{name} refused: {reason}"
+                    );
+                    eprintln!("content query {name} refused: {reason}");
+                }
+                (embedded, device) => panic!(
+                    "{name}: host {:?} device {:?}",
+                    embedded.map(|v| v.len()),
+                    device.map(|d| d.len())
+                ),
             }
         }
     }
