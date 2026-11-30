@@ -43,20 +43,20 @@ use crate::blob::encodings::succinctarchive::{
     Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
 };
 use crate::id::Id;
-use crate::inline::encodings::hash::Handle;
 use crate::inline::InlineEncoding;
+use crate::inline::encodings::hash::Handle;
 use crate::metadata::MetaDescribe;
 use crate::repo::async_store::AsyncBlobStoreAcquire;
 use crate::repo::{Store, StoreRead};
 use crate::trible::TribleSet;
 
-use super::api::{load_collection_descriptor, CollectionStoreExt};
+use super::Collection;
+use super::api::{CollectionStoreExt, load_collection_descriptor};
 use super::encoding::{CollectionAttachment, CollectionDerivation};
 use super::exact_derived::CollectionRealizationError;
 use super::latest::LatestBlob;
 use super::lww_register::LwwRegisterBlob;
-use super::Collection;
-use super::{descriptor, CollectionHandle};
+use super::{CollectionHandle, descriptor};
 
 /// One collection derived, directly or through other derived collections,
 /// from the source asked about.
@@ -158,27 +158,51 @@ pub fn attached_to<S>(
 where
     S: StoreRead,
 {
-    let mut pending: BTreeMap<CollectionHandle, Attached> = BTreeMap::new();
+    attached_to_parents(snapshot, [parent])
+}
+
+/// Find attachments for several parents in one collection listing.
+///
+/// Repeated parents are treated as one parent. Results are grouped in parent
+/// handle order, with the same sibling ordering as [`attached_to`] within each
+/// group. An empty parent set does not read the collection listing.
+pub fn attached_to_parents<S>(
+    snapshot: &S,
+    parents: impl IntoIterator<Item = CollectionHandle>,
+) -> Result<Vec<Attached>, S::RecordsError>
+where
+    S: StoreRead,
+{
+    let parents: BTreeSet<_> = parents.into_iter().collect();
+    if parents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_parent: BTreeMap<_, BTreeMap<_, Attached>> = BTreeMap::new();
     for collection in snapshot.collections()? {
         let Ok(facts) = snapshot.get::<TribleSet, _>(collection) else {
             continue;
         };
-        let (Ok(named), Ok(representation), Ok(algorithm), Ok(siblings)) = (
-            descriptor::parents(&facts),
+        let Ok(named) = descriptor::parents(&facts) else {
+            continue;
+        };
+        let [parent] = named.as_slice() else {
+            continue;
+        };
+        if !parents.contains(parent) {
+            continue;
+        }
+        let (Ok(representation), Ok(algorithm), Ok(siblings)) = (
             descriptor::representation(&facts),
             descriptor::mapping_algorithm(&facts),
             descriptor::reads_attached(&facts),
         ) else {
             continue;
         };
-        if named.as_slice() != [parent] {
-            continue;
-        }
-        pending.insert(
+        by_parent.entry(*parent).or_default().insert(
             collection,
             Attached {
                 handle: collection,
-                parent,
+                parent: *parent,
                 representation,
                 algorithm,
                 siblings,
@@ -186,6 +210,16 @@ where
         );
     }
     let mut ordered = Vec::new();
+    for mut pending in by_parent.into_values() {
+        order_attachments(&mut pending, &mut ordered);
+    }
+    Ok(ordered)
+}
+
+fn order_attachments(
+    pending: &mut BTreeMap<CollectionHandle, Attached>,
+    ordered: &mut Vec<Attached>,
+) {
     while !pending.is_empty() {
         let ready: Vec<CollectionHandle> = pending
             .values()
@@ -210,7 +244,6 @@ where
             );
         }
     }
-    Ok(ordered)
 }
 
 /// How far to take a derived or attached collection.

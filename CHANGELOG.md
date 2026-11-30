@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `attached_to_parents` discovers attachments for multiple parents in one
+  collection scan and preserves the existing sibling order within each parent.
 - Collection views now use `snapshot.collection(target)?.view()?` or
   `snapshot.attached(target)?.view()?`. Check the attached selection's
   `residual()` for unread foundations. Acquiring readers use

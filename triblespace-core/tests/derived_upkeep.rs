@@ -11,10 +11,10 @@ use triblespace_core::blob::encodings::succinctarchive::{
 };
 use triblespace_core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
 use triblespace_core::collection::{
-    attached_to, ensure_downstream, maintain_downstream, AdmissionPolicy, Attached, Collection,
-    CollectionPolicy, CollectionRead, CollectionRealizationError, CollectionRecord,
-    CollectionSnapshotExt, CollectionStoreExt, CoreRealizer, Derived, RealizeDerived, Realized,
-    Upkeep, MERGE_FAN_IN,
+    AdmissionPolicy, Attached, Collection, CollectionPolicy, CollectionRead,
+    CollectionRealizationError, CollectionRecord, CollectionSnapshotExt, CollectionStoreExt,
+    CoreRealizer, Derived, MERGE_FAN_IN, RealizeDerived, Realized, Upkeep, attached_to,
+    attached_to_parents, ensure_downstream, maintain_downstream,
 };
 use triblespace_core::metadata;
 use triblespace_core::prelude::entity;
@@ -105,6 +105,46 @@ fn attached_collections_are_found_from_their_descriptors_siblings_first() {
         ]
     );
     assert!(attached_to(&snapshot, other.handle()).unwrap().is_empty());
+}
+
+#[test]
+fn bulk_attachment_discovery_matches_single_parent_order() {
+    let owner = key(1);
+    let mut store = MemoryRepo::for_host(owner.verifying_key());
+    let first = pair(&mut store, "first parent", &owner);
+    let second = pair(&mut store, "second parent", &owner);
+    let excluded = pair(&mut store, "excluded parent", &owner);
+    let empty = pair(&mut store, "unmapped parent", &owner);
+    for pair in [&first, &second, &excluded, &empty] {
+        store
+            .commit(pair.source, &owner, fragment("member"))
+            .unwrap();
+    }
+    for pair in [&first, &second, &excluded] {
+        seed(&mut store, pair, &owner);
+    }
+    let extra = store
+        .attach(second.source, genid_attribute_values(metadata::name.id()))
+        .unwrap();
+    block_on(store.ensure_attached(extra, &owner)).unwrap();
+
+    let snapshot = store.snapshot().unwrap();
+    let mut parents = [first.source.handle(), second.source.handle()];
+    parents.sort_unstable();
+    let expected: Vec<_> = parents
+        .into_iter()
+        .flat_map(|parent| attached_to(&snapshot, parent).unwrap())
+        .collect();
+    assert_eq!(expected.len(), 5);
+    assert_eq!(
+        attached_to_parents(
+            &snapshot,
+            [parents[1], empty.source.handle(), parents[0], parents[1]]
+        )
+        .unwrap(),
+        expected
+    );
+    assert!(attached_to_parents(&snapshot, []).unwrap().is_empty());
 }
 
 #[test]
@@ -359,7 +399,7 @@ fn a_descriptor_naming_another_mapping_is_left_to_whoever_registered_it() {
     impl MapMapping for OtherWay {
         type Target = SuccinctArchiveBlob;
         fn fragment(&self) -> Fragment {
-            use triblespace_core::collection::{mapping_algorithm, KIND_COLLECTION_MAPPING};
+            use triblespace_core::collection::{KIND_COLLECTION_MAPPING, mapping_algorithm};
             let algorithm = triblespace_core::id::rngid();
             entity! {
                 metadata::tag: KIND_COLLECTION_MAPPING,
