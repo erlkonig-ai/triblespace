@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `attached_to_parents` discovers attachments for multiple parents in one
+  collection scan and preserves the existing sibling order within each parent.
+
 - `CollectionRealizationError::Resolution` keeps the failure that caused it.
   It is now `Resolution { reason, source }`, and `Error::source` returns that
   cause when there is one, so a caller can classify it by type: a descriptor
