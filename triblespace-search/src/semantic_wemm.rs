@@ -972,6 +972,24 @@ fn cut_all<'t>(
     cuts
 }
 
+/// Lossless wire packing, not host tensor arithmetic.
+#[cfg(any(feature = "semantic-wemm-cuda", test))]
+fn cached_bf16_bytes(values: &[f32]) -> Result<Vec<u8>, CollectionOperationError> {
+    if values.len() != 4096
+        || values
+            .iter()
+            .any(|v| !v.is_finite() || v.to_bits() & 0xffff != 0)
+    {
+        return Err(fatal(
+            "cached WeMM embedding must contain 4096 exact finite BF16 values",
+        ));
+    }
+    Ok(values
+        .iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect())
+}
+
 /// An owned selected native session, never an ambient model loader. Without
 /// `semantic-wemm-cuda` this type has no public constructor; descriptors and
 /// joins still work and nonempty compute explicitly reports unavailable.
@@ -1142,6 +1160,39 @@ impl WemmRuntime {
         #[cfg(not(feature = "semantic-wemm-cuda"))]
         {
             let _ = bytes;
+            Err(fatal("native WeMM CUDA runtime is not compiled"))
+        }
+    }
+
+    /// Score a previously returned embedding on this runtime's own CUDA
+    /// device. Embedding answers contain exact BF16 values widened to f32;
+    /// reject anything else rather than rounding and changing the query.
+    /// Only byte packing happens on the host. Normalization, rotation and
+    /// reconstructed dot products execute through the existing device scorer.
+    pub fn score_embedding<E>(
+        &mut self,
+        index: &NvFp4CosineIndex<E>,
+        embedding: &[f32],
+    ) -> Result<ReconstructedCosines, CollectionOperationError>
+    where
+        E: BlobEncoding,
+        View<[f32]>: TryFromBlob<E>,
+        <View<[f32]> as TryFromBlob<E>>::Error: fmt::Display + Send + Sync + 'static,
+    {
+        #[cfg(feature = "semantic-wemm-cuda")]
+        {
+            let bytes = cached_bf16_bytes(embedding)?;
+            let query = self
+                .scorer
+                .prepare_bf16_bytes(&bytes)
+                .map_err(|e| fatal(e.to_string()))?;
+            index
+                .reconstructed_cosines_cuda_4096(&self.scorer, &query)
+                .map_err(|e| fatal(e.to_string()))
+        }
+        #[cfg(not(feature = "semantic-wemm-cuda"))]
+        {
+            let _ = (index, embedding);
             Err(fatal("native WeMM CUDA runtime is not compiled"))
         }
     }
@@ -1410,6 +1461,20 @@ mod tests {
             store,
             Fragment::from(TribleSet::try_from_blob(blob).unwrap()),
         )
+    }
+
+    #[test]
+    fn cached_embeddings_are_lossless_bf16_only() {
+        let mut values = vec![0.0; 4096];
+        values[0] = 1.0;
+        values[1] = -2.0;
+        let bytes = cached_bf16_bytes(&values).unwrap();
+        assert_eq!(&bytes[..4], &[0x80, 0x3f, 0, 0xc0]);
+        for value in [f32::NAN, f32::INFINITY, 0.1] {
+            values[0] = value;
+            assert!(cached_bf16_bytes(&values).is_err());
+        }
+        assert!(cached_bf16_bytes(&[1.0; 4095]).is_err());
     }
 
     #[test]

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Reconstruct checked full keyed cosine tables from remote scores, and score cached
+  WeMM BF16 embeddings on the bound runtime's existing CUDA device.
+
 - `attached_to_parents` discovers attachments for multiple parents in one
   collection scan and preserves the existing sibling order within each parent.
 - Collection views now use `snapshot.collection(target)?.view()?` or

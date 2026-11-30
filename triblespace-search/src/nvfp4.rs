@@ -1465,6 +1465,30 @@ pub struct ReconstructedCosines {
 }
 
 impl ReconstructedCosines {
+    /// Reconstruct a full keyed score table received from another executor.
+    /// Reject malformed arithmetic; repeated keys retain their maximum just
+    /// as a local reconstruction scan does. No ranking or truncation occurs.
+    pub fn from_scores(
+        scores: impl IntoIterator<Item = ([u8; HANDLE_LEN], f64)>,
+    ) -> Result<Self, NvFp4Error> {
+        let mut scores: Vec<_> = scores.into_iter().collect();
+        if scores
+            .iter()
+            .any(|(_, score)| !score.is_finite() || !(-1.0..=1.0).contains(score))
+        {
+            return Err(NvFp4Error::new(
+                "reconstructed cosine must be finite and within [-1,1]",
+            ));
+        }
+        keep_maximum_per_key(&mut scores);
+        Ok(Self { scores })
+    }
+
+    /// Every key and its score, in strictly ascending key order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = ([u8; HANDLE_LEN], f64)> + '_ {
+        self.scores.iter().copied()
+    }
+
     /// Bind `variable` once to every row key whose reconstruction cosine
     /// (the best over its rows) is at least `floor`. A NaN floor admits
     /// nothing.
@@ -1659,6 +1683,32 @@ mod tests {
 
     fn row(handle: u8, values: &[f32]) -> StoredRow {
         StoredRow::quantize([handle; HANDLE_LEN], values, values.len()).unwrap()
+    }
+
+    #[test]
+    fn keyed_scores_roundtrip_and_validate() {
+        let original = index(
+            &[&member([row(1, &[1.0; 256]), row(2, &[-1.0; 256])], 256)],
+            256,
+        )
+        .reconstructed_cosines(&[1.0; 256])
+        .unwrap();
+        let rebuilt = ReconstructedCosines::from_scores(original.iter()).unwrap();
+        assert_eq!(original.scores, rebuilt.scores);
+        let maximum =
+            ReconstructedCosines::from_scores([([2; 32], -0.5), ([1; 32], 0.1), ([2; 32], 0.75)])
+                .unwrap();
+        assert_eq!(maximum.scores, vec![([1; 32], 0.1), ([2; 32], 0.75)]);
+        assert!(ReconstructedCosines::from_scores([]).unwrap().is_empty());
+        for value in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.00001,
+            -1.00001,
+        ] {
+            assert!(ReconstructedCosines::from_scores([([1; 32], value)]).is_err());
+        }
     }
 
     #[test]
