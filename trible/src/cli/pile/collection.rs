@@ -42,12 +42,12 @@ use triblespace_core::blob::TryFromBlob;
 use triblespace_core::collection::records::{
     CollectionHandle, CollectionRecord, KIND_COLLECTION_DESCRIPTOR,
 };
-use triblespace_core::collection::CollectionRead;
 use triblespace_core::collection::{
     descriptor, grant_collection_read, grant_collection_write, succinctarchive_union,
     AdmissionPolicy, Collection, CollectionEncoding, CollectionPolicy, CollectionRecordSelector,
     CollectionSnapshotExt, CollectionStoreExt, TryFromCover,
 };
+use triblespace_core::collection::{CollectionRead, HeldRead, HeldStore};
 use triblespace_core::id::Id;
 use triblespace_core::inline::encodings::genid::GenId;
 use triblespace_core::inline::encodings::hash::{Blake3, Handle, Hash};
@@ -56,7 +56,7 @@ use triblespace_core::metadata::{self, MetaDescribe};
 use triblespace_core::prelude::{exists, find, pattern, TriblePattern};
 use triblespace_core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace_core::repo::pile::{Pile, PileSnapshot};
-use triblespace_core::repo::{BlobStoreGet, BlobStoreMeta, SnapshotSource, Store};
+use triblespace_core::repo::{BlobStoreGet, BlobStoreList, BlobStoreMeta, SnapshotSource, Store};
 use triblespace_core::trible::Fragment;
 use triblespace_core::trible::TribleSet;
 
@@ -121,6 +121,16 @@ pub enum Command {
         /// Print handles and policy roots in full.
         #[arg(long)]
         long: bool,
+        /// Sum locally held payload bytes once per collection. Shared blobs
+        /// count in each collection that holds them. Reads local reachable
+        /// payloads to build native held inventories; never fetches or writes.
+        /// Excludes pile framing, local MERGE and MAP index results.
+        #[arg(long)]
+        bytes: bool,
+        /// Limit --bytes to this exact handle or unambiguous collection name.
+        /// Repeat to inspect several collections in one frozen pile prefix.
+        #[arg(long = "collection", requires = "bytes")]
+        collections: Vec<String>,
     },
     /// Prove a collection holds everything its earlier generations do.
     ///
@@ -487,7 +497,9 @@ pub fn run(cmd: Command) -> Result<()> {
             named,
             metadata,
             long,
-        } => run_list(path, named, metadata, long),
+            bytes,
+            collections,
+        } => run_list(path, named, metadata, long, bytes, collections),
         Command::Adopted {
             pile,
             collection,
@@ -1306,13 +1318,133 @@ fn format_timestamp(millis: u64) -> String {
     DateTime::<Utc>::from(dt).to_rfc3339()
 }
 
-fn run_list(path: PathBuf, named_only: bool, metadata: bool, long: bool) -> Result<()> {
-    let mut pile = open_refreshed(&path)?;
+/// A disposable sum over one frozen native held inventory, not another
+/// membership catalogue. Unknown inventory is never reported as zero.
+fn held_byte_columns(snapshot: &PileSnapshot, root: CollectionHandle) -> Result<Vec<String>> {
+    let (bytes, blobs) = match snapshot.held(root) {
+        None => ("unknown".to_owned(), "unknown".to_owned()),
+        Some(held) => {
+            let count = held.len();
+            let mut bytes = 0u64;
+            for raw in held.into_iter_ordered() {
+                let handle =
+                    Inline::<Handle<triblespace_core::blob::encodings::UnknownBlob>>::new(raw);
+                let info = snapshot
+                    .blob_info(handle)
+                    .map_err(|e| anyhow!("held blob length: {e:?}"))?
+                    .ok_or_else(|| {
+                        anyhow!("held blob absent from frozen index: {}", hex::encode(raw))
+                    })?;
+                bytes = bytes
+                    .checked_add(info.length)
+                    .ok_or_else(|| anyhow!("held byte total overflow"))?;
+            }
+            (bytes.to_string(), count.to_string())
+        }
+    };
+    // Ephemeral deduplication of direct references only. Absent children cannot
+    // be discovered by the conservative resident-word traversal, so this is
+    // deliberately not a count of all missing transitive content.
+    let selectors = BTreeSet::from([CollectionRecordSelector::Foundations(root)]);
+    let mut direct = BTreeSet::from([root.raw]);
+    for record in snapshot
+        .select_records(&selectors)
+        .map_err(|e| anyhow!("direct foundation references: {e:?}"))?
+    {
+        direct.extend(record.blob_references().into_iter().map(|h| h.raw));
+    }
+    let mut absent = 0usize;
+    for raw in direct {
+        let handle = Inline::<Handle<triblespace_core::blob::encodings::UnknownBlob>>::new(raw);
+        if snapshot
+            .blob_info(handle)
+            .map_err(|e| anyhow!("direct blob length: {e:?}"))?
+            .is_none()
+        {
+            absent += 1;
+        }
+    }
+    Ok(vec![bytes, blobs, absent.to_string()])
+}
+
+fn run_list(
+    path: PathBuf,
+    named_only: bool,
+    metadata: bool,
+    long: bool,
+    bytes: bool,
+    collections: Vec<String>,
+) -> Result<()> {
+    // Ordinary listing retains its existing open and cost. Byte accounting is
+    // opt-in and cannot append even accidentally. Take the same shared file
+    // lock as native replay just long enough to capture an append boundary;
+    // release it before replay/traversal. An incomplete external write is
+    // still refused by open_prefix, never silently truncated.
+    let prefix = if bytes {
+        let file = std::fs::File::open(&path)?;
+        file.lock_shared()?;
+        let length = file.metadata()?.len();
+        file.unlock()?;
+        Some(length)
+    } else {
+        None
+    };
+    let mut pile = if let Some(prefix) = prefix {
+        Pile::open_prefix(&path, prefix).map_err(|e| anyhow!("read-only pile prefix: {e:?}"))?
+    } else {
+        open_refreshed(&path)?
+    };
     let res = (|| -> Result<()> {
-        let snapshot = pile
+        let mut snapshot = pile
             .snapshot()
             .map_err(|e| anyhow!("pile snapshot: {e:?}"))?;
-        let rows = enumerate(&snapshot)?;
+        let mut rows = enumerate(&snapshot)?;
+        if !collections.is_empty() {
+            let selected = collections
+                .iter()
+                .map(|reference| resolve(&rows, reference))
+                .collect::<Result<BTreeSet<_>>>()?;
+            rows.retain(|row| selected.contains(&row.handle));
+            for handle in selected {
+                if !rows.iter().any(|row| row.handle == handle) {
+                    rows.push(Enumerated {
+                        handle,
+                        refs: Refs::default(),
+                        fields: Fields::load(&snapshot, handle),
+                    });
+                }
+            }
+            rows.sort_by_key(sort_key);
+        }
+        if bytes {
+            // One displayed set owns both traversal and summation. Hidden
+            // derivations must not cause work for --named --bytes either.
+            if named_only {
+                rows.retain(|row| matches!(anchor(&row.fields), Anchor::Root(_)));
+            }
+            pile.track_held(rows.iter().map(|row| row.handle));
+            // Same immutable file prefix; these observations only publish the
+            // in-memory inventory built by the existing native driver.
+            pile.snapshot()
+                .map_err(|e| anyhow!("held observation: {e:?}"))?;
+            let mut work = pile
+                .drive_held()
+                .ok_or_else(|| anyhow!("held driver unavailable"))?;
+            if !work.run_until_idle() {
+                bail!("held inventory owner disappeared");
+            }
+            drop(work);
+            snapshot = pile.snapshot().map_err(|e| anyhow!("held result: {e:?}"))?;
+            println!("byte accounting at pile prefix {}: locally held payload bytes; shared blobs count once in each row", prefix.unwrap());
+            println!("excludes framing, local MERGE and MAP index results; DIRECT_ABSENT counts absent descriptor/foundation references, not all transitive missing content; known inventory is not completeness");
+        }
+        let byte_columns = if bytes {
+            rows.iter()
+                .map(|row| Ok((row.handle, held_byte_columns(&snapshot, row.handle)?)))
+                .collect::<Result<BTreeMap<_, _>>>()?
+        } else {
+            BTreeMap::new()
+        };
         if rows.is_empty() {
             println!("(no collections referenced by pile {})", path.display());
             return Ok(());
@@ -1364,6 +1496,9 @@ fn run_list(path: PathBuf, named_only: bool, metadata: bool, long: bool) -> Resu
                         cells.push(format!("metadata error ({e:?})"));
                     }
                 }
+            }
+            if bytes {
+                cells.extend(byte_columns[&row.handle].clone());
             }
             cells
         };
@@ -1438,6 +1573,10 @@ fn run_list(path: PathBuf, named_only: bool, metadata: bool, long: bool) -> Resu
         if metadata {
             tail_headers.extend(["BYTES", "STORED"]);
             tail_aligns.extend([Align::Right, Align::Left]);
+        }
+        if bytes {
+            tail_headers.extend(["HELD_BYTES", "HELD_BLOBS", "DIRECT_ABSENT"]);
+            tail_aligns.extend([Align::Right, Align::Right, Align::Right]);
         }
 
         if !named.is_empty() {

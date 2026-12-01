@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `trible pile collection list --bytes` reports locally held payload bytes
+  once per collection, with repeatable `--collection` selection. It uses a
+  read-only frozen prefix and native held inventories, never network fetching;
+  shared blobs count in each row, and absent direct references remain explicit.
+
 - `attached_to_parents` discovers attachments for multiple parents in one
   collection scan and preserves the existing sibling order within each parent.
 - Collection views now use `snapshot.collection(target)?.view()?` or
