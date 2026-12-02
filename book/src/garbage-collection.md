@@ -201,6 +201,30 @@ This asymmetry is the safety rule: uncertainty keeps resident bytes. Missing
 bytes remain missing without turning collection into acquisition, and no
 semantic rejection is allowed to erase structural ownership.
 
+## Archiving a folder of old piles
+
+The read-only `trible yard` commands operate on a folder of `*.pile` files;
+they do not invoke the mutable `repo::yard::Yard` collector or reclaim files.
+`trible yard diff YARD OLD --live LIVE --into DIFFERENCE` writes what OLD adds
+to the observed live prefix and every existing yard member. Its `--check
+DIFFERENCE` form verifies the same coverage without writing. Keep the listed
+covering files: the difference alone need not contain everything OLD held.
+
+`trible yard pack YARD [--live LIVE] --into PACKED` writes a normalized archive
+of its inputs. Current native records remain records and shared blob payloads
+are stored once. Legacy pin heads, tombstones, retired WANTs, and other
+non-native legacy-framed records become blobs of their exact record bytes;
+legacy blob payloads retain their content hash in current framing. Extract a
+historical record with `trible pile blob get PACKED blake3:HASH record.pile`.
+This preserves each distinct historical record, **not its replay order or
+repetitions**. Use a difference or retain the inputs when those matter.
+Unknown current-framed records retain every occurrence in input order.
+
+Both commands verify their output before publishing a new file, refuse input
+aliasing and changes to static members, and never replace or delete an input.
+Their checks establish preservation under these stated archive contracts;
+they do not authorize deleting old piles or replacing a live node's store.
+
 ## Operational Tips
 
 - Schedule forgetting after meaningful imports or merges so one walk amortizes
