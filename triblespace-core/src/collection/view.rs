@@ -457,7 +457,7 @@ where
     /// Whether everything consulted is unchanged in `snapshot`: the parent's
     /// and the attached collection's records, and the residency of every
     /// attachment and dependency looked at and of every residual foundation.
-    /// A MAP, an attachment's bytes or a residual foundation's bytes arriving
+    /// An ATTACH, an attachment's bytes or a residual foundation's bytes arriving
     /// moves an observation off current, and so does a new parent node.
     pub fn is_current(&self, snapshot: &R) -> bool {
         let dependencies = self

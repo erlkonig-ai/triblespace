@@ -26,8 +26,8 @@ use ed25519_dalek::SigningKey;
 use legacy32::{Input, Outcome};
 use triblespace_core::capability::CapabilityProof;
 use triblespace_core::collection::records::{
-    CollectionCommit, CollectionDerive, CollectionMap, CollectionMerge, CollectionRecord,
-    SourceLocator, KIND_COLLECTION_COMMIT, KIND_COLLECTION_DERIVE, KIND_COLLECTION_MAP,
+    CollectionAttach, CollectionCommit, CollectionDerive, CollectionMerge, CollectionRecord,
+    SourceLocator, KIND_COLLECTION_ATTACH, KIND_COLLECTION_COMMIT, KIND_COLLECTION_DERIVE,
     KIND_COLLECTION_MERGE,
 };
 use triblespace_core::collection::{CollectionRead, CollectionStore};
@@ -369,7 +369,7 @@ fn attempt(
     for kind in [
         KIND_COLLECTION_COMMIT,
         KIND_COLLECTION_DERIVE,
-        KIND_COLLECTION_MAP,
+        KIND_COLLECTION_ATTACH,
         KIND_COLLECTION_MERGE,
     ] {
         assert!(
@@ -464,7 +464,7 @@ fn deployed_native_frames_reseal_and_refresh_without_losing_distinct_assertions(
     );
     insert(
         &mut expected,
-        CollectionMap::sign(
+        CollectionAttach::sign(
             &key(7),
             Inline::new(payload(6)),
             Inline::new(payload(1)),

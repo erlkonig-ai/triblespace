@@ -523,7 +523,7 @@ impl CollectionEncoding for LwwRegisterBlob {
 pub fn register_coordinates(
     identity: Id,
     orders: Id,
-) -> impl super::MapMapping<Target = LwwRegisterBlob> {
+) -> impl super::AttachMapping<Target = LwwRegisterBlob> {
     super::CanonicalAttachment::<LwwRegisterBlob>::new((identity, orders))
 }
 

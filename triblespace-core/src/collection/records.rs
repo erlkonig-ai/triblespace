@@ -1,11 +1,11 @@
 //! Dense typed records for the top-level collection calculus.
 //!
 //! [`CollectionCommit`], [`CollectionMerge`], [`CollectionDerive`] and
-//! [`CollectionMap`] are native algebra records, not graph data. Their
+//! [`CollectionAttach`] are native algebra records, not graph data. Their
 //! canonical representations are the 32-byte-aligned dense byte layouts
 //! exposed by their `to_bytes`/`from_bytes` methods. MERGE has exactly eight
 //! inputs. COMMIT and DERIVE add foundations and replicate; MERGE and
-//! MAP are a host's own choices over what it holds and stay local. A
+//! ATTACH are a host's own choices over what it holds and stay local. A
 //! collection *descriptor* is not a record at all: it is an ordinary
 //! [`TribleSet`] stored as a self-describing [`SimpleArchive`], and
 //! that blob's handle is the collection identity. See
@@ -28,7 +28,7 @@ use std::fmt;
 mod body_view;
 pub use body_view::CollectionRecordView;
 mod encoded;
-pub use encoded::{EncodedCommit, EncodedDerive, EncodedMap, EncodedMerge};
+pub use encoded::{EncodedAttach, EncodedCommit, EncodedDerive, EncodedMerge};
 
 #[cfg(test)]
 thread_local! {
@@ -82,9 +82,14 @@ pub const KIND_COLLECTION_MERGE: [u8; 32] =
 /// Anchor minted with `trible genid` on 2026-10-17: 5D09D99A2B549A60BEA9942E7E5752FD.
 pub const KIND_COLLECTION_DERIVE: [u8; 32] =
     hex_literal::hex!("B71A1803BA4905C1ACBD3E8C8A544EA0A918233409A66EA42E2FA245AC6B77DC");
-/// Canonical MAP kind: the handle of its exact grammar description.
+/// Canonical ATTACH kind: the handle of its exact grammar description.
+///
+/// An opaque constant. The record was called MAP until 2026-12-03; these are
+/// the bytes it was written under then, unchanged by the rename. They are the
+/// handle of `CollectionAttachRecordV3`'s description, which keeps the old
+/// name `collection-map-prefix-v1` for that reason.
 /// Anchor minted with `trible genid` on 2026-10-17: 3D52F26EC0A2852BF2ED998A3A8A56F5.
-pub const KIND_COLLECTION_MAP: [u8; 32] =
+pub const KIND_COLLECTION_ATTACH: [u8; 32] =
     hex_literal::hex!("4C8850C0D6E70FB67AA6DB87122824E068D8F1526F663870463ABD5290DFF3D9");
 /// RETIRED tombstone: the witness-bound MERGE (pile kind v6, dense tag 6).
 ///
@@ -154,7 +159,7 @@ pub const KIND_COLLECTION_GOSSIP_V1: Id = id_hex!("9BB5B1F4D6FD8FB850B494C2CF51B
 /// Complete canonical fixed-record sizes, including kind and signature.
 pub const COLLECTION_COMMIT_BYTES_LEN: usize = 7 * 32;
 pub const COLLECTION_DERIVE_BYTES_LEN: usize = 7 * 32;
-pub const COLLECTION_MAP_BYTES_LEN: usize = 7 * 32;
+pub const COLLECTION_ATTACH_BYTES_LEN: usize = 7 * 32;
 /// Every MERGE has exactly eight distinct, ordered payload inputs.
 pub const MERGE_INPUTS: usize = 8;
 /// Complete canonical MERGE size, including kind and signature.
@@ -190,7 +195,7 @@ attributes! {
     /// descriptor handle.
     ///
     /// An attached collection carries this and its mapping and nothing else:
-    /// no policy and no source. Its records are MAPs, one per indexed node
+    /// no policy and no source. Its records are ATTACHes, one per indexed node
     /// of the parent, believed only on the host's own key. It is kept apart
     /// from [`collection_source`] because a source makes a collection
     /// derived, with foundations and a lattice of its own; a parent does not.
@@ -1053,13 +1058,13 @@ impl CollectionDerive {
 /// Signed attachment: the attached collection's mapping takes this node of
 /// its parent collection's lattice to `attachment`.
 ///
-/// A MAP is a host's own index of one of its own nodes. It adds no
+/// An ATTACH is a host's own index of one of its own nodes. It adds no
 /// foundation and means nothing to another store: a reader believes it only
 /// when the store's host signed it, and only for a node the reader reaches in the
 /// parent's lattice. The node is named by its handle directly: an attached
 /// collection indexes nodes, not source foundations, so there is no locator.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct CollectionMap {
+pub struct CollectionAttach {
     attached: CollectionHandle,
     node: CollectionData,
     attachment: CollectionData,
@@ -1068,13 +1073,13 @@ pub struct CollectionMap {
     signature_s: Inline<ED25519SComponent>,
 }
 
-impl CollectionMap {
+impl CollectionAttach {
     /// Canonical persisted record identity.
     pub fn fingerprint(&self) -> CollectionRecordFingerprint {
-        CollectionRecord::Map(*self).fingerprint()
+        CollectionRecord::Attach(*self).fingerprint()
     }
 
-    /// Sign `MAP(attached; node -> attachment)`.
+    /// Sign `ATTACH(attached; node -> attachment)`.
     ///
     /// The attached collection's descriptor names its parent and its
     /// mapping, so the record only says which parent node maps to which
@@ -1119,7 +1124,7 @@ impl CollectionMap {
     }
 
     /// Decode foreign dense bytes and strictly verify their signature.
-    pub fn from_bytes(bytes: [u8; COLLECTION_MAP_BYTES_LEN]) -> Result<Self, RecordDecodeError> {
+    pub fn from_bytes(bytes: [u8; COLLECTION_ATTACH_BYTES_LEN]) -> Result<Self, RecordDecodeError> {
         let record = Self::from_bytes_trusted(bytes)?;
         record.verify_strict()?;
         Ok(record)
@@ -1127,9 +1132,9 @@ impl CollectionMap {
 
     /// Structural decoding for explicitly trusted persisted bytes and audits.
     pub(crate) fn from_bytes_trusted(
-        bytes: [u8; COLLECTION_MAP_BYTES_LEN],
+        bytes: [u8; COLLECTION_ATTACH_BYTES_LEN],
     ) -> Result<Self, RecordDecodeError> {
-        require_kind(&bytes, KIND_COLLECTION_MAP)?;
+        require_kind(&bytes, KIND_COLLECTION_ATTACH)?;
         Ok(Self::from_parts(
             Inline::new(field(&bytes, 1)),
             Inline::new(field(&bytes, 3)),
@@ -1151,7 +1156,7 @@ impl CollectionMap {
 
     /// Exact literal canonical prefix signed by the author.
     pub fn signing_transcript(&self) -> Vec<u8> {
-        self.to_bytes()[..COLLECTION_MAP_BYTES_LEN - 64].to_vec()
+        self.to_bytes()[..COLLECTION_ATTACH_BYTES_LEN - 64].to_vec()
     }
 
     /// Author's public key.
@@ -1185,7 +1190,7 @@ impl CollectionMap {
     }
 
     /// Blob handles named directly by this record: the attached descriptor
-    /// and the attachment. Never the node: a MAP must not keep a consumed
+    /// and the attachment. Never the node: an ATTACH must not keep a consumed
     /// interior node of the parent resident, and the parent's own records
     /// name its nodes.
     pub fn blob_references(&self) -> [Inline<Handle<UnknownBlob>>; 2] {
@@ -1197,9 +1202,9 @@ impl CollectionMap {
 
     /// Encode into the exact canonical 224-byte layout: `kind | attached | attachment |
     /// node | author | R | S`.
-    pub fn to_bytes(&self) -> [u8; COLLECTION_MAP_BYTES_LEN] {
+    pub fn to_bytes(&self) -> [u8; COLLECTION_ATTACH_BYTES_LEN] {
         concat_fields([
-            KIND_COLLECTION_MAP,
+            KIND_COLLECTION_ATTACH,
             self.attached.raw,
             self.attachment.raw,
             self.node.raw,
@@ -1637,18 +1642,18 @@ pub enum CollectionRecord {
     Derive(CollectionDerive),
     /// Signed attachment of one parent node: a host's own index, never a
     /// foundation.
-    Map(CollectionMap),
+    Attach(CollectionAttach),
 }
 
 impl CollectionRecord {
     /// The exact collection named by this record (the target for a DERIVE,
-    /// the attached collection for a MAP).
+    /// the attached collection for an ATTACH).
     pub fn collection(&self) -> CollectionHandle {
         match self {
             Self::Commit(record) => record.collection(),
             Self::Merge(record) => record.collection(),
             Self::Derive(record) => record.collection(),
-            Self::Map(record) => record.collection(),
+            Self::Attach(record) => record.collection(),
         }
     }
 
@@ -1658,7 +1663,7 @@ impl CollectionRecord {
             Self::Commit(record) => record.public_key(),
             Self::Merge(record) => record.public_key(),
             Self::Derive(record) => record.public_key(),
-            Self::Map(record) => record.public_key(),
+            Self::Attach(record) => record.public_key(),
         }
     }
 
@@ -1668,7 +1673,7 @@ impl CollectionRecord {
             Self::Commit(record) => record.verify_strict(),
             Self::Merge(record) => record.verify_strict(),
             Self::Derive(record) => record.verify_strict(),
-            Self::Map(record) => record.verify_strict(),
+            Self::Attach(record) => record.verify_strict(),
         }
     }
 
@@ -1688,7 +1693,7 @@ impl CollectionRecord {
             Self::Commit(record) => references.extend(record.blob_references()),
             Self::Merge(record) => references.extend(record.blob_references()),
             Self::Derive(record) => references.extend(record.blob_references()),
-            Self::Map(record) => references.extend(record.blob_references()),
+            Self::Attach(record) => references.extend(record.blob_references()),
         }
         references.into_iter()
     }
@@ -1699,7 +1704,7 @@ impl CollectionRecord {
             Self::Commit(_) => COLLECTION_COMMIT_BYTES_LEN,
             Self::Merge(record) => record.dense_len(),
             Self::Derive(_) => COLLECTION_DERIVE_BYTES_LEN,
-            Self::Map(_) => COLLECTION_MAP_BYTES_LEN,
+            Self::Attach(_) => COLLECTION_ATTACH_BYTES_LEN,
         }
     }
 
@@ -1722,9 +1727,9 @@ impl CollectionRecord {
             KIND_COLLECTION_DERIVE => Ok(Self::Derive(CollectionDerive::from_bytes_trusted(
                 exact_array(bytes)?,
             )?)),
-            KIND_COLLECTION_MAP => Ok(Self::Map(CollectionMap::from_bytes_trusted(exact_array(
-                bytes,
-            )?)?)),
+            KIND_COLLECTION_ATTACH => Ok(Self::Attach(CollectionAttach::from_bytes_trusted(
+                exact_array(bytes)?,
+            )?)),
             other => Err(RecordDecodeError::InvalidKind(other)),
         }
     }
@@ -1737,7 +1742,7 @@ impl CollectionRecord {
             Self::Commit(record) => collection_record_fingerprint(&record.to_bytes()),
             Self::Merge(record) => collection_record_fingerprint(&record.to_bytes()),
             Self::Derive(record) => collection_record_fingerprint(&record.to_bytes()),
-            Self::Map(record) => collection_record_fingerprint(&record.to_bytes()),
+            Self::Attach(record) => collection_record_fingerprint(&record.to_bytes()),
         }
     }
 
@@ -1747,7 +1752,7 @@ impl CollectionRecord {
             Self::Commit(record) => record.to_bytes().to_vec(),
             Self::Merge(record) => record.to_bytes().to_vec(),
             Self::Derive(record) => record.to_bytes().to_vec(),
-            Self::Map(record) => record.to_bytes().to_vec(),
+            Self::Attach(record) => record.to_bytes().to_vec(),
         }
     }
 }
@@ -2213,7 +2218,7 @@ mod tests {
         assert_eq!(&record.to_bytes()[96..128], &record.input().raw());
     }
 
-    /// A MAP record exactly as it sits in sky's live pile: read on
+    /// An ATTACH record exactly as it sits in sky's live pile: read on
     /// 2026-12-03 from the 256-byte block at byte 491413462784 (the record at
     /// +32, after the recovery prefix), written by sky's key 15335AAC… for
     /// the Rank9 attached collection af7a028e…. Renaming the record must
@@ -2231,12 +2236,12 @@ mod tests {
             "8F6E86DDD778BDB3836581BA3654AE87EBE6373E4F54EAB297667E7342DD2501"
         );
         assert_eq!(
-            KIND_COLLECTION_MAP,
+            KIND_COLLECTION_ATTACH,
             hex!("4C8850C0D6E70FB67AA6DB87122824E068D8F1526F663870463ABD5290DFF3D9"),
             "the kind marker is an opaque constant; it never changes"
         );
-        assert_eq!(STORED[..32], KIND_COLLECTION_MAP);
-        let record = CollectionMap::from_bytes(STORED).expect("the stored record verifies");
+        assert_eq!(STORED[..32], KIND_COLLECTION_ATTACH);
+        let record = CollectionAttach::from_bytes(STORED).expect("the stored record verifies");
         assert_eq!(record.to_bytes(), STORED);
         assert_eq!(record.signing_transcript(), STORED[..160]);
         assert_eq!(
@@ -2244,16 +2249,16 @@ mod tests {
             *blake3::hash(&STORED).as_bytes()
         );
         let general = CollectionRecord::from_bytes(&STORED).expect("the general decoder reads it");
-        assert!(matches!(general, CollectionRecord::Map(r) if r == record));
+        assert!(matches!(general, CollectionRecord::Attach(r) if r == record));
         assert_eq!(general.to_bytes(), STORED.to_vec());
         assert_eq!(general.fingerprint(), record.fingerprint());
     }
 
     #[test]
     fn map_roundtrips_and_names_its_node_by_handle() {
-        let record = CollectionMap::sign(&fixture_key(), collection(2), hash(3), hash(4));
+        let record = CollectionAttach::sign(&fixture_key(), collection(2), hash(3), hash(4));
         assert_eq!(
-            CollectionMap::from_bytes(record.to_bytes()).unwrap(),
+            CollectionAttach::from_bytes(record.to_bytes()).unwrap(),
             record
         );
         assert_eq!(record.attached(), collection(2));
@@ -2303,13 +2308,13 @@ mod tests {
                 KIND_COLLECTION_DERIVE,
             ),
             (
-                CollectionRecord::Map(CollectionMap::sign(
+                CollectionRecord::Attach(CollectionAttach::sign(
                     &fixture_key(),
                     collection(5),
                     hash(6),
                     hash(7),
                 )),
-                KIND_COLLECTION_MAP,
+                KIND_COLLECTION_ATTACH,
             ),
         ];
         for (record, kind) in records {
@@ -2328,8 +2333,11 @@ mod tests {
     #[test]
     fn collection_prefix_layout_rejects_old_dense_tags_and_preserves_all_fields() {
         let derive = CollectionDerive::sign(&fixture_key(), collection(2), locator(3), hash(4));
-        let map = CollectionMap::sign(&fixture_key(), collection(2), hash(3), hash(4));
-        for record in [CollectionRecord::Derive(derive), CollectionRecord::Map(map)] {
+        let map = CollectionAttach::sign(&fixture_key(), collection(2), hash(3), hash(4));
+        for record in [
+            CollectionRecord::Derive(derive),
+            CollectionRecord::Attach(map),
+        ] {
             let bytes = record.to_bytes();
             assert_eq!(&bytes[32..64], &collection(2).raw);
             assert_eq!(&bytes[64..96], &hash(4).raw);
@@ -2391,9 +2399,9 @@ mod tests {
         );
         // The attached descriptor and the attachment; never the node, which
         // the parent's own records keep.
-        let map = CollectionMap::sign(&fixture_key(), collection(11), hash(12), hash(13));
+        let map = CollectionAttach::sign(&fixture_key(), collection(11), hash(12), hash(13));
         assert_eq!(
-            CollectionRecord::Map(map)
+            CollectionRecord::Attach(map)
                 .blob_references()
                 .map(|handle| handle.raw)
                 .collect::<Vec<_>>(),
@@ -2406,7 +2414,7 @@ mod tests {
         for (kind, length) in [
             (KIND_COLLECTION_COMMIT, 224),
             (KIND_COLLECTION_DERIVE, 224),
-            (KIND_COLLECTION_MAP, 224),
+            (KIND_COLLECTION_ATTACH, 224),
             (KIND_COLLECTION_MERGE, 448),
         ] {
             assert_eq!(
@@ -2444,7 +2452,7 @@ mod tests {
                 locator(3),
                 hash(4),
             )),
-            CollectionRecord::Map(CollectionMap::sign(
+            CollectionRecord::Attach(CollectionAttach::sign(
                 &fixture_key(),
                 collection(5),
                 hash(6),
@@ -2635,7 +2643,7 @@ mod tests {
                 hex!("400F3A2A2D050FE1826D73FD9A57D2D16CA3DF695BE6D8682A29B57C3658148E"),
             ),
             (
-                CollectionRecord::Map(CollectionMap::sign(&fixture_key(), collection(2), hash(3), hash(4))),
+                CollectionRecord::Attach(CollectionAttach::sign(&fixture_key(), collection(2), hash(3), hash(4))),
                 hex!("280820F5ABE26685A332A63F72C59770C3217BED56B4A2600EF1981614CF901369E600BCB8DDA0F8AF2B6F13EA8025A2B8FCD5772C68393AF48BF478C7E9510E"),
                 hex!("D7B6D63DB1045BB83AFB79345B2298D76AD2F293A9ECA65DA84A81AA8338416D"),
             ),
@@ -2664,7 +2672,7 @@ mod tests {
             CollectionCommit::sign(&fixture_key(), collection(1), hash(2), Inline::new([3; 32]));
         let merge = merge(&[2, 3, 5, 6, 7, 8, 9, 10], 4);
         let derive = CollectionDerive::sign(&fixture_key(), collection(2), locator(3), hash(4));
-        let map = CollectionMap::sign(&fixture_key(), collection(2), hash(3), hash(4));
+        let map = CollectionAttach::sign(&fixture_key(), collection(2), hash(3), hash(4));
         for (record, prefix) in [
             (
                 CollectionRecord::Commit(commit),
@@ -2675,7 +2683,7 @@ mod tests {
                 CollectionRecord::Derive(derive),
                 derive.signing_transcript(),
             ),
-            (CollectionRecord::Map(map), map.signing_transcript()),
+            (CollectionRecord::Attach(map), map.signing_transcript()),
         ] {
             let bytes = record.to_bytes();
             assert_eq!(prefix, bytes[..bytes.len() - 64]);

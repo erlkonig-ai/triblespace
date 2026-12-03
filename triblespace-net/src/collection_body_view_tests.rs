@@ -4,7 +4,7 @@ use crate::walk_stream::Frame;
 use ed25519_dalek::SigningKey;
 use triblespace_core::collection::observed_store::ObservedStore;
 use triblespace_core::collection::{
-    CollectionCommit, CollectionDerive, CollectionMap, CollectionStore, SourceLocator,
+    CollectionCommit, CollectionDerive, CollectionAttach, CollectionStore, SourceLocator,
 };
 use triblespace_core::inline::Inline;
 use triblespace_core::repo::{pile::PileFile, DependencySet, SnapshotSource};
@@ -261,7 +261,7 @@ fn body_views_keep_kind_identity_and_reject_nonfoundation_eager_values() {
         Inline::new([28; 32]),
         Inline::new([29; 32]),
     ));
-    let map = CollectionRecord::Map(CollectionMap::sign(
+    let map = CollectionRecord::Attach(CollectionAttach::sign(
         &key,
         c,
         Inline::new([28; 32]),

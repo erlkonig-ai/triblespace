@@ -27,7 +27,7 @@ pub enum CollectionRecordSelector {
     ///
     /// This is the canonical construction route for one collection's sparse
     /// overlay inventory. It includes signed `COMMIT`, `MERGE`, `DERIVE`
-    /// and `MAP` records without exposing or enumerating unrelated
+    /// and `ATTACH` records without exposing or enumerating unrelated
     /// collections.
     Collection(CollectionHandle),
     /// Select every signed membership claim for one exact collection element.
@@ -38,7 +38,7 @@ pub enum CollectionRecordSelector {
     /// Select every raw record producing one exact collection member.
     ///
     /// This matches `COMMIT.data`, `MERGE.result`, `DERIVE.output` and
-    /// `MAP.attachment` at exactly `(C, H)`. Distinct producers and input
+    /// `ATTACH.attachment` at exactly `(C, H)`. Distinct producers and input
     /// witnesses remain distinct records; neither authority nor witness
     /// closure is evaluated here.
     ProducedMember(CollectionHandle, CollectionData),
@@ -121,7 +121,7 @@ pub(crate) fn selectors_match_record(
         CollectionRecord::Commit(commit) => commit.data(),
         CollectionRecord::Merge(merge) => merge.result(),
         CollectionRecord::Derive(derive) => derive.output(),
-        CollectionRecord::Map(map) => map.attachment(),
+        CollectionRecord::Attach(map) => map.attachment(),
     };
     if selectors.contains(&CollectionRecordSelector::ProducedMember(
         collection, output,
@@ -138,8 +138,8 @@ pub(crate) fn selectors_match_record(
         CollectionRecord::Derive(derive) => {
             selectors.contains(&CollectionRecordSelector::DeriveTarget(derive.collection()))
         }
-        // A MAP is selected by its collection or by its attachment only.
-        CollectionRecord::Map(_) => false,
+        // An ATTACH is selected by its collection or by its attachment only.
+        CollectionRecord::Attach(_) => false,
     };
     matches_fields
 }
@@ -615,7 +615,7 @@ mod tests {
                 CollectionRecord::Derive(derive) => {
                     derive.collection() == collection(2) && derive.output() == data(11)
                 }
-                CollectionRecord::Map(_) => false,
+                CollectionRecord::Attach(_) => false,
             })
             .collect();
         assert_eq!(selected, expected);

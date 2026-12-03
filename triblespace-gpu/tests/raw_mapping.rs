@@ -12,8 +12,8 @@ use triblespace_core::blob::encodings::succinctarchive::{
 use triblespace_core::blob::{Blob, IntoBlob};
 use triblespace_core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace_core::collection::{
-    AdmissionPolicy, CollectionAttachment, CollectionPolicy, CollectionRead, CollectionRecord,
-    CollectionSnapshotExt, CollectionStoreExt, MapMapping,
+    AdmissionPolicy, AttachMapping, CollectionAttachment, CollectionPolicy, CollectionRead,
+    CollectionRecord, CollectionSnapshotExt, CollectionStoreExt,
 };
 use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::repo::memoryrepo::MemoryRepo;
@@ -204,7 +204,7 @@ where
     let maps: Vec<_> = records
         .iter()
         .filter_map(|record| match record {
-            CollectionRecord::Map(map) => Some(*map),
+            CollectionRecord::Attach(map) => Some(*map),
             _ => None,
         })
         .collect();

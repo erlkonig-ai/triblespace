@@ -152,7 +152,7 @@ fn publication_counter_counts_successful_calls_including_idempotent_insertions()
         Publications {
             merges: 2,
             derives: 1,
-            maps: 0,
+            attaches: 0,
         }
     );
     assert_eq!(store.snapshot().unwrap().records().unwrap().count(), 3);
@@ -188,7 +188,7 @@ fn failed_insert_does_not_count_or_erase_a_prior_success() {
         Publications {
             merges: 1,
             derives: 0,
-            maps: 0,
+            attaches: 0,
         }
     );
 }
@@ -574,7 +574,7 @@ async fn real_pass_counts_publications_then_successful_settled_no_publication_pa
         .failures,
         0
     );
-    assert!(producer.publications.maps > 0);
+    assert!(producer.publications.attaches > 0);
     let published = producer.publications;
     assert_eq!(
         maintenance_pass_observed(

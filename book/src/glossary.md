@@ -137,23 +137,28 @@ descriptor facts.
 
 ### Attached Collection
 An index attached to a root collection: its descriptor names the parent root
-and a mapping, and carries no policy. It has no lattice of its own. A `MAP`
+and a mapping, and carries no policy. It has no lattice of its own. An `ATTACH`
 record, signed by the store's host, names the attachment built from one node of
-the parent's lattice; a store believes only its own host's `MAP`s, so one that
+the parent's lattice; a store believes only its own host's `ATTACH`es, so one that
 reaches another store stays inert. A read takes, for each frontier node widest
 first, its usable attachment -- bytes and dependencies resident -- and
 otherwise descends through the host's merges; the foundations no attachment
 reaches are the read's residual. Succinct, Rank9, id-set, latest-state,
 last-writer-wins, BM25 and path-summary indexes are attached.
 
-### MAP
-The signed native record `MAP(attached, node, attachment)`: the host's claim
+### ATTACH
+The signed native record `ATTACH(attached, node, attachment)`: the host's claim
 that `attachment` is the attached collection's mapping of the parent node
 `node`. It carries no witness and is believed only when signed by the store's
 host.
 
+It was called `MAP` until December 2026. Only the name changed: the kind marker
+`4C8850C0…FF3D9` is an opaque constant, and its published description (written
+under the old name, `collection-map-prefix-v1`) keeps its exact text, because
+the marker is that description's handle and records on disk already carry it.
+
 ### Collection Store
-A grow-only set of native `COMMIT`, `MERGE`, `DERIVE`, and `MAP` records. Insertion is
+A grow-only set of native `COMMIT`, `MERGE`, `DERIVE`, and `ATTACH` records. Insertion is
 idempotent by exact canonical record value; combining two stores is set union.
 Physical fixed-width indexes may key that value by its full-width fingerprint.
 

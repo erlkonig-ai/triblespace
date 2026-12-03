@@ -635,8 +635,8 @@ fn print_record(bytes: &[u8], file_len: usize, record: triblespace_core::repo::p
                 println!("  output: {}", hex::encode_upper(derive.output().raw));
                 println!("  author: {}", hex::encode_upper(derive.public_key().raw));
             }
-            CollectionRecord::Map(map) => {
-                println!("  classification: collection-map");
+            CollectionRecord::Attach(map) => {
+                println!("  classification: collection-attach");
                 println!("  attached: {}", hex::encode_upper(map.collection().raw));
                 println!("  node: {}", hex::encode_upper(map.node().raw));
                 println!("  attachment: {}", hex::encode_upper(map.attachment().raw));
@@ -995,9 +995,9 @@ impl ConflictTally {
     fn add(&mut self, record: &triblespace_core::collection::CollectionRecord) {
         use triblespace_core::collection::CollectionRecord;
         match record {
-            // A MAP is a host's private attachment of one node; it asserts
+            // An ATTACH is a host's private attachment of one node; it asserts
             // no equation between collection states, so it cannot conflict.
-            CollectionRecord::Commit(_) | CollectionRecord::Map(_) => {}
+            CollectionRecord::Commit(_) | CollectionRecord::Attach(_) => {}
             CollectionRecord::Merge(merge) => {
                 self.merge_records += 1;
                 self.merges

@@ -13,7 +13,7 @@
 //!                 that collection stands on OUTSIDE the timer. The timer then
 //!                 covers the two attached `maintain` stages: the source's
 //!                 carry, the Succinct attachment of every frontier node,
-//!                 raw blob puts, the Rank9 accelerator of each, MAP
+//!                 raw blob puts, the Rank9 accelerator of each, ATTACH
 //!                 publication, and the final read. Source serialization, signing, and publication
 //!                 are deliberately excluded. There is one fixed maintenance
 //!                 policy and no fanout, level, or planner tuning knob. An

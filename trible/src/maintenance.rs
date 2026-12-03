@@ -116,7 +116,7 @@ pub struct Census {
     pub commits: usize,
     pub merges: usize,
     pub derives: usize,
-    pub maps: usize,
+    pub attaches: usize,
 }
 
 impl From<(usize, usize, usize, usize)> for Census {
@@ -125,7 +125,7 @@ impl From<(usize, usize, usize, usize)> for Census {
             commits: value.0,
             merges: value.1,
             derives: value.2,
-            maps: value.3,
+            attaches: value.3,
         }
     }
 }
@@ -400,7 +400,7 @@ fn cover_census<R: CollectionRead>(
     let mut commits = 0usize;
     let mut merges = 0usize;
     let mut derives = 0usize;
-    let mut maps = 0usize;
+    let mut attaches = 0usize;
     let records = snapshot
         .select_records(&BTreeSet::from([CollectionRecordSelector::Collection(
             collection,
@@ -411,10 +411,10 @@ fn cover_census<R: CollectionRead>(
             CollectionRecord::Commit(_) => commits += 1,
             CollectionRecord::Merge(_) => merges += 1,
             CollectionRecord::Derive(_) => derives += 1,
-            CollectionRecord::Map(_) => maps += 1,
+            CollectionRecord::Attach(_) => attaches += 1,
         }
     }
-    Ok((commits, merges, derives, maps))
+    Ok((commits, merges, derives, attaches))
 }
 
 /// Maintain `handle` under whichever encoding its descriptor names.
@@ -735,7 +735,7 @@ impl<R: StoreSnapshot> MaintenanceState<R> {
 
 /// What one completed pass did: the targets it selected, the hops that
 /// maintained (one `maintained` line each), the hops that published a MERGE,
-/// DERIVE or MAP, and the selections that failed.
+/// DERIVE or ATTACH, and the selections that failed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pass {
     pub targets: usize,
@@ -994,7 +994,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
             let published = Publications {
                 merges: publications.merges - published_before.merges,
                 derives: publications.derives - published_before.derives,
-                maps: publications.maps - published_before.maps,
+                attaches: publications.attaches - published_before.attaches,
             };
             if *publications != published_before {
                 pass.published += 1;

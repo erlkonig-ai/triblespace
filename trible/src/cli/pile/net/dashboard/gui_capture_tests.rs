@@ -330,7 +330,7 @@ fn assert_mixed_states(frame: &Frame) {
         "the selected collection has members to draw"
     );
     // The registered attachment reaches the member card's dependency view as
-    // a layer, and since it was never maintained it carries no MAP: listed,
+    // a layer, and since it was never maintained it carries no ATTACH: listed,
     // and nothing overlaid.
     assert_eq!(members.attached.len(), 1, "one collection is attached");
     assert!(members.attached[0].marks.is_empty());

@@ -11,7 +11,7 @@
 //!
 //! [`registered_targets`] lists the collections a store's records name whose
 //! algorithm a registration runs. A collection is named by a record once it
-//! has one: an attached collection from its first durable `MAP` (for example,
+//! has one: an attached collection from its first durable `ATTACH` (for example,
 //! through [`super::CollectionStoreExt::ensure_attached`]), a derived
 //! one from its first leaf. Ordinary attached reads publish no records.
 //!
@@ -35,8 +35,8 @@ use crate::repo::{BlobStoreGet, SnapshotSource, Store, StoreRead};
 use crate::trible::TribleSet;
 
 use super::{
-    descriptor, Collection, CollectionHandle, CollectionRead, CollectionRealizationError,
-    CollectionSnapshotExt, CollectionStoreExt, DeriveMapping, MapMapping,
+    descriptor, AttachMapping, Collection, CollectionHandle, CollectionRead,
+    CollectionRealizationError, CollectionSnapshotExt, CollectionStoreExt, DeriveMapping,
 };
 
 /// The future one registered mapping maintains a collection with.
@@ -233,7 +233,7 @@ impl<M> DerivedMapping<M> {
 
 impl<M> Mappings for AttachedMapping<M>
 where
-    M: MapMapping + 'static,
+    M: AttachMapping + 'static,
     Handle<M::Target>: InlineEncoding,
 {
     fn runs(&self, algorithm: Id) -> bool {

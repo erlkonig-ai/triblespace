@@ -190,7 +190,7 @@ impl SelectedSource {
 /// projection makes a few hundred point lookups per observer, and over the
 /// plain Succinct attachment those took about 240 ms each on sky's live
 /// pile (2026-11-18) against well under one ms here. Nothing is maintained
-/// or published: a foundation no believed MAP reaches yet makes this
+/// or published: a foundation no believed ATTACH reaches yet makes this
 /// indexed observation explicitly unavailable until upkeep.
 ///
 /// A pile without those two attachments has nothing to read through. Then
@@ -639,7 +639,7 @@ struct LatticeCollection {
     /// [`Self::kind`] says which of the two edges it is.
     source: Option<[u8; 32]>,
     /// Root, derived (a full lattice fed by DERIVEs) or attached (an index
-    /// with no lattice of its own, fed by the host's MAPs). Different kinds,
+    /// with no lattice of its own, fed by the host's ATTACHes). Different kinds,
     /// not one kind with a source: counting them together reported every
     /// BM25 and Succinct index as a derivation.
     kind: CollectionKind,
@@ -652,19 +652,19 @@ struct LatticeCollection {
     /// in this observation.
     descriptor_resident: bool,
     /// Signed records naming this collection, by kind: every one stored, so
-    /// `merges` and `maps` count other keys' MERGEs and MAPs too, which the
+    /// `merges` and `attaches` count other keys' MERGEs and ATTACHes too, which the
     /// fold never believes.
     commits: u64,
     merges: u64,
     derives: u64,
-    /// MAP records naming it: an attached collection's attachments.
-    maps: u64,
+    /// ATTACH records naming it: an attached collection's attachments.
+    attaches: u64,
     /// COMMITs and DERIVEs naming it whose payload or mapping output is
     /// actually here. The shortfall against [`Self::foundations`] is the
     /// concrete "what is missing": foundations replication has not delivered
     /// yet.
     ///
-    /// MERGEs and MAPs are counted above and deliberately left out of this
+    /// MERGEs and ATTACHes are counted above and deliberately left out of this
     /// ratio: neither ever replicates. The host's own are its private
     /// computation over the foundations, and another key's are never
     /// believed, so a result or attachment of either that is not here is
@@ -695,7 +695,7 @@ enum CollectionKind {
     Root,
     /// `collection_source`: a full lattice of its own, mapped by DERIVEs.
     Derived,
-    /// `collection_parent`: an index over its parent's nodes, mapped by MAPs.
+    /// `collection_parent`: an index over its parent's nodes, mapped by ATTACHes.
     Attached,
 }
 
@@ -801,12 +801,12 @@ fn observe_lattice<R: triblespace_core::repo::StoreRead>(
         if let Some(source) = source {
             pending.push(source);
         }
-        let (commits, merges, derives, maps, foundations_resident) = match evidence.get(&raw) {
+        let (commits, merges, derives, attaches, foundations_resident) = match evidence.get(&raw) {
             Some(found) => (
                 found.commits.stored,
                 found.merges.stored,
                 found.derives.stored,
-                found.maps.stored,
+                found.attaches.stored,
                 found
                     .commits
                     .result_resident
@@ -824,7 +824,7 @@ fn observe_lattice<R: triblespace_core::repo::StoreRead>(
             commits,
             merges,
             derives,
-            maps,
+            attaches,
             foundations_resident,
             // Filled below: admission is a question about the whole lattice at
             // once, not about one collection as it is discovered.
@@ -1017,7 +1017,7 @@ struct MemberLattice {
     /// A truncated graph is a false picture, not a partial one.
     too_large: Option<usize>,
     /// The collections attached under this one, each with the attachments
-    /// its MAP records give this lattice's nodes. Filled by
+    /// its ATTACH records give this lattice's nodes. Filled by
     /// [`observe_attached`] once the collection lattice says which
     /// collections those are; empty when it was not asked or there are none.
     attached: Vec<AttachedLayer>,
@@ -1027,7 +1027,7 @@ struct MemberLattice {
 ///
 /// Depth one is attached to the selection itself; depth two is attached to a
 /// depth-one collection, and so on. A layer lists every collection the
-/// descriptors place there, including one with no MAP at all, so the
+/// descriptors place there, including one with no ATTACH at all, so the
 /// dependency view can say "attached, and nothing mapped yet" rather than
 /// leaving it out.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1036,13 +1036,13 @@ struct AttachedLayer {
     /// The collection it is attached to: the selection, or a shallower layer.
     parent: [u8; 32],
     depth: u8,
-    /// The host's MAPs whose node this observation reaches.
+    /// The host's ATTACHes whose node this observation reaches.
     marks: Vec<AttachmentMark>,
-    /// The host's MAPs whose node is not in the drawn lattice: a node the
+    /// The host's ATTACHes whose node is not in the drawn lattice: a node the
     /// parent lattice here does not reach. Believed by nobody, drawn nowhere,
     /// and counted so the picture does not read as complete.
     unanchored: usize,
-    /// MAPs signed by another key. Never believed, so never drawn.
+    /// ATTACHes signed by another key. Never believed, so never drawn.
     foreign: usize,
 }
 
@@ -1052,7 +1052,7 @@ struct AttachedLayer {
 struct AttachmentMark {
     /// Index into [`MemberLattice::members`].
     anchor: usize,
-    /// The parent node the MAP names. At depth one it is the anchor member;
+    /// The parent node the ATTACH names. At depth one it is the anchor member;
     /// deeper, it is an attachment of the layer below.
     node: [u8; 32],
     attachment: [u8; 32],
@@ -1148,7 +1148,7 @@ fn observe_members<R: triblespace_core::repo::StoreRead>(
                 handles.insert(output);
             }
             // An attachment is no node of this collection's lattice.
-            CollectionRecord::Map(_) => {}
+            CollectionRecord::Attach(_) => {}
         }
     }
 
@@ -1231,12 +1231,12 @@ const ATTACHED_DEPTH_LIMIT: u8 = 4;
 /// collection then costs one indexed lookup of its own records, the same as
 /// the member lattice itself.
 ///
-/// A MAP is believed only when the store's host signed it and only for a node
+/// An ATTACH is believed only when the store's host signed it and only for a node
 /// the reader reaches in the parent's lattice, so that is exactly what draws:
-/// the host's MAPs whose node is a drawn member (depth one) or an attachment
-/// already drawn one layer down. Every other MAP is counted, never drawn.
+/// the host's ATTACHes whose node is a drawn member (depth one) or an attachment
+/// already drawn one layer down. Every other ATTACH is counted, never drawn.
 ///
-/// Nothing is invented for the nodes no MAP names. An attached collection
+/// Nothing is invented for the nodes no ATTACH names. An attached collection
 /// could index every node of its parent, and drawing a hole for each one it
 /// has not would put work in the picture nobody declared.
 fn observe_attached<R: triblespace_core::repo::StoreRead>(
@@ -1277,7 +1277,7 @@ fn observe_attached<R: triblespace_core::repo::StoreRead>(
         let mut next = Vec::new();
         for parent in &frontier {
             // Attached only: a derived child is a lattice of its own, fed by
-            // DERIVEs, and has no MAPs to overlay on this one.
+            // DERIVEs, and has no ATTACHes to overlay on this one.
             for child in lattice
                 .iter()
                 .filter(|c| c.kind == CollectionKind::Attached && c.source == Some(*parent))
@@ -1304,7 +1304,7 @@ fn observe_attached<R: triblespace_core::repo::StoreRead>(
                 };
                 let mut own = std::collections::BTreeMap::new();
                 for record in records {
-                    let CollectionRecord::Map(map) = record else {
+                    let CollectionRecord::Attach(map) = record else {
                         continue;
                     };
                     if host != Some(map.public_key()) {
@@ -1842,7 +1842,7 @@ fn render_terminal(frame: &Frame) -> String {
                 count(CollectionKind::Attached),
             );
             out.push_str(
-                "  Resident is COMMIT payloads and DERIVE outputs here over the COMMITs and DERIVEs naming the collection; MERGEs and MAPs never replicate and are counted beside it.\n",
+                "  Resident is COMMIT payloads and DERIVE outputs here over the COMMITs and DERIVEs naming the collection; MERGEs and ATTACHes never replicate and are counted beside it.\n",
             );
             // Derived descriptors carry no name of their own, so they sort
             // last; a flat cut then hides every derivation behind the roots,
@@ -1856,7 +1856,7 @@ fn render_terminal(frame: &Frame) -> String {
                 for collection in rows.iter().take(12) {
                     let _ = writeln!(
                         out,
-                        "  {} {} · {} commit / {} derive · {} of {} resident · {} merge / {} map stored{}",
+                        "  {} {} · {} commit / {} derive · {} of {} resident · {} merge / {} attach stored{}",
                         if collection.descriptor_resident { "+" } else { "?" },
                         collection.label(),
                         collection.commits,
@@ -1864,7 +1864,7 @@ fn render_terminal(frame: &Frame) -> String {
                         collection.foundations_resident,
                         collection.foundations(),
                         collection.merges,
-                        collection.maps,
+                        collection.attaches,
                         match (collection.kind, collection.source) {
                             (CollectionKind::Derived, Some(source)) =>
                                 format!(" · derives from {}", short(&source)),
@@ -2100,7 +2100,7 @@ mod tests {
     #[test]
     fn an_attached_index_is_not_counted_as_a_derivation_and_names_its_mapping() {
         // An attached collection names a parent and a mapping, has no lattice
-        // of its own, and is fed by MAPs. It used to share `source` with a
+        // of its own, and is fed by ATTACHes. It used to share `source` with a
         // derivation and nothing else, so every Succinct and BM25 index read
         // as "derived" and drew under a hex handle. The descriptor says which
         // edge it is; the mapping algorithm names itself.
@@ -2148,7 +2148,7 @@ mod tests {
             .expect("a seeded handle is projected");
         assert_eq!(derived.foundations(), 0, "nothing has been derived yet");
         assert_eq!(derived.derives, 0);
-        assert_eq!(derived.maps, 0, "nothing has been attached yet");
+        assert_eq!(derived.attaches, 0, "nothing has been attached yet");
         assert!(derived.descriptor_resident, "its descriptor is right here");
     }
 
@@ -2275,13 +2275,13 @@ mod tests {
 
     #[test]
     fn an_attachment_draws_over_its_node_and_nothing_else_draws() {
-        // One host MAP over a member, one host MAP over a node this lattice
-        // does not reach, and one MAP signed by another key. Only the first is
+        // One host ATTACH over a member, one host ATTACH over a node this lattice
+        // does not reach, and one ATTACH signed by another key. Only the first is
         // believed for a reached node, so only it may draw; the other two are
         // counted so the picture does not read as complete. Nothing is drawn
-        // for the member no MAP names.
+        // for the member no ATTACH names.
         use triblespace_core::blob::encodings::succinctarchive::SuccinctArchiveBlob;
-        use triblespace_core::collection::records::{CollectionData, CollectionMap};
+        use triblespace_core::collection::records::{CollectionAttach, CollectionData};
         use triblespace_core::collection::CollectionStore;
         let host = member_host();
         let mut store = MemoryRepo::for_host(host.verifying_key());
@@ -2299,16 +2299,16 @@ mod tests {
         let attachment = CollectionData::new([7; 32]);
         let stranger = ed25519_dalek::SigningKey::from_bytes(&[92; 32]);
         for map in [
-            CollectionMap::sign(&host, attached.handle(), first.data(), attachment),
-            CollectionMap::sign(
+            CollectionAttach::sign(&host, attached.handle(), first.data(), attachment),
+            CollectionAttach::sign(
                 &host,
                 attached.handle(),
                 CollectionData::new([8; 32]),
                 CollectionData::new([9; 32]),
             ),
-            CollectionMap::sign(&stranger, attached.handle(), second.data(), attachment),
+            CollectionAttach::sign(&stranger, attached.handle(), second.data(), attachment),
         ] {
-            store.insert(CollectionRecord::Map(map)).unwrap();
+            store.insert(CollectionRecord::Attach(map)).unwrap();
         }
 
         let snapshot = store.snapshot().unwrap();
@@ -2336,7 +2336,7 @@ mod tests {
                 attachment: attachment.raw,
                 resident: false,
             }],
-            "only the host's MAP over a reached member draws"
+            "only the host's ATTACH over a reached member draws"
         );
     }
 

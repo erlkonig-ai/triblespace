@@ -278,7 +278,7 @@ fn valid_caches_require_disposition_for_every_signer_and_arity() {
         assert!(matches!(
             convert(Input::TaggedCollection(&bytes), Some(&key(7))).outcome,
             Outcome::Unresolved(Unresolved::CacheDispositionRequired {
-                kind: Kind::Map,
+                kind: Kind::Attach,
                 ..
             })
         ));

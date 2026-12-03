@@ -27,7 +27,7 @@ mod family_tests {
             commits: 0,
             merges: 0,
             derives: 0,
-            maps: 0,
+            attaches: 0,
             foundations_resident: 0,
             unadmitted: 0,
         }
@@ -919,14 +919,14 @@ fn render_lattice(ui: &mut egui::Ui, frame: &Frame, selected: &mut Option<[u8; 3
             chain.reverse();
             let focus = &collections[index];
             ui.small(format!(
-                "{} · {} commit / {} derive · {} of {} resident · {} merge / {} map stored{}",
+                "{} · {} commit / {} derive · {} of {} resident · {} merge / {} attach stored{}",
                 focus.label(),
                 focus.commits,
                 focus.derives,
                 focus.foundations_resident,
                 focus.foundations(),
                 focus.merges,
-                focus.maps,
+                focus.attaches,
                 match focus.descriptor_resident {
                     true => "",
                     false => " · descriptor not resident here",
@@ -1089,7 +1089,7 @@ fn render_members(
                     true => LatticePresence::Present,
                     false => LatticePresence::Absent,
                 },
-                // A MAP needs no grant: the host's own is believed as it
+                // An ATTACH needs no grant: the host's own is believed as it
                 // stands. What can still be waiting is the node it indexes,
                 // so the attachment says what its anchor says.
                 admission: nodes_ref[mark.anchor].admission,
@@ -1155,7 +1155,7 @@ fn render_members(
          still waits. Another key's MERGEs are not believed and are not drawn. \
          Up and to the right of a member, one step per layer, stand the attachments \
          the attached collections ticked in the dependency card give it: one small \
-         circle per MAP of this host's, dashed when its bytes are not here. A member \
+         circle per ATTACH of this host's, dashed when its bytes are not here. A member \
          with nothing above it has no attachment; none is invented for it.",
     );
 }
@@ -1270,7 +1270,7 @@ fn render_attached_tree(
         });
     }
     ui.small(
-        "Ticked layers stand over the member lattice in depth. Only the host's MAPs \
+        "Ticked layers stand over the member lattice in depth. Only the host's ATTACHes \
          over a node drawn there are overlaid; the rest are counted here and drawn \
          nowhere.",
     );

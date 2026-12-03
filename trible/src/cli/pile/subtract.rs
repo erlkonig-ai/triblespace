@@ -55,7 +55,7 @@ pub(super) struct Request {
 /// The identity a non-blob frame is compared by.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Identity {
-    /// BLAKE3 of the canonical signed COMMIT/MERGE/DERIVE/MAP bytes.
+    /// BLAKE3 of the canonical signed COMMIT/MERGE/DERIVE/ATTACH bytes.
     Collection([u8; 32]),
     /// BLAKE3 of the canonical capability-proof body.
     Proof([u8; 32]),
@@ -110,7 +110,7 @@ enum Item {
 /// assert or retract in any framing, whose meaning was their replay order,
 /// and every other record not in the current framing (V1, unenveloped V3,
 /// the 36-byte legacy envelope) unless its content is native. Blobs,
-/// COMMIT/MERGE/DERIVE/MAP, AUTH proofs and current WANTs keep their native
+/// COMMIT/MERGE/DERIVE/ATTACH, AUTH proofs and current WANTs keep their native
 /// contracts; current-framed retired and unknown kinds stay as they are.
 fn wraps(record: &PileRecord, current: bool) -> bool {
     match record.content {
@@ -196,7 +196,7 @@ fn classify_native(record: &PileRecord, frame: &[u8]) -> (&'static str, Item) {
                 CollectionRecord::Commit(_) => "COMMIT",
                 CollectionRecord::Merge(_) => "MERGE",
                 CollectionRecord::Derive(_) => "DERIVE",
-                CollectionRecord::Map(_) => "MAP",
+                CollectionRecord::Attach(_) => "ATTACH",
             };
             (
                 label,

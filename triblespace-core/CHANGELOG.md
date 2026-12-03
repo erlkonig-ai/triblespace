@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The MAP record is renamed ATTACH, matching `attach`, `ensure_attached` and
+  `maintain_attached`. `CollectionMap` is `CollectionAttach`,
+  `CollectionRecord::Map` is `CollectionRecord::Attach`, `EncodedMap` is
+  `EncodedAttach`, `MapMapping` is `AttachMapping`, `KIND_COLLECTION_MAP` is
+  `KIND_COLLECTION_ATTACH`, `COLLECTION_MAP_BYTES_LEN` is
+  `COLLECTION_ATTACH_BYTES_LEN`, and `CollectionRecordView::as_map` is
+  `as_attach`. No byte changes: the kind marker
+  `4C8850C0…FF3D9` is the same opaque constant, the published description keeps
+  its old name and text (it is the marker's preimage), and existing records
+  read, verify and fingerprint as before.
 - `StoreDependencies::records` and `::blobs` are now `DependencySet`s, PATCH
   sets of fixed-width keys, so cloning a retained read-set shares structure
   instead of copying every consulted selector and hash (measured on a 100k +

@@ -502,7 +502,7 @@ fn ordinary_derived_operations_use_only_resident_immediate_source_support() {
                 CollectionRecord::Derive(record) => record.collection(),
                 CollectionRecord::Merge(record) => record.collection(),
                 CollectionRecord::Commit(_) => panic!("downstream work must not author roots"),
-                CollectionRecord::Map(_) => panic!("nothing here is attached"),
+                CollectionRecord::Attach(_) => panic!("nothing here is attached"),
             };
             assert_eq!(
                 collection,
@@ -587,7 +587,7 @@ fn ordinary_derived_operations_ignore_pending_immediate_source_output() {
                 CollectionRecord::Derive(record) => record.collection(),
                 CollectionRecord::Merge(record) => record.collection(),
                 CollectionRecord::Commit(_) => panic!("downstream work must not author roots"),
-                CollectionRecord::Map(_) => panic!("nothing here is attached"),
+                CollectionRecord::Attach(_) => panic!("nothing here is attached"),
             };
             assert_eq!(
                 collection,

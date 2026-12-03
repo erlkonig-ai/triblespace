@@ -47,7 +47,7 @@ pub struct UpgradeArgs {
 /// What the raw records of one pile say about the path it needs.
 #[derive(Default)]
 struct Kinds {
-    /// /32 kinds (COMMIT, MERGE, DERIVE, MAP of the deployed format).
+    /// /32 kinds (COMMIT, MERGE, DERIVE, ATTACH of the deployed format).
     deployed32: usize,
     /// Every other opaque frame, by its kind bytes in hex.
     dead_end: BTreeMap<String, usize>,

@@ -104,7 +104,7 @@ fn shared_payload_counts_once_in_each_collection_and_selection_is_exact() {
     let ordinary = list(&path, &[], false);
     let original = std::fs::read(&path).unwrap();
     let measured = list(&path, &roots, true);
-    assert!(measured.contains("local MERGE and MAP index results"));
+    assert!(measured.contains("local MERGE and ATTACH index results"));
     for (root, baseline) in roots.into_iter().zip(baseline) {
         let measured = row(&measured, root);
         assert_eq!(measured, (baseline.0 + 4097 + 38, baseline.1 + 2, 0));

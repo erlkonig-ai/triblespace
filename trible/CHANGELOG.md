@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 
+- The MAP record is called ATTACH in output. `pile verify` prints `ATTACH=`
+  instead of `MAP=`; `pile collection log` prints `attaches=` in its record
+  counts and `attach` for each record; `pile collection maintain` and
+  `maintain-all` print `attaches a -> b` instead of `maps a -> b`; `pile
+  diagnose` classifies the record as `collection-attach`; the lattice-v3
+  filter and `pile subtract` name the role `ATTACH`; the dashboard prints `N
+  attach stored`. Stored bytes are unchanged.
+
 - Indexed search and dashboard health report missing persisted attachments
   instead of constructing transient residual fact indexes during reads.
 

@@ -340,7 +340,7 @@ impl CollectionEncoding for LatestBlob {
 }
 
 /// Project state identities and the superseded targets named by `observes`.
-pub fn latest_states(observes: Id) -> impl super::MapMapping<Target = LatestBlob> {
+pub fn latest_states(observes: Id) -> impl super::AttachMapping<Target = LatestBlob> {
     super::CanonicalAttachment::<LatestBlob>::new(observes)
 }
 
@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(frozen.support().len(), 2);
         assert_eq!(caught_up.attached(target).unwrap().support().len(), 3);
         // Three commits sit below the root's fan-in, so the parent has no
-        // merge: one MAP per commit, and the reads above were across them.
+        // merge: one ATTACH per commit, and the reads above were across them.
         let target_records: Vec<_> = caught_up
             .records()
             .unwrap()
@@ -1109,7 +1109,7 @@ mod tests {
         assert_eq!(target_records.len(), 3);
         assert!(target_records
             .iter()
-            .all(|record| matches!(record, super::super::CollectionRecord::Map(_))));
+            .all(|record| matches!(record, super::super::CollectionRecord::Attach(_))));
     }
 
     #[test]

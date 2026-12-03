@@ -18,7 +18,7 @@
 //!   input is the locator of a source foundation, not a node of this lattice.
 //! - `MERGE(c; a1..ak -> result)` — `coverage(result) ∪= coverage(a1) ∪ … ∪
 //!   coverage(ak)`, all or nothing; a merge is compaction inside one lattice.
-//! - `MAP(attached; node -> attachment)` — no row at all: the attachment is
+//! - `ATTACH(attached; node -> attachment)` — no row at all: the attachment is
 //!   recorded against the node in [`Coverage::attachments`], and its support
 //!   is the node's support in the parent, looked up there.
 //!
@@ -39,7 +39,7 @@
 //! put there by `cat` or by anyone who can write the bucket, is believed. It
 //! also says nothing about a bug in the host's own computation, whose merges
 //! are believed as signed. An index without a host believes no MERGE at all,
-//! and its frontier is every believed foundation. A MAP is believed on the
+//! and its frontier is every believed foundation. An ATTACH is believed on the
 //! same ground as a MERGE, the host's key alone: an attachment adds no data.
 //! Whether its node is believed is the reader's question, answered by
 //! reaching the node in the parent's lattice; the fold stays collection-local.
@@ -154,7 +154,7 @@ type OwnerSet = PATCH<96, triple_key::Schema, ()>;
 /// `collection || locator || output`: every believed leaf of a derived
 /// collection, keyed by the locator of the source foundation it maps.
 type LeafSet = PATCH<96, triple_key::Schema, ()>;
-/// `attached || node || attachment`: every believed MAP, keyed by the parent
+/// `attached || node || attachment`: every believed ATTACH, keyed by the parent
 /// node it indexes.
 type AttachmentSet = PATCH<96, triple_key::Schema, ()>;
 
@@ -194,7 +194,7 @@ pub struct Coverage {
     /// apart until it is, so [`Self::producers`] reads exactly the driven
     /// ones by their result, the MERGE relation's own key.
     joins: Joins,
-    /// `attached || node || attachment` for every believed MAP: the host's
+    /// `attached || node || attachment` for every believed ATTACH: the host's
     /// own attachments, keyed by the node they index. No support is kept:
     /// an attachment stands for its node's support in the parent.
     attachments: AttachmentSet,
@@ -431,7 +431,7 @@ impl Coverage {
         leaves
     }
 
-    /// The attachments the host's believed MAPs give `node` in `attached`,
+    /// The attachments the host's believed ATTACHes give `node` in `attached`,
     /// ascending. One, unless the host mapped the node twice to different
     /// bytes. Whether the node itself is believed is not asked here: a
     /// reader reaches it in the parent's lattice first.
@@ -499,7 +499,7 @@ pub enum Attestation {
         result: CollectionData,
     },
     /// This attachment indexes this node of the attached collection's
-    /// parent: a MAP. It is no node of any lattice and widens no support.
+    /// parent: an ATTACH. It is no node of any lattice and widens no support.
     Attachment {
         node: CollectionData,
         attachment: CollectionData,
@@ -529,7 +529,7 @@ impl Attestation {
                 locator: derive.input(),
                 output: derive.output(),
             },
-            CollectionRecord::Map(map) => Self::Attachment {
+            CollectionRecord::Attach(map) => Self::Attachment {
                 node: map.node(),
                 attachment: map.attachment(),
             },
@@ -587,7 +587,7 @@ pub enum Admittance {
 /// foundation naming it: whether it is a root, derived or attached, and
 /// whether this signer may write it.
 ///
-/// Admission is asked only for COMMIT and DERIVE. A MERGE or a MAP is
+/// Admission is asked only for COMMIT and DERIVE. A MERGE or an ATTACH is
 /// believed on the index's host key alone, with no WRITE check: neither adds
 /// a foundation, and whether a merge's inputs are believed is the fold's own
 /// question. A MERGE still asks [`Self::source`], so that one aimed at an
@@ -617,7 +617,7 @@ pub enum SourceResolution {
     /// The collection this one derives from.
     Derived(CollectionHandle),
     /// An attached collection: an index of another collection's nodes. It
-    /// holds no foundations and no merges; only a MAP attests anything about
+    /// holds no foundations and no merges; only an ATTACH attests anything about
     /// it.
     Attached,
     /// This descriptor is not resident, so the question has no answer yet. An

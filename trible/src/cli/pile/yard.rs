@@ -124,7 +124,7 @@ pub enum YardCommand {
     /// Every distinct item of the inputs is written once, in the order first
     /// met, under its native contract: blobs by hash, with a hash-valid
     /// occurrence (a corrupt one is harmless when any input holds a valid
-    /// copy); COMMIT, MERGE, DERIVE, MAP, AUTH proofs and WANTs by their
+    /// copy); COMMIT, MERGE, DERIVE, ATTACH, AUTH proofs and WANTs by their
     /// native identity; current-framed retired kinds by their exact bytes.
     /// Current-framed frames of a kind this reader cannot interpret cannot
     /// be assumed idempotent and are written at every occurrence, in input

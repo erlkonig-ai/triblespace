@@ -6680,7 +6680,7 @@ mod attach_dependencies {
 
     use crate::blob::encodings::succinctarchive::SuccinctArchiveBlob;
     use crate::collection::records::{mapping_algorithm, KIND_COLLECTION_MAPPING};
-    use crate::collection::{CollectionAttachment, CoverageRead, MapMapping, MERGE_FAN_IN};
+    use crate::collection::{CollectionAttachment, CoverageRead, AttachMapping, MERGE_FAN_IN};
     use crate::macros::entity;
     use crate::metadata;
 
@@ -6699,7 +6699,7 @@ mod attach_dependencies {
     /// Succinct attachments that need the node's [`witness`] to be here.
     struct Witnessed;
 
-    impl MapMapping for Witnessed {
+    impl AttachMapping for Witnessed {
         type Target = SuccinctArchiveBlob;
 
         fn fragment(&self) -> Fragment {
@@ -6737,7 +6737,7 @@ mod attach_dependencies {
     }
 
     /// A store that asks other holders, who hold what it was offered. It
-    /// records each blob asked for, and how many MAPs had been published
+    /// records each blob asked for, and how many ATTACHes had been published
     /// when it was.
     struct Holders {
         inner: MemoryRepo,
@@ -6812,7 +6812,7 @@ mod attach_dependencies {
         type InsertError = <MemoryRepo as CollectionStore>::InsertError;
 
         fn insert(&mut self, record: CollectionRecord) -> Result<(), Self::InsertError> {
-            if matches!(record, CollectionRecord::Map(_)) {
+            if matches!(record, CollectionRecord::Attach(_)) {
                 self.maps += 1;
             }
             self.inner.insert(record)
@@ -6862,14 +6862,14 @@ mod attach_dependencies {
             .records()
             .unwrap()
             .filter(|record| {
-                matches!(record, Ok(CollectionRecord::Map(map)) if map.attached() == attached.handle())
+                matches!(record, Ok(CollectionRecord::Attach(map)) if map.attached() == attached.handle())
             })
             .count()
     }
 
     /// One pass names every node's absent dependency, each as a group of
     /// its own, and ends without an error: nothing ends the walk at the first.
-    /// No node waiting on one is given a MAP, so all of them stay residual.
+    /// No node waiting on one is given an ATTACH, so all of them stay residual.
     #[test]
     fn one_pass_wants_every_absent_dependency() {
         let (mut store, _, attached, payloads) = rooted(3);
@@ -6905,7 +6905,7 @@ mod attach_dependencies {
 
     /// While the dependencies cannot be had, every node waiting on one is
     /// residual and the call ends; once a holder has them, the next call asks
-    /// for all of them before it publishes any MAP, and attaches every node.
+    /// for all of them before it publishes any ATTACH, and attaches every node.
     #[test]
     fn dependencies_arriving_turn_the_residual_into_attachments() {
         let (store, _, attached, payloads) = rooted(3);

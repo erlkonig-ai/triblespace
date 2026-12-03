@@ -29,8 +29,8 @@ use crate::trible::Fragment;
 
 use super::operation_snapshot::OperationFrontier;
 use super::{
-    descriptor, Collection, CollectionData, CollectionEncoding, CollectionHandle, DeriveMapping,
-    MapMapping,
+    descriptor, AttachMapping, Collection, CollectionData, CollectionEncoding, CollectionHandle,
+    DeriveMapping,
 };
 #[cfg(test)]
 use super::{CanonicalDerivation, CollectionDerivation};
@@ -1056,7 +1056,7 @@ pub(crate) async fn attach_acquiring_with<S, M>(
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store + AsyncBlobStoreAcquire,
-    M: MapMapping,
+    M: AttachMapping,
 {
     let mut budget = super::maintenance::AttachmentBudget::new(limit);
     acquiring(store, |store, unfetched, wanted, frontier| {

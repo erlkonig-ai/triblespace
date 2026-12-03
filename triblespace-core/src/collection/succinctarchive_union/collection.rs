@@ -3,8 +3,8 @@
 //! Both are attached to a `SimpleArchive` root:
 //!
 //! ```text
-//! SimpleArchive node --MAP--> SuccinctArchiveBlob
-//!                   --MAP--> Rank9AcceleratedSuccinctArchiveBlob
+//! SimpleArchive node --ATTACH--> SuccinctArchiveBlob
+//!                   --ATTACH--> Rank9AcceleratedSuccinctArchiveBlob
 //! ```
 //!
 //! the accelerator mapped from the same node's Succinct attachment. The

@@ -124,7 +124,7 @@ pub enum Command {
         /// Sum locally held payload bytes once per collection. Shared blobs
         /// count in each collection that holds them. Reads local reachable
         /// payloads to build native held inventories; never fetches or writes.
-        /// Excludes pile framing, local MERGE and MAP index results.
+        /// Excludes pile framing, local MERGE and ATTACH index results.
         #[arg(long)]
         bytes: bool,
         /// Limit --bytes to this exact handle or unambiguous collection name.
@@ -242,7 +242,7 @@ pub enum Command {
     ///
     /// An attached collection is an index of the root's nodes that every host
     /// holding a node computes for itself: its descriptor is the parent's
-    /// handle and the mapping, with no policy, and its records are MAPs this
+    /// handle and the mapping, with no policy, and its records are ATTACHes this
     /// host signs and nobody else believes. Registering it needs no key; it
     /// publishes the descriptor only. rank9 also registers the Succinct
     /// attachment it reads, and names it.
@@ -306,7 +306,7 @@ pub enum Command {
         snippet: bool,
         /// Signing key whose merges and attachments the read believes
         /// (default: TRIBLESPACE_KEY or self.key beside the pile, when it
-        /// loads). Without a key the read believes no MAP, so every
+        /// loads). Without a key the read believes no ATTACH, so every
         /// foundation is unattached: nothing is searched.
         #[arg(long)]
         key: Option<PathBuf>,
@@ -950,12 +950,12 @@ struct Refs {
     /// Derives naming this collection as their target.
     derives_into: usize,
     /// Maps attaching into this collection.
-    maps: usize,
+    attaches: usize,
 }
 
 impl Refs {
     fn total(&self) -> usize {
-        self.commits + self.merges + self.derives_from + self.derives_into + self.maps
+        self.commits + self.merges + self.derives_from + self.derives_into + self.attaches
     }
 }
 
@@ -979,8 +979,8 @@ fn referenced_collections(snapshot: &PileSnapshot) -> Result<BTreeMap<Collection
             CollectionRecord::Derive(derive) => {
                 refs.entry(derive.collection()).or_default().derives_into += 1;
             }
-            CollectionRecord::Map(map) => {
-                refs.entry(map.collection()).or_default().maps += 1;
+            CollectionRecord::Attach(map) => {
+                refs.entry(map.collection()).or_default().attaches += 1;
             }
         }
     }
@@ -1436,7 +1436,7 @@ fn run_list(
             drop(work);
             snapshot = pile.snapshot().map_err(|e| anyhow!("held result: {e:?}"))?;
             println!("byte accounting at pile prefix {}: locally held payload bytes; shared blobs count once in each row", prefix.unwrap());
-            println!("excludes framing, local MERGE and MAP index results; DIRECT_ABSENT counts absent descriptor/foundation references, not all transitive missing content; known inventory is not completeness");
+            println!("excludes framing, local MERGE and ATTACH index results; DIRECT_ABSENT counts absent descriptor/foundation references, not all transitive missing content; known inventory is not completeness");
         }
         let byte_columns = if bytes {
             rows.iter()
@@ -1451,7 +1451,7 @@ fn run_list(
         }
         // A row's trailing columns are the same question for every section, so
         // they are built once here. An attached descriptor has no policy by
-        // design (a MAP is believed only under the host's own key), so its
+        // design (an ATTACH is believed only under the host's own key), so its
         // policy columns are absent, not invalid.
         let tail = |row: &Enumerated, attached: bool| -> Vec<String> {
             let policies = match row.fields.facts() {
@@ -1905,13 +1905,13 @@ fn run_show(path: PathBuf, reference: String) -> Result<()> {
             .map(|row| row.refs)
             .unwrap_or_default();
         println!(
-            "records:        {} (commits={} merges={} derives-from={} derives-into={} maps={})",
+            "records:        {} (commits={} merges={} derives-from={} derives-into={} attaches={})",
             counts.total(),
             counts.commits,
             counts.merges,
             counts.derives_from,
             counts.derives_into,
-            counts.maps,
+            counts.attaches,
         );
         Ok(())
     })();
@@ -1955,13 +1955,13 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         }
         println!();
         println!(
-            "records: {} (commits={} merges={} derives-from={} derives-into={} maps={})",
+            "records: {} (commits={} merges={} derives-from={} derives-into={} attaches={})",
             row.refs.total(),
             row.refs.commits,
             row.refs.merges,
             row.refs.derives_from,
             row.refs.derives_into,
-            row.refs.maps,
+            row.refs.attaches,
         );
         println!();
 
@@ -2017,9 +2017,9 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
                         short(derive.output().raw),
                     );
                 }
-                CollectionRecord::Map(map) => {
+                CollectionRecord::Attach(map) => {
                     println!(
-                        "map     {:X}  node={}  attachment={}  signer={signer}  signature={signature}",
+                        "attach  {:X}  node={}  attachment={}  signer={signer}  signature={signature}",
                         fingerprint,
                         short(map.node().raw),
                         short(map.attachment().raw),
@@ -2400,10 +2400,10 @@ fn print_maintenance_event(event: crate::maintenance::Event) {
             ..
         } => {
             println!(
-                "maintained blake3:{} in {:.1} s: commits {} -> {}, merges {} -> {}, derives {} -> {}, maps {} -> {}",
+                "maintained blake3:{} in {:.1} s: commits {} -> {}, merges {} -> {}, derives {} -> {}, attaches {} -> {}",
                 handle_hex(collection), elapsed.as_secs_f64(),
                 before.commits, after.commits, before.merges, after.merges,
-                before.derives, after.derives, before.maps, after.maps,
+                before.derives, after.derives, before.attaches, after.attaches,
             );
         }
         Event::HopFinished {
@@ -2483,7 +2483,7 @@ fn run_maintain(
         let _entered = runtime.enter();
         crate::cli::util::shutdown_signal()?
     };
-    // The fold believes the MERGEs and MAPs of the key this pass signs with,
+    // The fold believes the MERGEs and ATTACHes of the key this pass signs with,
     // and no other key's.
     let mut pile = open_refreshed_as(&path, signer.verifying_key())?;
     let mut telemetry = match telemetry_config {
@@ -2839,11 +2839,11 @@ fn derive_nvfp4(
 
 /// Why a search read no attachment at all, and what would give it one.
 ///
-/// Only the host's MAPs are believed, so an empty cover over a parent that
+/// Only the host's ATTACHes are believed, so an empty cover over a parent that
 /// has foundations says as much about the key the read opened as about
 /// maintenance: with no key nothing is ever attached, and a key that did not
 /// maintain this pile sees none of the maintaining key's attachments. With a
-/// key, the cover is also empty when that key's MAPs are here but none of
+/// key, the cover is also empty when that key's ATTACHes are here but none of
 /// their attachments' bytes is, so the message names both causes;
 /// maintaining with the key repairs either.
 fn unsearched(host: Option<VerifyingKey>, residual: usize) -> String {
@@ -3009,7 +3009,7 @@ fn run_search(
         bigram_tokens, code_tokens, hash_tokens, ngram_tokens, BigramHash, NgramHash, WordHash,
     };
 
-    // Only the host's MAPs are believed: opened as the key it would sign
+    // Only the host's ATTACHes are believed: opened as the key it would sign
     // with, the read takes that key's attachments.
     use super::{open_refreshed_with, reading_host};
     let host = reading_host(key.as_deref(), &path)?;

@@ -64,7 +64,7 @@ fn record_kinds(store: &mut MemoryRepo) -> (usize, usize, usize, usize) {
             CollectionRecord::Commit(_) => counts.0 += 1,
             CollectionRecord::Merge(_) => counts.1 += 1,
             CollectionRecord::Derive(_) => counts.2 += 1,
-            CollectionRecord::Map(_) => counts.3 += 1,
+            CollectionRecord::Attach(_) => counts.3 += 1,
         }
     }
     counts
@@ -150,7 +150,7 @@ fn bulk_attachment_discovery_matches_single_parent_order() {
 #[test]
 fn ensure_downstream_makes_a_commit_readable_through_every_attachment_and_publishes_no_merge() {
     let owner = key(2);
-    // The owner carries the root and signs the MAPs, so the store is its host.
+    // The owner carries the root and signs the ATTACHes, so the store is its host.
     let mut store = MemoryRepo::for_host(owner.verifying_key());
     let pair = pair(&mut store, "ensured", &owner);
     store.commit(pair.source, &owner, fragment("one")).unwrap();
@@ -239,7 +239,7 @@ fn a_key_that_is_not_the_host_fails_and_an_unknown_representation_is_named_not_g
         .commit(pair.source, &owner, fragment("guarded again"))
         .unwrap();
 
-    // Only the host's MAPs are believed: another key has nothing to sign.
+    // Only the host's ATTACHes are believed: another key has nothing to sign.
     assert!(matches!(
         block_on(ensure_downstream(
             &mut store,
@@ -389,14 +389,14 @@ fn one_attached_collection_failing_leaves_the_others_upkept() {
 fn a_descriptor_naming_another_mapping_is_left_to_whoever_registered_it() {
     use triblespace_core::blob::Blob;
     use triblespace_core::collection::{
-        CollectionAttachment, CollectionData, CollectionOperationError, MapMapping,
+        CollectionAttachment, CollectionData, CollectionOperationError, AttachMapping,
     };
     use triblespace_core::repo::StoreRead;
 
     /// Succinct attachments built by a mapping that is not the canonical
     /// one: same encoding, another algorithm in the descriptor.
     struct OtherWay;
-    impl MapMapping for OtherWay {
+    impl AttachMapping for OtherWay {
         type Target = SuccinctArchiveBlob;
         fn fragment(&self) -> Fragment {
             use triblespace_core::collection::{KIND_COLLECTION_MAPPING, mapping_algorithm};

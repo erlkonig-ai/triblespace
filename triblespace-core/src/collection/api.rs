@@ -44,8 +44,8 @@ use super::{
     DerivedSnapshot, RecordDecodeError, SourceLocator, TryFromCoverError,
 };
 use super::{
-    AdmissionPolicy, AttachedSnapshot, CanonicalAttachment, CanonicalDerivation,
-    CollectionAttachment, CollectionDerivation, CollectionPolicy, DeriveMapping, MapMapping,
+    AdmissionPolicy, AttachMapping, AttachedSnapshot, CanonicalAttachment, CanonicalDerivation,
+    CollectionAttachment, CollectionDerivation, CollectionPolicy, DeriveMapping,
 };
 
 /// Failure to discover the resident capability evidence used for collection
@@ -1666,7 +1666,7 @@ pub trait CollectionSnapshotExt: StoreRead + Sized {
     /// immutable snapshot: the attached cover.
     ///
     /// For each node of the parent's frontier, widest first, its usable
-    /// attachment is taken -- a MAP the host signed, whose bytes and
+    /// attachment is taken -- an ATTACH the host signed, whose bytes and
     /// representation dependencies are here -- and otherwise the
     /// attachments of the highest nodes beneath it that have one, found
     /// through the host's own merges. The parent foundations no taken
@@ -1911,16 +1911,16 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
     ///
     /// Pass a named recipe such as
     /// [`simple_to_succinct()`](super::succinctarchive_union::simple_to_succinct),
-    /// or supply your own [`MapMapping`].
+    /// or supply your own [`AttachMapping`].
     /// The descriptor names the parent and the mapping. Registering it
-    /// stores the descriptor closure without publishing any MAP records.
+    /// stores the descriptor closure without publishing any ATTACH records.
     fn attach<M>(
         &mut self,
         parent: Collection<SimpleArchive>,
         mapping: M,
     ) -> Result<Collection<M::Target>, CollectionRegistrationError<<Self as BlobStorePut>::PutError>>
     where
-        M: MapMapping,
+        M: AttachMapping,
     {
         let descriptor = descriptor::attaching_with(parent.handle(), &mapping);
         M::Target::validate_descriptor(&descriptor).map_err(|source| {
@@ -1935,9 +1935,9 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
     /// what a write calls after its commit, so the commit is readable
     /// through the attached collection. No merge is published.
     ///
-    /// Every MAP is signed by `signing_key`, which must be the store's host
+    /// Every ATTACH is signed by `signing_key`, which must be the store's host
     /// ([`CollectionRealizationError::HostMismatch`] otherwise): only the
-    /// host's MAPs are believed. A mapping reading a sibling attached
+    /// host's ATTACHes are believed. A mapping reading a sibling attached
     /// collection finds that sibling's attachments here, so ensure the
     /// sibling first.
     fn ensure_attached<'a, T>(
@@ -1960,7 +1960,7 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         signing_key: &'a SigningKey,
     ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
     where
-        M: MapMapping,
+        M: AttachMapping,
         Self: Store + AsyncBlobStoreAcquire + Send,
         Handle<M::Target>: InlineEncoding,
     {
@@ -1992,7 +1992,7 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         signing_key: &'a SigningKey,
     ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
     where
-        M: MapMapping,
+        M: AttachMapping,
         Self: Store + AsyncBlobStoreAcquire + Send,
         Handle<M::Target>: InlineEncoding,
     {
@@ -2048,7 +2048,7 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         limit: super::AttachmentLimit,
     ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
     where
-        M: MapMapping,
+        M: AttachMapping,
         Self: Store + AsyncBlobStoreAcquire + Send,
         Handle<M::Target>: InlineEncoding,
     {

@@ -289,7 +289,7 @@ where
         upkeep: Upkeep,
     ) -> impl Future<Output = Result<Realized, CollectionRealizationError>> + Send;
 
-    /// Realize one attached collection under `upkeep`, signing its MAPs with
+    /// Realize one attached collection under `upkeep`, signing its ATTACHes with
     /// `signer`, which must be the store's host, or say that this realizer
     /// does not know it.
     fn realize_attached(
@@ -357,7 +357,7 @@ where
 /// Take one attached collection of a known encoding as far as asked through
 /// its canonical mapping, or answer [`Realized::Unknown`] when its
 /// descriptor names another mapping. There is no WRITE check: an attached
-/// collection has no policy, and its MAPs are believed on the host's key.
+/// collection has no policy, and its ATTACHes are believed on the host's key.
 pub async fn realize_attached_as<S, T>(
     store: &mut S,
     attached: &Attached,
@@ -471,7 +471,7 @@ pub struct UpkeepReport {
 /// [`UpkeepReport::failed_attached`], and the rest are still taken up, a
 /// collection derived from a failed one too, from what the failed one does
 /// hold. Only a signer that is not the store's host stops the pass, because
-/// no collection believes its MERGEs or MAPs.
+/// no collection believes its MERGEs or ATTACHes.
 pub async fn upkeep_downstream<S, R>(
     store: &mut S,
     source: CollectionHandle,

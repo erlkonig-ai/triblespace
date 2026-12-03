@@ -25,7 +25,7 @@ fn main() {
     let signing_key = SigningKey::generate(&mut OsRng);
     let authority = signing_key.verifying_key();
     // The pile is opened as the key that maintains it: only its own MERGEs
-    // and MAPs are believed.
+    // and ATTACHes are believed.
     let mut pile = Pile::open_as(&path, authority).expect("open pile");
     pile.refresh().expect("load pile");
     let policy = CollectionPolicy::new(

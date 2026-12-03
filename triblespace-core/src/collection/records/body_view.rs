@@ -28,7 +28,7 @@ impl Eq for CollectionRecordView {}
 enum Body {
     Commit(View<EncodedCommit>),
     Derive(View<EncodedDerive>),
-    Map(View<EncodedMap>),
+    Attach(View<EncodedAttach>),
     Merge(View<EncodedMerge>),
 }
 
@@ -68,7 +68,7 @@ impl CollectionRecordView {
         Self(match kind {
             KIND_COLLECTION_COMMIT => Body::Commit(bytes.view().expect("canonical COMMIT layout")),
             KIND_COLLECTION_DERIVE => Body::Derive(bytes.view().expect("canonical DERIVE layout")),
-            KIND_COLLECTION_MAP => Body::Map(bytes.view().expect("canonical MAP layout")),
+            KIND_COLLECTION_ATTACH => Body::Attach(bytes.view().expect("canonical ATTACH layout")),
             KIND_COLLECTION_MERGE => Body::Merge(bytes.view().expect("canonical MERGE layout")),
             _ => panic!("checked native collection kind"),
         }, None)
@@ -86,7 +86,7 @@ impl CollectionRecordView {
         match &self.0 {
             Body::Commit(v) => v.as_bytes(),
             Body::Derive(v) => v.as_bytes(),
-            Body::Map(v) => v.as_bytes(),
+            Body::Attach(v) => v.as_bytes(),
             Body::Merge(v) => v.as_bytes(),
         }
     }
@@ -96,7 +96,7 @@ impl CollectionRecordView {
         match &self.0 {
             Body::Commit(v) => v.clone().bytes(),
             Body::Derive(v) => v.clone().bytes(),
-            Body::Map(v) => v.clone().bytes(),
+            Body::Attach(v) => v.clone().bytes(),
             Body::Merge(v) => v.clone().bytes(),
         }
     }
@@ -113,9 +113,9 @@ impl CollectionRecordView {
             _ => None,
         }
     }
-    pub fn as_map(&self) -> Option<&View<EncodedMap>> {
+    pub fn as_attach(&self) -> Option<&View<EncodedAttach>> {
         match &self.0 {
-            Body::Map(v) => Some(v),
+            Body::Attach(v) => Some(v),
             _ => None,
         }
     }
@@ -139,7 +139,7 @@ impl CollectionRecordView {
         match &self.0 {
             Body::Commit(v) => CollectionRecord::Commit(v.to_record_trusted()),
             Body::Derive(v) => CollectionRecord::Derive(v.to_record_trusted()),
-            Body::Map(v) => CollectionRecord::Map(v.to_record_trusted()),
+            Body::Attach(v) => CollectionRecord::Attach(v.to_record_trusted()),
             Body::Merge(v) => CollectionRecord::Merge(v.to_record_trusted()),
         }
     }

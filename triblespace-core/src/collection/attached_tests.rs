@@ -1,5 +1,5 @@
 //! Attached collections: which attachments a reader uses, maintenance of
-//! the parent's frontier, the fold's treatment of MAPs, and the
+//! the parent's frontier, the fold's treatment of ATTACHes, and the
 //! cover-query equivalence law for every attachment this crate defines.
 
 use std::collections::BTreeSet;
@@ -19,10 +19,10 @@ use crate::collection::lww_register::{register_coordinates, LwwIndex, LwwRegiste
 use crate::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
 use crate::collection::{
     empty_metadata_handle, simplearchive_union, succinctarchive_union, AdmissionPolicy, Collection,
-    CollectionAttachment, CollectionCommit, CollectionData, CollectionDerive, CollectionEncoding,
-    CollectionMap, CollectionMerge, CollectionOperationError, CollectionPolicy, CollectionRead,
-    CollectionRealizationError, CollectionRecord, CollectionSnapshotExt, CollectionStore,
-    CollectionStoreExt, Cover, CoverageRead, SourceLocator, TryFromCover,
+    CollectionAttach, CollectionAttachment, CollectionCommit, CollectionData, CollectionDerive,
+    CollectionEncoding, CollectionMerge, CollectionOperationError, CollectionPolicy,
+    CollectionRead, CollectionRealizationError, CollectionRecord, CollectionSnapshotExt,
+    CollectionStore, CollectionStoreExt, Cover, CoverageRead, SourceLocator, TryFromCover,
 };
 use crate::id::{ExclusiveId, Id};
 use crate::inline::encodings::genid::GenId;
@@ -43,8 +43,8 @@ fn other() -> SigningKey {
     SigningKey::from_bytes(&[92; 32])
 }
 
-/// Count durable MAP additions, not a producer's reported work count.
-fn upkeep_with<M: super::MapMapping>(
+/// Count durable ATTACH additions, not a producer's reported work count.
+fn upkeep_with<M: super::AttachMapping>(
     store: &mut MemoryRepo,
     target: Collection<M::Target>,
     key: &SigningKey,
@@ -56,7 +56,7 @@ fn upkeep_with<M: super::MapMapping>(
             .unwrap()
             .records()
             .unwrap()
-            .filter(|record| matches!(record, Ok(CollectionRecord::Map(_))))
+            .filter(|record| matches!(record, Ok(CollectionRecord::Attach(_))))
             .count()
     };
     let before = maps(store);
@@ -90,7 +90,7 @@ fn named_recipes_preserve_canonical_attachment_descriptor_bytes() {
         store: &mut MemoryRepo,
         parent: Collection<SimpleArchive>,
         argument: T::Argument,
-        recipe: impl super::MapMapping<Target = T>,
+        recipe: impl super::AttachMapping<Target = T>,
     ) -> Collection<T> {
         let old = super::descriptor::attaching_with(
             parent.handle(),
@@ -157,7 +157,7 @@ fn succinct_root(
     (store, root, attached)
 }
 
-/// Map `node` through Succinct, store the image and publish `key`'s MAP.
+/// Map `node` through Succinct, store the image and publish `key`'s ATTACH.
 fn map_succinct(
     store: &mut MemoryRepo,
     attached: Collection<SuccinctArchiveBlob>,
@@ -173,7 +173,7 @@ fn map_succinct(
     let attachment = data(&image);
     store.put::<SuccinctArchiveBlob, _>(image).unwrap();
     store
-        .insert(CollectionRecord::Map(CollectionMap::sign(
+        .insert(CollectionRecord::Attach(CollectionAttach::sign(
             key,
             attached.handle(),
             node,
@@ -238,7 +238,7 @@ fn a_usable_attachment_is_taken() {
 }
 
 /// Eight commits carried into one merge, each commit attached, and the
-/// merge's attachment given by a MAP whose bytes are not here.
+/// merge's attachment given by an ATTACH whose bytes are not here.
 #[test]
 fn a_believed_map_whose_bytes_are_absent_is_descended() {
     let (mut store, root, attached) = succinct_root("absent-bytes");
@@ -261,7 +261,7 @@ fn a_believed_map_whose_bytes_are_absent_is_descended() {
         attachments.insert(map_succinct(&mut store, attached, *child, &host()));
     }
     store
-        .insert(CollectionRecord::Map(CollectionMap::sign(
+        .insert(CollectionRecord::Attach(CollectionAttach::sign(
             &host(),
             attached.handle(),
             merged[0],
@@ -308,7 +308,7 @@ fn a_resident_rank9_whose_succinct_child_is_absent_is_descended() {
         .put::<Rank9AcceleratedSuccinctArchiveBlob, _>(accelerated)
         .unwrap();
     store
-        .insert(CollectionRecord::Map(CollectionMap::sign(
+        .insert(CollectionRecord::Attach(CollectionAttach::sign(
             &host(),
             rank9.handle(),
             merged,
@@ -336,7 +336,7 @@ fn a_resident_rank9_whose_succinct_child_is_absent_is_descended() {
             .put::<Rank9AcceleratedSuccinctArchiveBlob, _>(image)
             .unwrap();
         store
-            .insert(CollectionRecord::Map(CollectionMap::sign(
+            .insert(CollectionRecord::Attach(CollectionAttach::sign(
                 &host(),
                 rank9.handle(),
                 *child,
@@ -353,7 +353,7 @@ fn a_resident_rank9_whose_succinct_child_is_absent_is_descended() {
     assert_eq!(view.iter().count(), 8);
 }
 
-/// Another key's MAP, arriving by `cat`, is never used, even with its bytes
+/// Another key's ATTACH, arriving by `cat`, is never used, even with its bytes
 /// here: the node stays in the residual.
 #[test]
 fn a_foreign_map_is_never_used() {
@@ -369,7 +369,7 @@ fn a_foreign_map_is_never_used() {
     assert!(coverage.attachments(attached.handle(), node).is_empty());
 }
 
-/// A MAP for a node the parent's lattice does not reach -- one only another
+/// An ATTACH for a node the parent's lattice does not reach -- one only another
 /// key's merge produced, or no node of the parent at all -- is never used.
 #[test]
 fn a_map_for_a_node_the_lattice_does_not_reach_is_never_used() {
@@ -570,7 +570,7 @@ fn a_foundation_without_an_attachment_is_the_residual() {
     assert_eq!(residual(&read), BTreeSet::from([absent]));
 }
 
-/// Supports and usability come from one observation: a MAP arriving, or an
+/// Supports and usability come from one observation: an ATTACH arriving, or an
 /// attachment's bytes arriving, moves an attached read off current.
 #[test]
 fn a_map_or_attachment_bytes_arriving_moves_the_read_off_current() {
@@ -580,7 +580,7 @@ fn a_map_or_attachment_bytes_arriving_moves_the_read_off_current() {
     let read = before.attached(attached).unwrap();
     assert!(read.is_current(&store.snapshot().unwrap()));
 
-    // The MAP first, its bytes not yet here.
+    // The ATTACH first, its bytes not yet here.
     let image = succinctarchive_union::derive_element(
         &before
             .get::<Blob<SimpleArchive>, _>(Handle::<SimpleArchive>::from_hash(node))
@@ -588,7 +588,7 @@ fn a_map_or_attachment_bytes_arriving_moves_the_read_off_current() {
     )
     .unwrap();
     store
-        .insert(CollectionRecord::Map(CollectionMap::sign(
+        .insert(CollectionRecord::Attach(CollectionAttach::sign(
             &host(),
             attached.handle(),
             node,
@@ -750,7 +750,7 @@ fn a_register_read_waits_for_durable_upkeep() {
     );
 }
 
-/// A register no MAP has ever reached -- a host where nothing has attached
+/// A register no ATTACH has ever reached -- a host where nothing has attached
 /// it yet -- reports pending until durable upkeep.
 #[test]
 fn a_register_nothing_attached_is_pending_until_upkeep() {
@@ -1023,18 +1023,18 @@ fn maintenance_attaches_the_frontier_the_carry_leaves() {
         commit(&mut store, root, row(byte, 2, 3));
     }
     let snapshot = block_on(store.maintain_attached(attached, &host())).unwrap();
-    let maps: Vec<CollectionMap> = snapshot
+    let maps: Vec<CollectionAttach> = snapshot
         .select_records(&BTreeSet::from([
             crate::collection::CollectionRecordSelector::Collection(attached.handle()),
         ]))
         .unwrap()
         .into_iter()
         .filter_map(|record| match record {
-            CollectionRecord::Map(map) => Some(map),
+            CollectionRecord::Attach(map) => Some(map),
             _ => None,
         })
         .collect();
-    assert_eq!(maps.len(), 1, "one MAP, for the merged node only");
+    assert_eq!(maps.len(), 1, "one ATTACH, for the merged node only");
     let merged = CoverageRead::coverage(&snapshot, &BTreeSet::from([root.handle()]))
         .unwrap()
         .frontier(root.handle())
@@ -1049,7 +1049,7 @@ fn maintenance_attaches_the_frontier_the_carry_leaves() {
     );
 }
 
-/// A key that is not the store's host cannot attach: its MAPs would be
+/// A key that is not the store's host cannot attach: its ATTACHes would be
 /// believed nowhere here.
 #[test]
 fn attaching_with_a_key_that_is_not_the_host_is_an_error() {
@@ -1096,7 +1096,7 @@ fn attached_collections_are_found_from_their_parent_siblings_first() {
     let succinct = store.attach(root, simple_to_succinct()).unwrap();
     let rank9 = store.attach(root, raw_to_rank9(succinct)).unwrap();
     let node = commit(&mut store, root, row(1, 2, 3));
-    // Discovery lists what holds a MAP; seed both.
+    // Discovery lists what holds an ATTACH; seed both.
     map_succinct(&mut store, succinct, node, &host());
     block_on(store.ensure_attached(rank9, &host())).unwrap();
     commit(&mut store, root, row(4, 5, 6));
@@ -1333,7 +1333,7 @@ where
         let attachment = build(&mut lattice.store, &bytes);
         lattice
             .store
-            .insert(CollectionRecord::Map(CollectionMap::sign(
+            .insert(CollectionRecord::Attach(CollectionAttach::sign(
                 &host(),
                 attached.handle(),
                 node,
@@ -1613,7 +1613,7 @@ fn lww_rows_split_between_an_attachment_and_a_raw_member_pair_up() {
     drop(snapshot);
     let attachment = build_lww(&mut store, &bytes);
     store
-        .insert(CollectionRecord::Map(CollectionMap::sign(
+        .insert(CollectionRecord::Attach(CollectionAttach::sign(
             &host(),
             attached.handle(),
             identity,
@@ -1847,7 +1847,7 @@ fn bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves() {
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.attached(attached).unwrap().residual().len(), left);
         for record in snapshot.records().unwrap() {
-            if let CollectionRecord::Map(map) = record.unwrap() {
+            if let CollectionRecord::Attach(map) = record.unwrap() {
                 assert!(foundations.contains(&map.node()));
             }
         }
@@ -1862,7 +1862,7 @@ fn bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves() {
 
 /// No query value exists between preparing writer work and publishing it.
 /// Concurrent arrivals stay pending; replay is idempotent and the host is
-/// checked again at publication, before any bytes or MAPs are stored.
+/// checked again at publication, before any bytes or ATTACHes are stored.
 #[test]
 fn staged_upkeep_requires_publication_and_preserves_scope() {
     let (mut store, root, attached) = succinct_root("staged-upkeep");
@@ -1952,7 +1952,7 @@ fn bounded_upkeep_with_another_host_stores_nothing() {
 #[test]
 fn stored_reads_do_not_invoke_even_a_resident_residual_mapping() {
     struct NeverMap;
-    impl super::MapMapping for NeverMap {
+    impl super::AttachMapping for NeverMap {
         type Target = SuccinctArchiveBlob;
         fn fragment(&self) -> Fragment {
             SuccinctArchiveBlob::fragment(&())
@@ -1994,7 +1994,7 @@ fn missing_first_dependency_does_not_starve_bounded_durable_progress() {
     use std::cell::Cell;
     thread_local! { static HOLE: Cell<Option<CollectionData>> = const { Cell::new(None) }; }
     struct Hole;
-    impl super::MapMapping for Hole {
+    impl super::AttachMapping for Hole {
         type Target = SuccinctArchiveBlob;
         fn fragment(&self) -> Fragment {
             SuccinctArchiveBlob::fragment(&())

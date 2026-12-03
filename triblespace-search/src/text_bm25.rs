@@ -41,7 +41,7 @@ use triblespace_core::blob::encodings::utf8string::UTF8String;
 use triblespace_core::blob::{Blob, TryFromBlob};
 use triblespace_core::collection::records::{mapping_algorithm, KIND_COLLECTION_MAPPING};
 use triblespace_core::collection::{
-    CollectionAttachment, CollectionData, CollectionOperationError, MapMapping,
+    AttachMapping, CollectionAttachment, CollectionData, CollectionOperationError,
 };
 use triblespace_core::id::{id_hex, ExclusiveId, Id};
 use triblespace_core::inline::encodings::genid::GenId;
@@ -323,7 +323,7 @@ impl CollectionAttachment for PortableBM25Blob {
     }
 }
 
-impl MapMapping for TextAttributeToBm25 {
+impl AttachMapping for TextAttributeToBm25 {
     type Target = PortableBM25Blob;
 
     fn fragment(&self) -> Fragment {
@@ -692,9 +692,9 @@ mod tests {
         use ed25519_dalek::SigningKey;
         use futures::executor::block_on;
         use triblespace_core::collection::{
-            simplearchive_union, AdmissionPolicy, CollectionMap, CollectionMerge, CollectionPolicy,
-            CollectionRecord, CollectionSnapshotExt, CollectionStore, CollectionStoreExt,
-            CoverageRead, TryFromCover,
+            simplearchive_union, AdmissionPolicy, CollectionAttach, CollectionMerge,
+            CollectionPolicy, CollectionRecord, CollectionSnapshotExt, CollectionStore,
+            CollectionStoreExt, CoverageRead, TryFromCover,
         };
         use triblespace_core::repo::BlobStoreGet;
 
@@ -828,7 +828,7 @@ mod tests {
                 drop(snapshot);
                 let attachment = store.put::<PortableBM25Blob, _>(image).unwrap();
                 store
-                    .insert(CollectionRecord::Map(CollectionMap::sign(
+                    .insert(CollectionRecord::Attach(CollectionAttach::sign(
                         &key,
                         target.handle(),
                         node,
@@ -882,7 +882,7 @@ mod tests {
     }
 
     /// The named case: one document present in two nodes, each attached by
-    /// a MAP, read back through the attached cover the store selects. The
+    /// an ATTACH, read back through the attached cover the store selects. The
     /// cover counts the document once, so its document frequency is not
     /// summed, and the scores are the union's. Leaving one node unattached
     /// names a gap; publishing its image makes a fresh stored read complete.
@@ -890,7 +890,7 @@ mod tests {
     fn a_document_present_in_two_nodes_is_counted_once() {
         use ed25519_dalek::SigningKey;
         use triblespace_core::collection::{
-            AdmissionPolicy, CollectionMap, CollectionPolicy, CollectionRecord,
+            AdmissionPolicy, CollectionAttach, CollectionPolicy, CollectionRecord,
             CollectionSnapshotExt, CollectionStore, CollectionStoreExt, TryFromCover,
         };
         use triblespace_core::repo::BlobStoreGet;
@@ -937,7 +937,7 @@ mod tests {
             drop(snapshot);
             let attachment = store.put::<PortableBM25Blob, _>(image).unwrap();
             store
-                .insert(CollectionRecord::Map(CollectionMap::sign(
+                .insert(CollectionRecord::Attach(CollectionAttach::sign(
                     &key,
                     target.handle(),
                     node,

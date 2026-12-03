@@ -158,14 +158,14 @@ pub const KIND_COLLECTION_DERIVE_V11: RawInline =
 #[allow(dead_code)] // Tombstone: this anchor must never be reused.
 pub const KIND_ID_COLLECTION_DERIVE_V11: Id = id_hex!("0EB3BCDAC8AAD655FEFB489D8E5B4410");
 
-/// Previous MAP body: attached, node, attachment, author, R, S.
+/// Previous ATTACH body: attached, node, attachment, author, R, S.
 /// No current decoder accepts this kind; generic opaque retention preserves it.
 #[cfg(test)]
-pub const KIND_COLLECTION_MAP_V1: RawInline =
+pub const KIND_COLLECTION_ATTACH_V1: RawInline =
     hex_literal::hex!("32E0D7333FD2AD1F567AE9A030814F95CA8F7F4A87C0DEAA275FB9DD8FC5F408");
 /// Historical description anchor, minted with `trible genid` on 2026-09-28.
 #[allow(dead_code)] // Tombstone: this anchor must never be reused.
-pub const KIND_ID_COLLECTION_MAP_V1: Id = id_hex!("ED7B98CD20AD9A4D172F037A08CC47F1");
+pub const KIND_ID_COLLECTION_ATTACH_V1: Id = id_hex!("ED7B98CD20AD9A4D172F037A08CC47F1");
 
 /// Archive one description fragment and take its content identity.
 ///
@@ -265,9 +265,13 @@ record_kinds! {
         "collection-derive-prefix-v1",
         "A canonical signed DERIVE assertion, exactly 224 bytes: kind32, target collection descriptor handle32, produced output digest32, source locator32, author Ed25519 public key32, signature R32, signature S32. The kind is the BLAKE3 handle of this description archive. The Ed25519 signature covers exactly the first 160 bytes, including the kind and author, with no additional domain or version. The assertion fingerprint is BLAKE3 of all 224 canonical bytes. Target and output are strong blob references; the locator is not a blob handle. The locator is BLAKE3 of the locator context 224DFBA2A0DE0FEC0A2073D78B8DCFEE91A037BC7749639A0D5E83DF307BA93A followed by the source foundation handle. The target descriptor names the source collection and mapping. Authorship does not establish WRITE admission or mapping correctness. Storage and wire carry these same bytes. Pile recovery framing is a separate 32-byte prefix; this canonical assertion fills the remainder of one 256-byte block.";
 
-    /// Canonical literal-prefix MAP; anchor minted with `trible genid` on 2026-10-17.
-    CollectionMapRecordV3 = KIND_ID_COLLECTION_MAP "3D52F26EC0A2852BF2ED998A3A8A56F5",
-        KIND_COLLECTION_MAP crate::collection::records::KIND_COLLECTION_MAP,
+    /// Canonical literal-prefix ATTACH; anchor minted with `trible genid` on 2026-10-17.
+    ///
+    /// The record was called MAP until 2026-12-03. The name and text below
+    /// are the preimage of [`KIND_COLLECTION_ATTACH`]'s bytes, which records
+    /// on disk already carry, so they keep the old name verbatim.
+    CollectionAttachRecordV3 = KIND_ID_COLLECTION_ATTACH "3D52F26EC0A2852BF2ED998A3A8A56F5",
+        KIND_COLLECTION_ATTACH crate::collection::records::KIND_COLLECTION_ATTACH,
         "collection-map-prefix-v1",
         "A canonical signed MAP assertion, exactly 224 bytes: kind32, attached collection descriptor handle32, produced attachment digest32, parent node digest32, author Ed25519 public key32, signature R32, signature S32. The kind is the BLAKE3 handle of this description archive. The Ed25519 signature covers exactly the first 160 bytes, including the kind and author, with no additional domain or version. The assertion fingerprint is BLAKE3 of all 224 canonical bytes. Attached collection and attachment are strong blob references; the parent node is not owned. The descriptor names the parent collection and mapping. A MAP adds no foundation and is not replicated; a reader believes only its own host's assertion for a reached parent node. Storage carries these canonical bytes. Pile recovery framing is a separate 32-byte prefix; this canonical assertion fills the remainder of one 256-byte block.";
 
@@ -353,6 +357,6 @@ mod tests {
         assert!(!writable.contains(&KIND_COLLECTION_MERGE_V8));
         assert!(!writable.contains(&KIND_COLLECTION_DERIVE_V9));
         assert!(!writable.contains(&KIND_COLLECTION_DERIVE_V11));
-        assert!(!writable.contains(&KIND_COLLECTION_MAP_V1));
+        assert!(!writable.contains(&KIND_COLLECTION_ATTACH_V1));
     }
 }

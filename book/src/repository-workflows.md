@@ -413,7 +413,7 @@ of requiring their residency in the frozen index. Call `view` on the
 selection to read the fixed stored cover, and check its `residual` for unread
 parent foundations. A complete operational value requires an empty residual
 in that observation. Explicit writer upkeep can use an acquiring reader for
-the mapping's named dependencies. A fresh observation sees its published MAPs.
+the mapping's named dependencies. A fresh observation sees its published ATTACHes.
 
 `AttachedSnapshot<AcquiringReader<R>, E>::into_frozen` removes only the adapter,
 retaining its exact original reader, chosen cover/support/residual and read-set.
@@ -642,18 +642,18 @@ inputs; unrelated resident blobs are never ambient semantic input.
 
 An index that only restates its root in another representation has no
 lattice of its own to keep. It is *attached*: its descriptor is the root's
-handle and the mapping, with no policy, and a `MAP` record signed by the store's
+handle and the mapping, with no policy, and an `ATTACH` record signed by the store's
 host names, for one node of the root's lattice, the attachment built from that
 node's own bytes:
 
 ```text
-SimpleArchive node --MAP--> SuccinctArchiveBlob
-                   --MAP--> Rank9AcceleratedSuccinctArchiveBlob
+SimpleArchive node --ATTACH--> SuccinctArchiveBlob
+                   --ATTACH--> Rank9AcceleratedSuccinctArchiveBlob
 ```
 
 An attached collection has no carry, no `COMMIT`, `DERIVE` or `MERGE` of its
 own, and no policy: every host builds its own attachments, and a store believes
-only the `MAP`s its own host signed, so another host's that reach it stay
+only the `ATTACH`es its own host signed, so another host's that reach it stay
 inert. `AttachedSnapshot::view` reads the selected attachments, and
 `AttachedSnapshot::residual` reports every parent foundation they leave
 uncovered, including foundations whose source bytes are resident.
@@ -661,7 +661,7 @@ uncovered, including foundations whose source bytes are resident.
 Register an attached collection with `store.attach(parent, mapping)`.
 Pass the recipe you want to run. The mapping supplies the output encoding
 and the algorithm and arguments stored in the descriptor. You can also
-pass your own `MapMapping` value, including one that produces the same
+pass your own `AttachMapping` value, including one that produces the same
 encoding with a different algorithm. Keep the handle returned by registration
 to select the attachment cover from a snapshot.
 
@@ -683,13 +683,13 @@ the staged form instead uses the supplied reader, with no internal retry.
 Join the worker, then
 `publish` through the original writer; no query value is available from the
 prepared work. Publication rechecks the captured host, stores each image before
-its MAP, and leaves completed MAPs valid if later publication fails. Missing
+its ATTACH, and leaves completed ATTACHes valid if later publication fails. Missing
 work and concurrent arrivals require a fresh observation after publication;
 an old read stays unchanged. A missing or different host refuses publication.
 
-The first durable MAP names the attached collection: an attached descriptor
+The first durable ATTACH names the attached collection: an attached descriptor
 that no record names is an ordinary blob, and a maintainer that finds its
-targets by `CollectionRead::collections` finds it from that MAP on.
+targets by `CollectionRead::collections` finds it from that ATTACH on.
 Maintenance carries the
 root first and then attaches the frontier the carry leaves, so a merged node's
 attachment is mapped from the merged node's bytes and nothing is built for a
@@ -704,7 +704,7 @@ use triblespace::core::blob::encodings::succinctarchive::{
 use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
 use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
 
-// The store is opened as the host: only its MAPs and MERGEs are believed.
+// The store is opened as the host: only its ATTACHes and MERGEs are believed.
 let source = storage.collection("models", source_policy)?;
 let raw = storage.attach(source, simple_to_succinct())?;
 let accelerated = storage.attach(source, raw_to_rank9(raw))?;
@@ -718,7 +718,7 @@ let unattached = observed.residual();
 ```
 
 A read walks the root's frontier widest first and takes a node's attachment
-when it is usable: a `MAP` the host signed whose bytes, and the bytes of every
+when it is usable: an `ATTACH` the host signed whose bytes, and the bytes of every
 attachment it depends on, are here. Otherwise it descends through the host's
 merges to the nodes that produced it. A foundation no usable attachment
 reaches is the read's *residual*. Attached reads report it as unread. Explicit

@@ -248,7 +248,7 @@ pub fn derive_element(
 /// Project an attribute's well-formed GenId values into an entity ID set.
 pub fn genid_attribute_values(
     attribute: Id,
-) -> impl crate::collection::MapMapping<Target = EntityIdSetBlob> {
+) -> impl crate::collection::AttachMapping<Target = EntityIdSetBlob> {
     crate::collection::CanonicalAttachment::<EntityIdSetBlob>::new(attribute)
 }
 

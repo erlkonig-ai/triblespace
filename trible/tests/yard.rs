@@ -1052,7 +1052,7 @@ fn a_pack_keeps_a_current_proof_native() {
 /// even without their descriptors or payloads. It does not evaluate them.
 #[test]
 fn a_pack_keeps_current_merge_and_map_records_without_their_payloads() {
-    use triblespace_core::collection::{CollectionMap, CollectionMerge};
+    use triblespace_core::collection::{CollectionAttach, CollectionMerge};
 
     let dir = tempdir().unwrap();
     let yard = dir.path().join("yard");
@@ -1068,7 +1068,7 @@ fn a_pack_keeps_current_merge_and_map_records_without_their_payloads() {
             )
             .unwrap(),
         ),
-        CollectionRecord::Map(CollectionMap::sign(
+        CollectionRecord::Attach(CollectionAttach::sign(
             &key,
             Inline::new([0xC1; 32]),
             Inline::new([0xD0; 32]),

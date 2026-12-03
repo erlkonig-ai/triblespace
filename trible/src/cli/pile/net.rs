@@ -25,7 +25,7 @@ use triblespace_net::patch_repair::PatchSummary;
 use triblespace_net::peer::{Peer, PeerConfig, Repairing};
 use triblespace_net::reconcile::ReplicationMode;
 
-/// Open the pile, as `host` when the command publishes or reads MERGEs or MAPs
+/// Open the pile, as `host` when the command publishes or reads MERGEs or ATTACHes
 /// and with no host otherwise (the rule is on
 /// [`crate::cli::pile::open_refreshed`]).
 fn open_pile(path: &PathBuf, host: Option<ed25519_dalek::VerifyingKey>) -> Result<Pile> {
@@ -1010,7 +1010,7 @@ fn run_health(
     let signer = load_existing_key(key_path, &pile_path)?;
     let authority = signer.verifying_key();
     // This command maintains the health views and reads through their
-    // merges and attachments: the MERGEs and MAPs their upkeep publishes are
+    // merges and attachments: the MERGEs and ATTACHes their upkeep publishes are
     // signed with `signer`, and only a store opened as that key believes them.
     let mut pile = open_pile(&pile_path, Some(authority))?;
     let result = (|| -> Result<()> {

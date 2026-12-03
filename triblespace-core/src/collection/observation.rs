@@ -127,7 +127,7 @@ where
 /// Attach what an attached collection holds for its parent: the attached
 /// cover, from one observation.
 ///
-/// The read-set charged is the attached collection's records (its MAPs) and
+/// The read-set charged is the attached collection's records (its ATTACHes) and
 /// the parent's (its lattice), the parent's admission evidence, which
 /// decides which of its foundations are believed, and the residency of
 /// every attachment and dependency the selection looked at.

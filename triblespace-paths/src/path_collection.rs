@@ -11,7 +11,7 @@ use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::blob::{Blob, IntoBlob, TryFromBlob};
 use triblespace_core::collection::simplearchive_union;
 use triblespace_core::collection::{
-    Collection, CollectionAttachment, CollectionData, CollectionMap, CollectionMerge,
+    Collection, CollectionAttach, CollectionAttachment, CollectionData, CollectionMerge,
     CollectionPolicy, CollectionRead, CollectionRecord, CollectionSnapshotExt, CollectionStore,
     CollectionStoreExt, TryFromCover, MERGE_INPUTS,
 };
@@ -91,7 +91,7 @@ fn maps(store: &mut MemoryRepo, collection: Collection<PathSummaryBlob>) -> usiz
         .unwrap()
         .map(Result::unwrap)
         .filter(|record| {
-            matches!(record, CollectionRecord::Map(map) if map.collection() == collection.handle())
+            matches!(record, CollectionRecord::Attach(map) if map.collection() == collection.handle())
         })
         .count()
 }
@@ -351,7 +351,7 @@ fn attached_covers_answer_like_the_summary_of_the_union() {
                     .unwrap();
             let attachment = store.put::<PathSummaryBlob, _>(image).unwrap();
             store
-                .insert(CollectionRecord::Map(CollectionMap::sign(
+                .insert(CollectionRecord::Attach(CollectionAttach::sign(
                     &key,
                     target.handle(),
                     node,

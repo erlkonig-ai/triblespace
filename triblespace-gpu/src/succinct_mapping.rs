@@ -8,7 +8,7 @@ use triblespace_core::blob::encodings::succinctarchive::{
 };
 use triblespace_core::blob::Blob;
 use triblespace_core::collection::{
-    CollectionAttachment, CollectionData, CollectionOperationError, MapMapping,
+    AttachMapping, CollectionAttachment, CollectionData, CollectionOperationError,
 };
 use triblespace_core::repo::StoreRead;
 use triblespace_core::trible::Fragment;
@@ -38,7 +38,7 @@ impl<B> BackendSuccinctMapping<B> {
     }
 }
 
-impl<B> MapMapping for BackendSuccinctMapping<B>
+impl<B> AttachMapping for BackendSuccinctMapping<B>
 where
     B: WaveletMatrixFreezeBackend + Default,
     B::Error: std::fmt::Display,

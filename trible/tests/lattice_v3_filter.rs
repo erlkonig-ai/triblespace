@@ -1376,15 +1376,15 @@ fn a_corrupt_descriptor_is_reported_as_corrupt() {
     }
 }
 
-/// A descriptor only frames the filter leaves behind name (a MERGE, a MAP)
+/// A descriptor only frames the filter leaves behind name (a MERGE, an ATTACH)
 /// is read to classify them, but no kept frame or root reaches it, so a
 /// corrupt one is not among the corrupt blobs and refuses nothing. It is
 /// listed among the descriptors left behind as corrupt, without pointing at
-/// a corrupt-blob list that does not name it. The MAP is left behind like
+/// a corrupt-blob list that does not name it. The ATTACH is left behind like
 /// the MERGE.
 #[test]
 fn a_corrupt_descriptor_only_dropped_frames_name_refuses_nothing_and_says_why() {
-    use triblespace_core::collection::CollectionMap;
+    use triblespace_core::collection::CollectionAttach;
     let fixture = Fixture::new(false);
     let key = SigningKey::from_bytes(&[0x24; 32]);
     let mut pile = Pile::open(&fixture.src).unwrap();
@@ -1393,7 +1393,7 @@ fn a_corrupt_descriptor_only_dropped_frames_name_refuses_nothing_and_says_why() 
         .unwrap()
         .handle();
     let mapped_only = pile
-        .collection("named only by a MAP", policy(&key))
+        .collection("named only by an ATTACH", policy(&key))
         .unwrap()
         .handle();
     let a = put_raw(&mut pile, b"merge input a");
@@ -1410,7 +1410,7 @@ fn a_corrupt_descriptor_only_dropped_frames_name_refuses_nothing_and_says_why() 
         CollectionMerge::sign(&key, merged_only, [a, b].into_iter().chain(more), result).unwrap(),
     ))
     .unwrap();
-    let map = CollectionRecord::Map(CollectionMap::sign(
+    let map = CollectionRecord::Attach(CollectionAttach::sign(
         &key,
         mapped_only,
         Inline::new(a.raw),
@@ -1428,7 +1428,7 @@ fn a_corrupt_descriptor_only_dropped_frames_name_refuses_nothing_and_says_why() 
     for text in [stdout(&dry), stdout(&real)] {
         let mut lines = vec![
             "corrupt blobs: 0 reached with no occurrence matching its hash, not copied".to_owned(),
-            "  MAP (current): 0 / 1".to_owned(),
+            "  ATTACH (current): 0 / 1".to_owned(),
         ];
         for collection in [merged_only, mapped_only] {
             lines.push(format!(
@@ -1514,14 +1514,14 @@ fn deployed32_frame(kind: &str) -> Vec<u8> {
 
 #[test]
 fn deployed_32_frames_are_refused_before_anything_is_written() {
-    // /32 MERGE and MAP: exactly the frames the filter would otherwise carry.
+    // /32 MERGE and ATTACH: exactly the frames the filter would otherwise carry.
     const MERGE: &str = "3C1B4C0D0A71AB17D079AC528576B6BD2E6A514E461E7F0C3D1EA4C8F0BC019E";
-    const MAP: &str = "32E0D7333FD2AD1F567AE9A030814F95CA8F7F4A87C0DEAA275FB9DD8FC5F408";
+    const ATTACH: &str = "32E0D7333FD2AD1F567AE9A030814F95CA8F7F4A87C0DEAA275FB9DD8FC5F408";
     let fixture = Fixture::new(false);
     let mixed = fixture.path("mixed.pile");
     let mut mixed_bytes = std::fs::read(&fixture.src).unwrap();
     mixed_bytes.extend(deployed32_frame(MERGE));
-    mixed_bytes.extend(deployed32_frame(MAP));
+    mixed_bytes.extend(deployed32_frame(ATTACH));
     std::fs::write(&mixed, &mixed_bytes).unwrap();
     let pure = fixture.path("pure.pile");
     std::fs::write(&pure, deployed32_frame(MERGE)).unwrap();

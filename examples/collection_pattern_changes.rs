@@ -142,7 +142,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         AdmissionPolicy::direct(authority),
     );
     // The store is opened as the key that maintains it: only its own MERGEs
-    // and MAPs are believed.
+    // and ATTACHes are believed.
     let mut store = MemoryRepo::for_host(authority);
     let collection = store.collection(name, policy)?;
 

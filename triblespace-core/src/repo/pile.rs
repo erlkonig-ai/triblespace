@@ -58,7 +58,7 @@ pub use crate::collection::LegacyUnsignedCollectionEquation;
 pub use crate::collection::RetiredCollectionEquation;
 use crate::collection::{
     CollectionCommit, CollectionData, CollectionDerive,
-    CollectionHandle, CollectionMap, CollectionMerge, CollectionRecord, CollectionRecordSelector,
+    CollectionHandle, CollectionAttach, CollectionMerge, CollectionRecord, CollectionRecordSelector,
     CollectionStore, COLLECTION_MERGE_BYTES_LEN,
 };
 #[cfg(test)]
@@ -103,7 +103,7 @@ pub(crate) fn collection_record_kind(record: CollectionRecord) -> RecordKind {
         CollectionRecord::Commit(_) => record_kind::KIND_COLLECTION_COMMIT,
         CollectionRecord::Merge(_) => record_kind::KIND_COLLECTION_MERGE,
         CollectionRecord::Derive(_) => record_kind::KIND_COLLECTION_DERIVE,
-        CollectionRecord::Map(_) => record_kind::KIND_COLLECTION_MAP,
+        CollectionRecord::Attach(_) => record_kind::KIND_COLLECTION_ATTACH,
     })
 }
 
@@ -531,7 +531,7 @@ fn collection_record_output(record: &CollectionRecord) -> CollectionData {
         CollectionRecord::Commit(commit) => commit.data(),
         CollectionRecord::Merge(merge) => merge.result(),
         CollectionRecord::Derive(derive) => derive.output(),
-        CollectionRecord::Map(map) => map.attachment(),
+        CollectionRecord::Attach(map) => map.attachment(),
     }
 }
 
@@ -1490,7 +1490,7 @@ impl CollectionDeriveRecordHeader {
 /// DERIVE's.
 #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, Copy, Clone)]
 #[repr(C)]
-struct CollectionMapRecordHeader {
+struct CollectionAttachRecordHeader {
     magic: [u8; FRAME_MAGIC_LEN],
     span_blocks: [u8; 4],
     record_kind: RawInline,
@@ -1502,13 +1502,13 @@ struct CollectionMapRecordHeader {
     signature_s: RawInline,
 }
 
-impl CollectionMapRecordHeader {
-    fn new(record: &CollectionMap) -> Self {
+impl CollectionAttachRecordHeader {
+    fn new(record: &CollectionAttach) -> Self {
         let (signature_r, signature_s) = record.signature();
         Self {
             magic: FRAME_MAGIC,
             span_blocks: 1u32.to_le_bytes(),
-            record_kind: record_kind::KIND_COLLECTION_MAP,
+            record_kind: record_kind::KIND_COLLECTION_ATTACH,
             attached: record.attached().raw,
             node: record.node().raw,
             attachment: record.attachment().raw,
@@ -1565,7 +1565,7 @@ fn collection_record_header(record: &CollectionRecord) -> Vec<u8> {
         CollectionRecord::Derive(record) => CollectionDeriveRecordHeader::new(record)
             .as_bytes()
             .to_vec(),
-        CollectionRecord::Map(record) => CollectionMapRecordHeader::new(record).as_bytes().to_vec(),
+        CollectionRecord::Attach(record) => CollectionAttachRecordHeader::new(record).as_bytes().to_vec(),
     }
 }
 
@@ -1609,7 +1609,7 @@ const _: () = {
     assert!(std::mem::size_of::<RetiredCollectionMergeV8RecordHeader>() == 2 * ENVELOPE_BLOCK_LEN);
     assert!(std::mem::size_of::<CollectionDeriveRecordHeader>() == ENVELOPE_HEADER_LEN);
     assert!(std::mem::size_of::<RetiredCollectionDeriveV9RecordHeader>() == ENVELOPE_HEADER_LEN);
-    assert!(std::mem::size_of::<CollectionMapRecordHeader>() == ENVELOPE_HEADER_LEN);
+    assert!(std::mem::size_of::<CollectionAttachRecordHeader>() == ENVELOPE_HEADER_LEN);
 };
 
 /// A single record decoded from a pile file.
@@ -2080,7 +2080,7 @@ fn decode_enveloped_record(bytes: &[u8], offset: usize) -> Result<PileRecord, Re
         }
         record_kind::KIND_COLLECTION_COMMIT
         | record_kind::KIND_COLLECTION_DERIVE
-        | record_kind::KIND_COLLECTION_MAP => {
+        | record_kind::KIND_COLLECTION_ATTACH => {
             fixed_header()?;
             let record = CollectionRecord::from_bytes_trusted(&bytes[FRAME_KIND_OFFSET..len])
                 .map_err(|_| corrupt())?;
@@ -6417,7 +6417,7 @@ pub struct RetainedRewritePlan {
 /// The encoding generation of one collection-algebra frame.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CollectionFrameGeneration {
-    /// A current literal-prefix COMMIT, exact-eight MERGE, locator DERIVE, or MAP.
+    /// A current literal-prefix COMMIT, exact-eight MERGE, locator DERIVE, or ATTACH.
     Current,
     /// A signed equation under a kind lattice v2 retired: the binary MERGE
     /// (pile kind v8) or the handle DERIVE (pile kind v9).
@@ -6444,7 +6444,7 @@ pub enum CollectionFrameRole {
     Definition,
     /// A host's attachment of one node of its parent's lattice, in an
     /// attached collection.
-    Map,
+    Attach,
 }
 
 /// One collection-algebra frame a retained rewrite considers carrying: what
@@ -7728,7 +7728,7 @@ impl PileFile {
                 CollectionRecord::Commit(_) => CollectionFrameRole::Commit,
                 CollectionRecord::Merge(_) => CollectionFrameRole::Merge,
                 CollectionRecord::Derive(_) => CollectionFrameRole::Derive,
-                CollectionRecord::Map(_) => CollectionFrameRole::Map,
+                CollectionRecord::Attach(_) => CollectionFrameRole::Attach,
             };
             let stated = CollectionFrame {
                 generation: CollectionFrameGeneration::Current,
@@ -9090,23 +9090,23 @@ mod tests {
     #[test]
     fn a_map_frame_is_one_block_naming_its_node_and_replays() {
         let key = SigningKey::from_bytes(&[93; 32]);
-        let map = CollectionMap::sign(
+        let map = CollectionAttach::sign(
             &key,
             collection_test_collection(97),
             collection_test_hash(98),
             collection_test_hash(99),
         );
-        let frame = collection_record_header(&CollectionRecord::Map(map));
+        let frame = collection_record_header(&CollectionRecord::Attach(map));
         assert_eq!(frame.len(), ENVELOPE_BLOCK_LEN);
         assert_eq!(
             &frame[FRAME_BODY_OFFSET - 32..FRAME_BODY_OFFSET],
-            record_kind::KIND_COLLECTION_MAP.as_slice()
+            record_kind::KIND_COLLECTION_ATTACH.as_slice()
         );
         assert_eq!(&frame[FRAME_KIND_OFFSET..], map.to_bytes().as_slice());
         assert!(matches!(
             decode_record(&frame, 0).unwrap().content,
             PileRecordContent::Collection {
-                record: CollectionRecord::Map(decoded)
+                record: CollectionRecord::Attach(decoded)
             } if decoded == map
         ));
 
@@ -9115,8 +9115,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fresh_empty_pile_path(&dir, "map.pile");
         let mut pile = Pile::open(&path).unwrap();
-        pile.insert(CollectionRecord::Map(map)).unwrap();
-        pile.insert(CollectionRecord::Map(map)).unwrap();
+        pile.insert(CollectionRecord::Attach(map)).unwrap();
+        pile.insert(CollectionRecord::Attach(map)).unwrap();
         pile.close().unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
@@ -9132,7 +9132,7 @@ mod tests {
                 snapshot
                     .select_records(&BTreeSet::from([selector]))
                     .unwrap(),
-                vec![CollectionRecord::Map(map)]
+                vec![CollectionRecord::Attach(map)]
             );
         }
         assert!(snapshot
@@ -9288,9 +9288,9 @@ mod tests {
             // do.
             (record_kind::KIND_COLLECTION_DERIVE, 1, None),
             // So do a map's.
-            (record_kind::KIND_COLLECTION_MAP, 1, None),
+            (record_kind::KIND_COLLECTION_ATTACH, 1, None),
         ];
-        let map = CollectionRecord::Map(CollectionMap::sign(
+        let map = CollectionRecord::Attach(CollectionAttach::sign(
             &SigningKey::from_bytes(&[7; 32]),
             collection_test_collection(3),
             collection_test_hash(8),
@@ -9895,7 +9895,7 @@ mod tests {
                         .as_bytes(),
                     );
                 }
-                CollectionRecord::Map(_) => unreachable!("the fixture holds no MAP"),
+                CollectionRecord::Attach(_) => unreachable!("the fixture holds no ATTACH"),
             }
 
             let original = header;
@@ -9923,7 +9923,7 @@ mod tests {
                     decoded.content,
                     PileRecordContent::Opaque { .. }
                 )),
-                CollectionRecord::Map(_) => unreachable!("the fixture holds no MAP"),
+                CollectionRecord::Attach(_) => unreachable!("the fixture holds no ATTACH"),
             }
             assert_eq!(header, original);
         }
@@ -14525,7 +14525,7 @@ mod tests {
             fn carries(&mut self, frame: &CollectionFrame) -> bool {
                 self.asked.push(*frame);
                 match frame.role {
-                    CollectionFrameRole::Merge | CollectionFrameRole::Map => false,
+                    CollectionFrameRole::Merge | CollectionFrameRole::Attach => false,
                     CollectionFrameRole::Derive => frame.collection != Some(self.target),
                     CollectionFrameRole::Commit | CollectionFrameRole::Definition => true,
                 }
@@ -14839,7 +14839,7 @@ mod tests {
         impl CollectionFrameFilter for DropMergesAndDerivesInto {
             fn carries(&mut self, frame: &CollectionFrame) -> bool {
                 match frame.role {
-                    CollectionFrameRole::Merge | CollectionFrameRole::Map => false,
+                    CollectionFrameRole::Merge | CollectionFrameRole::Attach => false,
                     CollectionFrameRole::Derive => frame.collection != Some(self.0),
                     CollectionFrameRole::Commit | CollectionFrameRole::Definition => true,
                 }
@@ -14903,8 +14903,8 @@ mod tests {
                 Inline::new(image_kept.raw),
             )),
             // A host's attachment of the committed node, in an attached
-            // collection: a MAP frame the filter is asked about.
-            CollectionRecord::Map(crate::collection::CollectionMap::sign(
+            // collection: an ATTACH frame the filter is asked about.
+            CollectionRecord::Attach(crate::collection::CollectionAttach::sign(
                 &key,
                 dropped,
                 data,
@@ -14953,7 +14953,7 @@ mod tests {
         assert_eq!(stats.retained_blobs, plan.retained_blobs);
         assert_eq!(
             stats.filtered_frames, 4,
-            "the MERGE, the DERIVE, the MAP, the v8 MERGE"
+            "the MERGE, the DERIVE, the ATTACH, the v8 MERGE"
         );
         let reader = destination.snapshot().unwrap();
         for handle in [
@@ -14975,8 +14975,8 @@ mod tests {
             reader
                 .records()
                 .unwrap()
-                .all(|record| !matches!(record.unwrap(), CollectionRecord::Map(_))),
-            "the MAP is left behind"
+                .all(|record| !matches!(record.unwrap(), CollectionRecord::Attach(_))),
+            "the ATTACH is left behind"
         );
         let mut bytes = 0u64;
         let mut count = 0usize;
@@ -14998,12 +14998,12 @@ mod tests {
         let reader = plain.snapshot().unwrap();
         assert!(reader.contains_blob(unrelated).unwrap());
         assert!(reader.contains_blob(joined).unwrap());
-        // The plain rewrite asks no filter: the MAP and its attachment travel.
+        // The plain rewrite asks no filter: the ATTACH and its attachment travel.
         assert!(reader.contains_blob(attachment).unwrap());
         assert!(reader
             .records()
             .unwrap()
-            .any(|record| matches!(record.unwrap(), CollectionRecord::Map(_))));
+            .any(|record| matches!(record.unwrap(), CollectionRecord::Attach(_))));
         drop(reader);
         plain.close().unwrap();
         source.close().unwrap();

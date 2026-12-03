@@ -397,7 +397,7 @@ fn an_attached_target_carries_its_parent_before_attaching_in_the_same_pass() {
     let target = fixture.targets[0].handle();
     // Seven more own members fill the root's first tier. A pass over the
     // attached target alone carries its parent first, then attaches the
-    // frontier the carry left: one MERGE into the root and one MAP of the
+    // frontier the carry left: one MERGE into the root and one ATTACH of the
     // merged node, in the same pass.
     let values: Vec<Id> = (2..=triblespace_core::collection::MERGE_FAN_IN as u8)
         .map(|byte| Id::new([byte; 16]).unwrap())

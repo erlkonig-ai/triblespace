@@ -112,10 +112,12 @@ fn store_shape(store: &mut MemoryRepo, collections: &Collections) -> StoreShape 
             CollectionRecord::Merge(merge) if merge.collection() == collections.source.handle() => {
                 shape.source_merges += 1;
             }
-            CollectionRecord::Map(map) if map.collection() == collections.raw.handle() => {
+            CollectionRecord::Attach(map) if map.collection() == collections.raw.handle() => {
                 shape.raw_maps += 1;
             }
-            CollectionRecord::Map(map) if map.collection() == collections.accelerated.handle() => {
+            CollectionRecord::Attach(map)
+                if map.collection() == collections.accelerated.handle() =>
+            {
                 shape.accelerated_maps += 1;
             }
             _ => shape.other_records += 1,

@@ -13,7 +13,7 @@
 //! mapped from the node's own bytes, a merged node's from the merged
 //! `SimpleArchive`, and a Rank9 accelerator from the same node's Succinct
 //! attachment, which its attached descriptor names. Neither has merges of
-//! its own, and a host believes only the MAPs it signed.
+//! its own, and a host believes only the ATTACHes it signed.
 
 use super::descriptor as descriptor_facts;
 use super::records::{mapping_algorithm, KIND_COLLECTION_MAPPING};
@@ -36,8 +36,8 @@ use crate::repo::{BlobStoreGet, BlobStoreMeta};
 
 use super::records::mapping_reads_attached;
 use super::{
-    CanonicalAttachment, Collection, CollectionAttachment, CollectionData, CollectionEncoding,
-    CollectionHandle, CollectionOperationError, MapMapping,
+    AttachMapping, CanonicalAttachment, Collection, CollectionAttachment, CollectionData,
+    CollectionEncoding, CollectionHandle, CollectionOperationError,
 };
 
 mod collection;
@@ -267,7 +267,7 @@ fn mapping_fragment() -> Fragment {
 }
 
 /// Convert each SimpleArchive node into a portable SuccinctArchive.
-pub fn simple_to_succinct() -> impl MapMapping<Target = SuccinctArchiveBlob> {
+pub fn simple_to_succinct() -> impl AttachMapping<Target = SuccinctArchiveBlob> {
     CanonicalAttachment::<SuccinctArchiveBlob>::new(())
 }
 
@@ -381,7 +381,7 @@ fn rank9_accelerated_mapping_fragment(succinct: Collection<SuccinctArchiveBlob>)
 /// Build a native Rank9 accelerator from each node's named Succinct attachment.
 pub fn raw_to_rank9(
     succinct: Collection<SuccinctArchiveBlob>,
-) -> impl MapMapping<Target = Rank9AcceleratedSuccinctArchiveBlob> {
+) -> impl AttachMapping<Target = Rank9AcceleratedSuccinctArchiveBlob> {
     CanonicalAttachment::<Rank9AcceleratedSuccinctArchiveBlob>::new(succinct)
 }
 

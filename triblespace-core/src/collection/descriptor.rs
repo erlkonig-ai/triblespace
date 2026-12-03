@@ -55,7 +55,7 @@ use super::records::{
     collection_source, mapping_algorithm as mapping_algorithm_attribute, mapping_reads_attached,
     CollectionHandle, RecordDecodeError, KIND_COLLECTION_DESCRIPTOR, KIND_COLLECTION_MAPPING,
 };
-use super::{read_capability, write_capability, CollectionEncoding, DeriveMapping, MapMapping};
+use super::{read_capability, write_capability, CollectionEncoding, DeriveMapping, AttachMapping};
 
 /// Store one descriptor archive and every blob carried by its self-contained
 /// Fragment, returning the canonical descriptor handle.
@@ -201,13 +201,13 @@ where
 /// parent's handle, the attachment encoding and the mapping, and nothing
 /// else.
 ///
-/// There is no policy. A MAP is believed only when the host's own key signed
+/// There is no policy. An ATTACH is believed only when the host's own key signed
 /// it, so no other store's belief depends on it and no WRITE or READ
 /// audience is there to state; the handle is then the same on every host
 /// that holds the parent, though nothing depends on that.
 pub(crate) fn attaching_with<M>(parent: CollectionHandle, mapping: &M) -> Fragment
 where
-    M: MapMapping,
+    M: AttachMapping,
 {
     entity! {
         metadata::tag: KIND_COLLECTION_DESCRIPTOR,

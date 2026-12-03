@@ -196,7 +196,7 @@ invalid signatures or missing foreign refreshes refuse full-rewrite publication.
 This initial tool does not support
 every historical format or repair missing source dependencies.
 
-Owned MAP and exact-eight MERGE caches reseal field-for-field; signatures do
+Owned ATTACH and exact-eight MERGE caches reseal field-for-field; signatures do
 not certify the cache's mathematical correctness. Other valid caches refuse
 by default. `--retain-unconverted-caches` explicitly accounts for each such
 frame as **original-only evidence in the retained source**, not migrated or

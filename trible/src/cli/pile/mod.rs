@@ -78,7 +78,7 @@ pub enum PileCommand {
     /// By default every distinct valid blob is retained. Exact duplicate blob,
     /// collection, and proof records collapse through their native set
     /// identities; active WANTs and legacy pin state are projected once. All
-    /// distinct current native COMMIT/MERGE/DERIVE/MAP records remain unless
+    /// distinct current native COMMIT/MERGE/DERIVE/ATTACH records remain unless
     /// explicitly excluded. --drop-collection opts into reachability garbage
     /// collection, dropping selected collection frames and unrooted blobs. Retired
     /// PEER and STORE_SCOPE records are recognized and dropped.
@@ -154,7 +154,7 @@ pub enum PileCommand {
     ///   reads are; a blob is copied only after its own payload matches its
     ///   header.
     ///
-    /// - COMMIT, MERGE, DERIVE, MAP: the record fingerprint, BLAKE3 of the
+    /// - COMMIT, MERGE, DERIVE, ATTACH: the record fingerprint, BLAKE3 of the
     ///   canonical signed assertion.
     ///
     /// - AUTH proof: its proof id, BLAKE3 of the canonical body.
@@ -337,12 +337,12 @@ pub(crate) fn pile_read_error(path: &Path, err: ReadError) -> anyhow::Error {
 /// genuine corruption stays a separate, boundary-confirmed
 /// `trible pile amputate <path> --truncate-to <byte-offset>` step.
 ///
-/// The fold has no host, so it believes no MERGE or MAP and every believed
+/// The fold has no host, so it believes no MERGE or ATTACH and every believed
 /// foundation is its own frontier node.
 ///
 /// The rule for every command: open as a host, the key it signs with,
 /// through [`open_refreshed_as`] or [`open_refreshed_with`], exactly when
-/// what the command does depends on which MERGEs and MAPs the fold believes,
+/// what the command does depends on which MERGEs and ATTACHes the fold believes,
 /// because it publishes them (a carry, a derived view's upkeep, or attaching)
 /// or reads through them (an attached read such as `collection search`, or
 /// the dashboard's member lattice). Every other command opens here, with no
@@ -367,7 +367,7 @@ pub(crate) fn open_refreshed_as(path: &Path, host: VerifyingKey) -> Result<Pile>
 /// An explicit key must load, so a mistyped `--key` is an error rather than
 /// a quietly keyless read. Without one, the default (`TRIBLESPACE_KEY`, else
 /// `self.key` beside the pile) is used when it loads, and with no loadable
-/// key the read believes no MERGE and no MAP: every believed foundation is
+/// key the read believes no MERGE and no ATTACH: every believed foundation is
 /// its own frontier node and nothing is attached.
 pub(crate) fn reading_host(explicit: Option<&Path>, pile: &Path) -> Result<Option<VerifyingKey>> {
     let path = triblespace_core::signing_key_file::resolve_path(explicit, pile);

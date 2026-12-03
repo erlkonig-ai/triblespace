@@ -434,15 +434,15 @@ mod tests {
 
     #[test]
     fn map_records_are_never_encoded_decoded_or_patched() {
-        use triblespace_core::collection::CollectionMap;
+        use triblespace_core::collection::CollectionAttach;
         let expected = collection(1);
-        let map = CollectionRecord::Map(CollectionMap::sign(
+        let map = CollectionRecord::Attach(CollectionAttach::sign(
             &SigningKey::from_bytes(&[7; 32]),
             expected,
             data(1),
             data(6),
         ));
-        // The bytes decode as a MAP: the refusal is the replication rule,
+        // The bytes decode as an ATTACH: the refusal is the replication rule,
         // not a decoding failure.
         assert_eq!(CollectionRecord::from_bytes(&map.to_bytes()).unwrap(), map);
         assert_eq!(

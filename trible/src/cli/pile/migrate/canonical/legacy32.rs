@@ -8,7 +8,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use triblespace_core::capability::CapabilityProof;
 use triblespace_core::collection::records::{
-    CollectionRecord, KIND_COLLECTION_COMMIT, KIND_COLLECTION_DERIVE, KIND_COLLECTION_MAP,
+    CollectionRecord, KIND_COLLECTION_ATTACH, KIND_COLLECTION_COMMIT, KIND_COLLECTION_DERIVE,
     KIND_COLLECTION_MERGE,
 };
 
@@ -23,7 +23,7 @@ pub enum Kind {
     Commit,
     Merge,
     Derive,
-    Map,
+    Attach,
 }
 
 impl Kind {
@@ -32,7 +32,7 @@ impl Kind {
             Self::Commit => hex_literal::hex!("B34817308188C4515A3C51967A91A603"),
             Self::Merge => hex_literal::hex!("D0D98881093C0A6F318E1E1525521F80"),
             Self::Derive => hex_literal::hex!("630BF5B294A3A1D85C0A7B185C9BC899"),
-            Self::Map => hex_literal::hex!("329669AA662709605053C123671DF1D2"),
+            Self::Attach => hex_literal::hex!("329669AA662709605053C123671DF1D2"),
         }
     }
 }
@@ -111,7 +111,7 @@ pub fn convert<'a>(input: Input<'a>, signer: Option<&SigningKey>) -> Conversion<
     convert_inner(input, signer, false, None)
 }
 
-/// Explicit offline rewrite policy: owned MAP/exact-eight MERGE may be resealed.
+/// Explicit offline rewrite policy: owned ATTACH/exact-eight MERGE may be resealed.
 /// A foreign foundation can only be refreshed by an independently supplied
 /// current-valid assertion with the exact original author and semantic fields.
 /// This verifies statements, NOT cache equations, admission or blob closure.
@@ -141,7 +141,7 @@ pub fn verified(bytes: &[u8]) -> Result<Verified<'_>, Outcome> {
                 1 => Kind::Commit,
                 8 => Kind::Merge,
                 9 => Kind::Derive,
-                10 => Kind::Map,
+                10 => Kind::Attach,
                 _ => unreachable!("convert recognized this kind"),
             };
             Ok(Verified {
@@ -207,7 +207,7 @@ fn convert_inner<'a>(
         1 => Kind::Commit,
         8 => Kind::Merge,
         9 => Kind::Derive,
-        10 => Kind::Map,
+        10 => Kind::Attach,
         other => {
             result.outcome = Outcome::Unresolved(Unresolved::UnsupportedHistoricalKind(other));
             return result;
@@ -238,7 +238,7 @@ fn convert_inner<'a>(
         result.outcome = Outcome::Invalid(Invalid::Signature);
         return result;
     }
-    if matches!(kind, Kind::Merge | Kind::Map)
+    if matches!(kind, Kind::Merge | Kind::Attach)
         && (!allow_owned_caches || (kind == Kind::Merge && dense.len() != 448))
     {
         result.outcome = Outcome::Unresolved(Unresolved::CacheDispositionRequired {
@@ -302,11 +302,11 @@ fn canonical_prefix(kind: Kind, dense: &[u8]) -> Vec<u8> {
             bytes.extend_from_slice(&KIND_COLLECTION_COMMIT);
             bytes.extend_from_slice(&dense[..128]);
         }
-        Kind::Derive | Kind::Map => {
+        Kind::Derive | Kind::Attach => {
             bytes.extend_from_slice(if kind == Kind::Derive {
                 &KIND_COLLECTION_DERIVE
             } else {
-                &KIND_COLLECTION_MAP
+                &KIND_COLLECTION_ATTACH
             });
             bytes.extend_from_slice(&dense[..32]);
             bytes.extend_from_slice(&dense[64..96]);
@@ -379,7 +379,7 @@ fn decode(kind: Kind, dense: &[u8]) -> Result<Decoded, Invalid> {
         Kind::Derive => transcript.extend_from_slice(&hex_literal::hex!(
             "3F33151333CCDE3566D792C723DF70A74ACCF357CD0B9A7E7E1C61913020D22F"
         )),
-        Kind::Map => transcript.extend_from_slice(&hex_literal::hex!(
+        Kind::Attach => transcript.extend_from_slice(&hex_literal::hex!(
             "4A5191C36898D0B453FEFF99ED0E38524AADD87ED8EB8620BD39623B5221B5BE"
         )),
     }

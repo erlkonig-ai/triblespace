@@ -2,7 +2,7 @@
 //!
 //! One collection is fixed by its parent collection and one canonical path
 //! automaton. It is an attached collection: every host that holds a node
-//! computes that node's summary, so each host keeps its own, as `MAP`s of its
+//! computes that node's summary, so each host keeps its own, as `ATTACH`es of its
 //! own nodes, and none replicate. Its elements retain only the graph domain and direct
 //! product arcs required by that automaton; their join is exact set union.
 //! Lowering graph facts into those direct arcs is therefore a join
@@ -298,7 +298,7 @@ impl CollectionEncoding for PathSummaryBlob {
 /// Summarize each graph node for the given path automaton.
 pub fn regular_path(
     automaton: Automaton,
-) -> impl triblespace_core::collection::MapMapping<Target = PathSummaryBlob> {
+) -> impl triblespace_core::collection::AttachMapping<Target = PathSummaryBlob> {
     triblespace_core::collection::CanonicalAttachment::<PathSummaryBlob>::new(automaton)
 }
 

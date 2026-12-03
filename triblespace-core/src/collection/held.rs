@@ -545,7 +545,7 @@ impl<T> HeldIndex<T> {
     }
 }
 
-/// The blobs a replicated record names; `None` for a MERGE or a MAP, which
+/// The blobs a replicated record names; `None` for a MERGE or an ATTACH, which
 /// never replicate: a merge result or an attachment is the signing host's own
 /// computation, never a seed.
 fn seeds_of(record: &CollectionRecord) -> Option<Vec<Raw>> {
@@ -564,7 +564,7 @@ fn seeds_of(record: &CollectionRecord) -> Option<Vec<Raw>> {
                 .map(|handle| handle.raw)
                 .collect(),
         ),
-        CollectionRecord::Merge(_) | CollectionRecord::Map(_) => None,
+        CollectionRecord::Merge(_) | CollectionRecord::Attach(_) => None,
     }
 }
 
@@ -1240,7 +1240,7 @@ mod tests {
     use crate::capability::{CapabilityProof, CapabilityProofId, CapabilityResource};
     use crate::collection::covered::Covered;
     use crate::collection::{
-        CollectionCommit, CollectionDerive, CollectionMap, CollectionMerge, CollectionStore,
+        CollectionAttach, CollectionCommit, CollectionDerive, CollectionMerge, CollectionStore,
         SourceLocator,
     };
     use crate::inline::InlineEncoding;
@@ -1691,10 +1691,10 @@ mod tests {
 
     #[test]
     fn map_attachments_are_never_held_even_in_a_tracked_attached_collection() {
-        // A MAP is the signing host's own attachment of one node and never
+        // An ATTACH is the signing host's own attachment of one node and never
         // replicates. Neither the parent's held set nor the attached
         // collection's own, should an operator list it, holds an attachment,
-        // whether the MAP was there when tracking began or arrived later.
+        // whether the ATTACH was there when tracking began or arrived later.
         let mut store = Store::default();
         let parent = collection(&mut store, "parent");
         let data = blob(&mut store, b"foundation");
@@ -1705,7 +1705,7 @@ mod tests {
         let attachment = blob_naming(&mut store, b"attachment", &[under]);
         for target in [attached, parent] {
             store
-                .insert(CollectionRecord::Map(CollectionMap::sign(
+                .insert(CollectionRecord::Attach(CollectionAttach::sign(
                     &key(),
                     target,
                     Inline::new(data),
@@ -1726,7 +1726,7 @@ mod tests {
 
         let later = blob_naming(&mut store, b"a later attachment", &[under]);
         store
-            .insert(CollectionRecord::Map(CollectionMap::sign(
+            .insert(CollectionRecord::Attach(CollectionAttach::sign(
                 &key(),
                 attached,
                 Inline::new(data),
@@ -2273,8 +2273,8 @@ mod tests {
             SourceLocator::of([6; 32]),
             Inline::new([7; 32]),
         ));
-        // A MAP is a host's attachment of one node; it never replicates.
-        let map = CollectionRecord::Map(CollectionMap::sign(
+        // An ATTACH is a host's attachment of one node; it never replicates.
+        let map = CollectionRecord::Attach(CollectionAttach::sign(
             &key(),
             c,
             Inline::new([2; 32]),

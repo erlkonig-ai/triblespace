@@ -20,7 +20,7 @@ memory map never exposes half-written records.
 ## Record model: one frame, 256-byte-aligned records
 
 Every record the pile writes has a **32-byte recovery prefix**, followed by
-its 32-byte kind, and occupies a **256-byte multiple**. COMMIT, DERIVE, MAP and
+its 32-byte kind, and occupies a **256-byte multiple**. COMMIT, DERIVE, ATTACH and
 WANT fit in one block; exact-eight MERGE uses two. Blobs and capability proofs may continue
 after the first block and are zero-padded to their declared span:
 
@@ -458,7 +458,7 @@ explains how to query these fields through the `PileSnapshot` API.
 
 ### Canonical literal-prefix candidate (2026-10-17)
 
-This source candidate uses one representation for current COMMIT, DERIVE, MAP
+This source candidate uses one representation for current COMMIT, DERIVE, ATTACH
 and MERGE assertions: `kind32 | fields | signature(kind32 | fields)`.
 The kind is the content-addressed handle of the precise grammar description,
 not a separate carrier tag. There is no ASCII signature domain, semantic
@@ -467,7 +467,7 @@ the author public key as well as every field. The signature is always last.
 
 Offsets in this table are relative to the canonical record, not the pile frame:
 
-| Offset | COMMIT | DERIVE | MAP |
+| Offset | COMMIT | DERIVE | ATTACH |
 | --- | --- | --- | --- |
 | 0..32 | kind | kind | kind |
 | 32..64 | collection | target collection | attached collection |
@@ -494,8 +494,12 @@ on 2026-10-17. Each handle is recomputed from its exact description in
 | --- | --- | --- |
 | COMMIT | `FDB671F61026890184000D275E0AB0F7` | `630454328DD62B0254179781E3413DC58397255ACC22152778ABFC9679211A3D` |
 | DERIVE | `5D09D99A2B549A60BEA9942E7E5752FD` | `B71A1803BA4905C1ACBD3E8C8A544EA0A918233409A66EA42E2FA245AC6B77DC` |
-| MAP | `3D52F26EC0A2852BF2ED998A3A8A56F5` | `4C8850C0D6E70FB67AA6DB87122824E068D8F1526F663870463ABD5290DFF3D9` |
+| ATTACH | `3D52F26EC0A2852BF2ED998A3A8A56F5` | `4C8850C0D6E70FB67AA6DB87122824E068D8F1526F663870463ABD5290DFF3D9` |
 | MERGE | `75B76CA9E028127AC06C550A156B469D` | `9F13367C022BD21D2EE7554A2635EF4F8F431E1D96362729EC0369EE1E647ADC` |
+
+ATTACH was called MAP until December 2026. Its description archive keeps the
+name `collection-map-prefix-v1` and its original text, because the 32-byte kind
+above is that archive's handle.
 
 The pile prepends only its 32-byte recovery prefix (magic and span). Canonical
 bytes start at frame byte 32, so the kind occurs exactly once. Fixed assertions
@@ -507,13 +511,13 @@ ObjectStore values and network record bodies are those exact canonical bytes,
 without framing or another tag. A record fingerprint is BLAKE3 of the complete
 canonical assertion, signature included. It names an assertion, not a member
 blob or an invented entity. Different authors or signatures remain distinct.
-Only COMMIT and DERIVE replicate; MERGE and MAP remain host-local claims.
+Only COMMIT and DERIVE replicate; MERGE and ATTACH remain host-local claims.
 AUTH's existing complete prefix-signed proof grammar is unchanged. ALPN33
 remains this unreleased candidate's boundary from deployed32.
 
 The in-memory fixed-record index stores ordinary typed `View` values in PATCH
 leaves, keyed by `collection32 | produced-member32 | frame-offset-be8`, with
-separate COMMIT, DERIVE and MAP roots. Each value retains its actual immutable
+separate COMMIT, DERIVE and ATTACH roots. Each value retains its actual immutable
 mapping, not a whole record-root owner. Distinct physical frames remain distinct
 occurrences, including byte-identical assertions and different signed assertions
 with the same collection/member. Replay does not compute a body fingerprint for
@@ -523,7 +527,7 @@ Offsets identify frames only within one append-only source generation: all
 cross-snapshot key shortcuts must establish that origin first.
 
 Full fixed-record enumeration streams one leaf at a time. This implementation
-groups COMMIT, DERIVE, MAP and orders each kind by its stable key; consumers
+groups COMMIT, DERIVE, ATTACH and orders each kind by its stable key; consumers
 rely on deterministic order within a snapshot, not cross-file physical order. It does
 not sort canonical bodies or promise their former byte order. Prefix-local
 selectors deduplicate overlapping routes and return the corresponding filtered
@@ -664,7 +668,7 @@ evicted. This is producer trust, not proof of mathematical correctness: an
 authorized dishonest producer, or a bug in the host's own merge, can still
 endorse a wrong result.
 
-MAP is the host's own index of an attachment built from a parent node. It adds
+ATTACH is the host's own index of an attachment built from a parent node. It adds
 no foundation and is believed only when the store's host signed it. An attached
 read uses it only for a node reached in the parent's lattice, and only while its
 root and required representation closure are resident; otherwise it descends

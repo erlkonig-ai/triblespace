@@ -2,7 +2,7 @@
 //! second dependency or publication model. These fixtures deliberately register
 //! descriptors before publishing any record for their targets. The Succinct and
 //! Rank9 collections are attached to their root: the command's key is the host
-//! that maps them, so a reader opens the pile as that key to believe its MAPs.
+//! that maps them, so a reader opens the pile as that key to believe its ATTACHes.
 
 use assert_cmd::Command;
 use ed25519_dalek::SigningKey;
@@ -97,7 +97,7 @@ impl Fixture {
         command
     }
 
-    /// The pile opened as the command's key, whose MAPs are the ones believed.
+    /// The pile opened as the command's key, whose ATTACHes are the ones believed.
     fn open(&self) -> Pile {
         Pile::open_as(&self.path, self.signer.verifying_key()).unwrap()
     }
@@ -339,7 +339,7 @@ fn entity_id_set_cli_projects_receipt_values_without_changing_source_records() {
             .collect::<Vec<_>>();
         assert!(target_records
             .iter()
-            .any(|record| matches!(record, CollectionRecord::Map(_))));
+            .any(|record| matches!(record, CollectionRecord::Attach(_))));
         assert!(target_records
             .iter()
             .all(|record| !matches!(record, CollectionRecord::Commit(_))));
@@ -558,7 +558,7 @@ fn maintain_is_one_edge_and_accepts_descriptor_only_targets() {
     let raw_records = records(&fixture.path);
     assert!(raw_records.iter().any(|record| matches!(
         record,
-        CollectionRecord::Map(record) if record.collection() == fixture.succinct.handle()
+        CollectionRecord::Attach(record) if record.collection() == fixture.succinct.handle()
     )));
     assert!(raw_records
         .iter()
@@ -761,7 +761,7 @@ fn maintain_all_carries_a_reached_root_once_before_its_views() {
                     .iter()
                     .filter(|record| matches!(
                         record,
-                        CollectionRecord::Map(record) if record.collection() == collection
+                        CollectionRecord::Attach(record) if record.collection() == collection
                     ))
                     .count(),
                 1,
@@ -780,7 +780,7 @@ fn maintain_all_carries_a_reached_root_once_before_its_views() {
         drop(observed);
         drop(snapshot);
         pile.close().unwrap();
-        // Read as no key, the same pile believes no MERGE and no MAP: the
+        // Read as no key, the same pile believes no MERGE and no ATTACH: the
         // attached cover is empty and every commit is explicitly unread.
         // A hostless reader never constructs its own transient fact index.
         let mut pile = Pile::open(&fixture.path).unwrap();
@@ -835,7 +835,7 @@ fn one_failed_target_does_not_prevent_independent_targets_from_advancing() {
             assert!(after.iter().all(|record| record.collection() != bad_target));
             assert!(after.iter().any(|record| matches!(
                 record,
-                CollectionRecord::Map(record) if record.collection() == fixture.succinct.handle()
+                CollectionRecord::Attach(record) if record.collection() == fixture.succinct.handle()
             )));
             let mut pile = fixture.open();
             let snapshot = pile.snapshot().unwrap();
@@ -926,7 +926,7 @@ fn an_upstream_node_left_unattached_does_not_suppress_available_downstream_work(
         .filter(|record| record.collection() == rank9.handle())
         .collect::<Vec<_>>();
     assert_eq!(downstream.len(), 1);
-    assert!(matches!(downstream[0], CollectionRecord::Map(_)));
+    assert!(matches!(downstream[0], CollectionRecord::Attach(_)));
     downstream[0].verify_strict().unwrap();
     assert_eq!(
         downstream[0].public_key().raw,
@@ -967,7 +967,7 @@ fn an_upstream_node_left_unattached_does_not_suppress_available_downstream_work(
 fn bm25_search_names_a_hit_whose_source_node_is_cold() {
     use triblespace_core::blob::encodings::utf8string::UTF8String;
     use triblespace_core::blob::{Blob, IntoBlob};
-    use triblespace_core::collection::records::{CollectionCommit, CollectionMap};
+    use triblespace_core::collection::records::{CollectionAttach, CollectionCommit};
     use triblespace_core::collection::CollectionStore;
     use triblespace_core::inline::encodings::hash::Handle;
     use triblespace_core::repo::BlobStoreMeta;
@@ -1005,7 +1005,7 @@ fn bm25_search_names_a_hit_whose_source_node_is_cold() {
     )
     .unwrap();
     let output = pile.put::<PortableBM25Blob, _>(carrier).unwrap();
-    pile.insert(CollectionRecord::Map(CollectionMap::sign(
+    pile.insert(CollectionRecord::Attach(CollectionAttach::sign(
         &fixture.signer,
         index.handle(),
         commit.data(),
@@ -1121,7 +1121,7 @@ fn search_joins_through_the_sources_attached_fact_index() {
     use triblespace_core::blob::encodings::succinctarchive::SuccinctArchive;
     use triblespace_core::blob::encodings::utf8string::UTF8String;
     use triblespace_core::blob::{Blob, IntoBlob};
-    use triblespace_core::collection::records::{CollectionCommit, CollectionMap};
+    use triblespace_core::collection::records::{CollectionAttach, CollectionCommit};
     use triblespace_core::collection::succinctarchive_union::derive_element;
     use triblespace_core::collection::CollectionStore;
     use triblespace_core::inline::encodings::hash::Handle;
@@ -1166,7 +1166,7 @@ fn search_joins_through_the_sources_attached_fact_index() {
     )
     .unwrap();
     let carrier = pile.put::<PortableBM25Blob, _>(carrier).unwrap();
-    pile.insert(CollectionRecord::Map(CollectionMap::sign(
+    pile.insert(CollectionRecord::Attach(CollectionAttach::sign(
         &fixture.signer,
         index.handle(),
         commit.data(),
@@ -1233,7 +1233,7 @@ fn search_joins_through_the_sources_attached_fact_index() {
             Handle::<Rank9AcceleratedSuccinctArchiveBlob>::to_hash(accelerated),
         ),
     ] {
-        pile.insert(CollectionRecord::Map(CollectionMap::sign(
+        pile.insert(CollectionRecord::Attach(CollectionAttach::sign(
             &fixture.signer,
             collection,
             commit.data(),
@@ -1437,8 +1437,8 @@ fn a_search_that_believes_no_attachment_names_the_key_not_maintenance() {
     assert!(!stderr.contains("have no attachment yet"), "{stderr}");
 
     // Review finding, 2026-09-28: the message said no attachment was signed
-    // by the key even when the key's MAPs are here and only their bytes are
-    // not. Now the key has a MAP for every node, naming bytes nowhere: the
+    // by the key even when the key's ATTACHes are here and only their bytes are
+    // not. Now the key has an ATTACH for every node, naming bytes nowhere: the
     // cover is empty again, and the message names both causes.
     let nodes: Vec<_> = records(&fixture.path)
         .into_iter()
@@ -1452,8 +1452,8 @@ fn a_search_that_believes_no_attachment_names_the_key_not_maintenance() {
     assert_eq!(nodes.len(), 2);
     let mut pile = Pile::open(&fixture.path).unwrap();
     for node in nodes {
-        pile.insert(CollectionRecord::Map(
-            triblespace_core::collection::CollectionMap::sign(
+        pile.insert(CollectionRecord::Attach(
+            triblespace_core::collection::CollectionAttach::sign(
                 &stranger_key,
                 index.handle(),
                 node,

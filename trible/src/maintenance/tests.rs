@@ -94,7 +94,7 @@ fn maintenance_read_set_ignores_unrelated_arrivals_but_tracks_source_and_cold_bl
     let path = directory.path().join("scoped-maintenance.pile");
     std::fs::File::create(&path).unwrap();
     let signer = SigningKey::from_bytes(&[61; 32]);
-    // The maintainer is the pile's host: its MAPs are the ones believed.
+    // The maintainer is the pile's host: its ATTACHes are the ones believed.
     let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
     let mut writer = Pile::open(&path).unwrap();
     let policy = direct_policy(signer.verifying_key());
@@ -435,7 +435,7 @@ async fn native_driver_reports_real_work_then_becomes_quiet_and_closes() {
     assert_eq!(starts, finishes);
     assert_eq!(finishes, first.maintained);
     assert!(events.iter().any(
-        |event| matches!(event, Event::HopFinished { publications, .. } if publications.maps > 0)
+        |event| matches!(event, Event::HopFinished { publications, .. } if publications.attaches > 0)
     ));
     for _ in 0..3 {
         driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap();
@@ -733,7 +733,7 @@ async fn native_name_selection_preserves_literal_whitespace() {
     assert_eq!(pass.failures, 0);
 }
 
-use triblespace_core::collection::{registered_targets, AttachedMapping, MapMapping};
+use triblespace_core::collection::{registered_targets, AttachedMapping, AttachMapping};
 
 /// An attached mapping this crate does not define, onto a representation it
 /// knows: the supersedes id set under its own algorithm id. Minted with
@@ -756,7 +756,7 @@ impl MetaDescribe for RenamedIdSetAlgorithm {
 
 struct RenamedIdSet;
 
-impl MapMapping for RenamedIdSet {
+impl AttachMapping for RenamedIdSet {
     type Target = EntityIdSetBlob;
 
     fn fragment(&self) -> Fragment {
@@ -800,7 +800,7 @@ impl MapMapping for RenamedIdSet {
 
 /// A Driver runs a registered attached mapping by its algorithm, where the
 /// representation's canonical mapping refuses it; without the registration
-/// the hop fails as before. `registered_targets` finds the index once a MAP
+/// the hop fails as before. `registered_targets` finds the index once an ATTACH
 /// names it.
 #[tokio::test]
 async fn a_registered_attached_mapping_runs_by_its_algorithm() {
@@ -840,7 +840,7 @@ async fn a_registered_attached_mapping_runs_by_its_algorithm() {
         .unwrap();
     assert_eq!((pass.maintained, pass.failures), (1, 0));
     assert!(events.iter().any(
-        |event| matches!(event, Event::HopFinished { publications, .. } if publications.maps > 0)
+        |event| matches!(event, Event::HopFinished { publications, .. } if publications.attaches > 0)
     ));
     let snapshot = pile.snapshot().unwrap();
     assert_eq!(

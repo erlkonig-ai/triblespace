@@ -1,7 +1,7 @@
 //! Canonical fixed record layouts for structural byte views.
 //!
 //! These types describe bytes, not verified assertions. Every correctly sized
-//! byte sequence can be viewed safely: 224 bytes for COMMIT/DERIVE/MAP, or 448
+//! byte sequence can be viewed safely: 224 bytes for COMMIT/DERIVE/ATTACH, or 448
 //! for MERGE. Structural views accept arbitrary kinds, authors and signatures.
 //! Public conversion to a semantic record always uses its strict decoder;
 //! only explicitly trusted crate-internal replay may skip verification.
@@ -9,10 +9,11 @@
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
 use super::{
-    collection_record_fingerprint, CollectionCommit, CollectionData, CollectionDerive,
-    CollectionHandle, CollectionMap, CollectionRecordFingerprint, RecordDecodeError, SourceLocator,
-    COLLECTION_COMMIT_BYTES_LEN, COLLECTION_DERIVE_BYTES_LEN, COLLECTION_MAP_BYTES_LEN,
-    KIND_COLLECTION_COMMIT, KIND_COLLECTION_DERIVE, KIND_COLLECTION_MAP,
+    collection_record_fingerprint, CollectionAttach, CollectionCommit, CollectionData,
+    CollectionDerive, CollectionHandle, CollectionRecordFingerprint, RecordDecodeError,
+    SourceLocator, COLLECTION_ATTACH_BYTES_LEN, COLLECTION_COMMIT_BYTES_LEN,
+    COLLECTION_DERIVE_BYTES_LEN, KIND_COLLECTION_ATTACH, KIND_COLLECTION_COMMIT,
+    KIND_COLLECTION_DERIVE,
 };
 use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::inline::encodings::ed25519::{ED25519PublicKey, ED25519RComponent, ED25519SComponent};
@@ -208,15 +209,15 @@ impl EncodedDerive {
     }
 }
 
-/// Canonical MAP: `kind | attached | attachment | node | author | R | S`.
+/// Canonical ATTACH: `kind | attached | attachment | node | author | R | S`.
 ///
-/// An [`anybytes::View<EncodedMap>`] checks only this structural layout.
+/// An [`anybytes::View<EncodedAttach>`] checks only this structural layout.
 /// Neither construction nor field access verifies kind, authorship or admission.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, TryFromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
 )]
 #[repr(C)]
-pub struct EncodedMap {
+pub struct EncodedAttach {
     kind: [u8; 32],
     attached: [u8; 32],
     attachment: [u8; 32],
@@ -226,11 +227,11 @@ pub struct EncodedMap {
     s: [u8; 32],
 }
 
-impl From<CollectionMap> for EncodedMap {
-    fn from(record: CollectionMap) -> Self {
+impl From<CollectionAttach> for EncodedAttach {
+    fn from(record: CollectionAttach) -> Self {
         let (r, s) = record.signature();
         Self {
-            kind: KIND_COLLECTION_MAP,
+            kind: KIND_COLLECTION_ATTACH,
             attached: record.attached().raw,
             node: record.node().raw,
             attachment: record.attachment().raw,
@@ -241,7 +242,7 @@ impl From<CollectionMap> for EncodedMap {
     }
 }
 
-impl EncodedMap {
+impl EncodedAttach {
     /// Complete canonical bytes, including kind, without copying or verification.
     pub fn body_bytes(&self) -> &[u8] {
         self.as_bytes()
@@ -292,20 +293,22 @@ impl EncodedMap {
 
     /// Decode these bytes and strictly verify the embedded signature.
     /// Authorization remains the caller's policy.
-    pub fn to_record(&self) -> Result<CollectionMap, RecordDecodeError> {
-        CollectionMap::from_bytes(self.as_bytes().try_into().expect("fixed MAP layout"))
+    pub fn to_record(&self) -> Result<CollectionAttach, RecordDecodeError> {
+        CollectionAttach::from_bytes(self.as_bytes().try_into().expect("fixed ATTACH layout"))
     }
 
     /// Decode bytes already trusted by native replay without re-verifying.
-    pub(crate) fn to_record_trusted(&self) -> CollectionMap {
-        CollectionMap::from_bytes_trusted(self.as_bytes().try_into().expect("fixed MAP layout"))
-            .expect("trusted canonical MAP kind")
+    pub(crate) fn to_record_trusted(&self) -> CollectionAttach {
+        CollectionAttach::from_bytes_trusted(
+            self.as_bytes().try_into().expect("fixed ATTACH layout"),
+        )
+        .expect("trusted canonical ATTACH kind")
     }
 }
 
 const _: [(); COLLECTION_COMMIT_BYTES_LEN] = [(); std::mem::size_of::<EncodedCommit>()];
 const _: [(); COLLECTION_DERIVE_BYTES_LEN] = [(); std::mem::size_of::<EncodedDerive>()];
-const _: [(); COLLECTION_MAP_BYTES_LEN] = [(); std::mem::size_of::<EncodedMap>()];
+const _: [(); COLLECTION_ATTACH_BYTES_LEN] = [(); std::mem::size_of::<EncodedAttach>()];
 
 /// Structural view of one complete eight-input canonical MERGE.
 /// Layout: `kind | collection | result | author | inputs[8] | R | S`.
@@ -412,15 +415,15 @@ mod tests {
         assert_eq!(offset_of!(EncodedDerive, r), 160);
         assert_eq!(offset_of!(EncodedDerive, s), 192);
 
-        assert_eq!(size_of::<EncodedMap>(), 224);
-        assert_eq!(align_of::<EncodedMap>(), 1);
-        assert_eq!(offset_of!(EncodedMap, kind), 0);
-        assert_eq!(offset_of!(EncodedMap, attached), 32);
-        assert_eq!(offset_of!(EncodedMap, attachment), 64);
-        assert_eq!(offset_of!(EncodedMap, node), 96);
-        assert_eq!(offset_of!(EncodedMap, author), 128);
-        assert_eq!(offset_of!(EncodedMap, r), 160);
-        assert_eq!(offset_of!(EncodedMap, s), 192);
+        assert_eq!(size_of::<EncodedAttach>(), 224);
+        assert_eq!(align_of::<EncodedAttach>(), 1);
+        assert_eq!(offset_of!(EncodedAttach, kind), 0);
+        assert_eq!(offset_of!(EncodedAttach, attached), 32);
+        assert_eq!(offset_of!(EncodedAttach, attachment), 64);
+        assert_eq!(offset_of!(EncodedAttach, node), 96);
+        assert_eq!(offset_of!(EncodedAttach, author), 128);
+        assert_eq!(offset_of!(EncodedAttach, r), 160);
+        assert_eq!(offset_of!(EncodedAttach, s), 192);
 
         assert_eq!(size_of::<EncodedMerge>(), 448);
         assert_eq!(align_of::<EncodedMerge>(), 1);
@@ -496,18 +499,18 @@ mod tests {
 
     #[test]
     fn map_matches_existing_codec_and_fingerprint() {
-        let record = CollectionMap::sign(
+        let record = CollectionAttach::sign(
             &SigningKey::from_bytes(&[9; 32]),
             Inline::new([7; 32]),
             Inline::new([8; 32]),
             Inline::new([9; 32]),
         );
-        let encoded = EncodedMap::from(record);
+        let encoded = EncodedAttach::from(record);
         assert_eq!(encoded.as_bytes(), &record.to_bytes());
-        assert_eq!(encoded.as_bytes()[..32], KIND_COLLECTION_MAP);
+        assert_eq!(encoded.as_bytes()[..32], KIND_COLLECTION_ATTACH);
         assert_eq!(record.signing_transcript(), encoded.as_bytes()[..160]);
         let view = Bytes::from_source(record.to_bytes().to_vec())
-            .view::<EncodedMap>()
+            .view::<EncodedAttach>()
             .unwrap();
         assert_eq!(*view, encoded);
         assert_eq!(view.collection(), record.collection());
@@ -610,7 +613,7 @@ mod tests {
         check!(
             EncodedCommit,
             KIND_COLLECTION_COMMIT,
-            KIND_COLLECTION_MAP,
+            KIND_COLLECTION_ATTACH,
             224
         );
         check!(
@@ -619,7 +622,12 @@ mod tests {
             KIND_COLLECTION_COMMIT,
             224
         );
-        check!(EncodedMap, KIND_COLLECTION_MAP, KIND_COLLECTION_DERIVE, 224);
+        check!(
+            EncodedAttach,
+            KIND_COLLECTION_ATTACH,
+            KIND_COLLECTION_DERIVE,
+            224
+        );
         check!(
             EncodedMerge,
             KIND_COLLECTION_MERGE,
@@ -641,7 +649,7 @@ mod tests {
         };
         let commit_body = body(KIND_COLLECTION_COMMIT);
         let derive_body = body(KIND_COLLECTION_DERIVE);
-        let map_body = body(KIND_COLLECTION_MAP);
+        let map_body = body(KIND_COLLECTION_ATTACH);
         let commit = Bytes::from_source(commit_body.to_vec())
             .view::<EncodedCommit>()
             .unwrap();
@@ -649,7 +657,7 @@ mod tests {
             .view::<EncodedDerive>()
             .unwrap();
         let map = Bytes::from_source(map_body.to_vec())
-            .view::<EncodedMap>()
+            .view::<EncodedAttach>()
             .unwrap();
         let expected = RecordDecodeError::Verification(RecordVerificationError::InvalidSignature);
         assert_eq!(commit.to_record(), Err(expected.clone()));
@@ -668,14 +676,14 @@ mod tests {
         let body = bytes.slice(1..225);
         let commit = body.clone().view::<EncodedCommit>().unwrap();
         let derive = body.clone().view::<EncodedDerive>().unwrap();
-        let map = body.clone().view::<EncodedMap>().unwrap();
+        let map = body.clone().view::<EncodedAttach>().unwrap();
         assert_eq!(commit.as_bytes().as_ptr(), body.as_ptr());
         assert_eq!(derive.as_bytes().as_ptr(), body.as_ptr());
         assert_eq!(map.as_bytes().as_ptr(), body.as_ptr());
         for length in [0, 191, 192, 223, 225] {
             assert!(bytes.slice(..length).view::<EncodedCommit>().is_err());
             assert!(bytes.slice(..length).view::<EncodedDerive>().is_err());
-            assert!(bytes.slice(..length).view::<EncodedMap>().is_err());
+            assert!(bytes.slice(..length).view::<EncodedAttach>().is_err());
         }
         let body = bytes.slice(1..449);
         let merge = body.clone().view::<EncodedMerge>().unwrap();

@@ -12,7 +12,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 use triblespace_core::collection::{
-    CollectionCommit, CollectionDerive, CollectionHandle, CollectionMap, CollectionMerge,
+    CollectionCommit, CollectionDerive, CollectionHandle, CollectionAttach, CollectionMerge,
     CollectionRead, CollectionRecord, CollectionRecordSelector,
     CollectionStore, SourceLocator,
 };
@@ -153,7 +153,7 @@ fn logical_row(record: &CollectionRecord) -> [u8; 32] {
             hash.update(&r.output().raw);
             hash.update(&r.input().raw());
         }
-        CollectionRecord::Map(r) => {
+        CollectionRecord::Attach(r) => {
             hash.update(&[3]);
             hash.update(&r.attachment().raw);
             hash.update(&r.node().raw);
@@ -207,7 +207,7 @@ fn fixture(n: usize, hot: bool) -> CollectionRecord {
             SourceLocator::of(raw(n + 2000)),
             member,
         )),
-        _ => CollectionRecord::Map(CollectionMap::sign(
+        _ => CollectionRecord::Attach(CollectionAttach::sign(
             &key,
             c,
             Inline::new(raw(n + 2000)),

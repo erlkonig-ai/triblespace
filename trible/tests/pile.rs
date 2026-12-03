@@ -686,8 +686,8 @@ fn compact_selected_collection_drops_descendants_but_keeps_shared_typed_closure(
     use triblespace_core::blob::encodings::tensor::{elements::F32, tensor_blob, TensorView};
     use triblespace_core::collection::grant_collection_read;
     use triblespace_core::collection::records::{
-        collection_parent, collection_representation, collection_source, CollectionDerive,
-        CollectionMap, SourceLocator, KIND_COLLECTION_DESCRIPTOR,
+        collection_parent, collection_representation, collection_source, CollectionAttach,
+        CollectionDerive, SourceLocator, KIND_COLLECTION_DESCRIPTOR,
     };
     use triblespace_core::metadata::{self, MetaDescribe};
     let dir = tempdir().unwrap();
@@ -763,7 +763,7 @@ fn compact_selected_collection_drops_descendants_but_keeps_shared_typed_closure(
         })
         .unwrap();
     source
-        .insert(CollectionRecord::Map(CollectionMap::sign(
+        .insert(CollectionRecord::Attach(CollectionAttach::sign(
             &key,
             attached.handle(),
             Inline::new(child_body.raw),
@@ -963,7 +963,7 @@ fn compact_selected_sibling_and_sparse_lineage_keep_parent_and_unknown_lineage()
     use triblespace::prelude::*;
     use triblespace_core::collection::records::{
         collection_mapping, collection_parent, collection_representation, collection_source,
-        mapping_reads_attached, CollectionDerive, CollectionMap, SourceLocator,
+        mapping_reads_attached, CollectionAttach, CollectionDerive, SourceLocator,
         KIND_COLLECTION_DESCRIPTOR,
     };
     use triblespace_core::metadata::{self, MetaDescribe};
@@ -1026,7 +1026,7 @@ fn compact_selected_sibling_and_sparse_lineage_keep_parent_and_unknown_lineage()
         .unwrap();
     let mut kept_map = None;
     for handle in [raw.handle(), sibling.handle(), Inline::new([91; 32])] {
-        let record = CollectionRecord::Map(CollectionMap::sign(
+        let record = CollectionRecord::Attach(CollectionAttach::sign(
             &key,
             handle,
             commit.data(),

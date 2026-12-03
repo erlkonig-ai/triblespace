@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The MAP record is renamed ATTACH throughout code, CLI output and the book;
+  stored bytes, the kind marker and signatures are unchanged. See the
+  `triblespace-core` and `trible` changelogs.
+
 - `trible pile collection list --bytes` reports locally held payload bytes
   once per collection, with repeatable `--collection` selection. It uses a
   read-only frozen prefix and native held inventories, never network fetching;

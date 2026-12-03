@@ -27,7 +27,7 @@ pub(super) fn run(path: &Path) -> Result<()> {
                     CollectionRecord::Commit(_) => ("COMMIT", 0),
                     CollectionRecord::Merge(_) => ("MERGE", 1),
                     CollectionRecord::Derive(_) => ("DERIVE", 2),
-                    CollectionRecord::Map(_) => ("MAP", 4),
+                    CollectionRecord::Attach(_) => ("ATTACH", 4),
                 };
                 checked[index] += 1;
                 (kind, record.verify_strict().map_err(anyhow::Error::from))
@@ -79,7 +79,7 @@ pub(super) fn run(path: &Path) -> Result<()> {
         }
     }
     println!(
-        "Native record audit: COMMIT={}, MERGE={}, DERIVE={}, AUTH={}, MAP={}",
+        "Native record audit: COMMIT={}, MERGE={}, DERIVE={}, AUTH={}, ATTACH={}",
         checked[0], checked[1], checked[2], checked[3], checked[4]
     );
     println!("Retired signed equations checked (pile kinds v8/v9): {retired}");

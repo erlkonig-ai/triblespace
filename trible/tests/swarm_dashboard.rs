@@ -87,7 +87,7 @@ impl Fixture {
     }
 
     fn observe(&self) -> (Vec<WorkerReport>, bool) {
-        // Opened as the maintaining key: only its MAPs are believed.
+        // Opened as the maintaining key: only its ATTACHes are believed.
         let mut pile = Pile::open_as(&self.path, self.author).unwrap();
         let snapshot = pile.snapshot().unwrap();
         let facts = snapshot
@@ -110,7 +110,7 @@ impl Fixture {
             .unwrap()
             .contains(self.expected);
         let mut commits = 0;
-        let mut maps = 0;
+        let mut attaches = 0;
         for record in snapshot.records().unwrap() {
             let record = record.unwrap();
             if record.collection() == self.reports.handle() {
@@ -123,15 +123,15 @@ impl Fixture {
                 commits += 1;
             }
             if record.collection() == self.target.handle()
-                && matches!(record, CollectionRecord::Map(_))
+                && matches!(record, CollectionRecord::Attach(_))
             {
                 assert!(record.verify_strict().is_ok(), "invalid map signature");
                 assert_eq!(record.public_key().raw, self.author.to_bytes());
-                maps += 1;
+                attaches += 1;
             }
         }
         assert!(reports.is_empty() || commits > 0);
-        assert!(!projected || maps > 0, "projection requires a real map");
+        assert!(!projected || attaches > 0, "projection requires a real map");
         drop(snapshot);
         pile.close().unwrap();
         (reports, projected)

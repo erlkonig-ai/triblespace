@@ -65,9 +65,9 @@ use super::exact_derived::{
 use super::operation_snapshot::{OperationFrontier, OperationSnapshot};
 use super::ownership::owns;
 use super::{
-    Collection, CollectionData, CollectionDerive, CollectionEncoding, CollectionHandle,
-    CollectionMap, CollectionMerge, CollectionOperationError, CollectionRecord, DeriveMapping,
-    MapMapping, SourceLocator,
+    AttachMapping, Collection, CollectionAttach, CollectionData, CollectionDerive,
+    CollectionEncoding, CollectionHandle, CollectionMerge, CollectionOperationError,
+    CollectionRecord, DeriveMapping, SourceLocator,
 };
 
 /// How many held nodes of one tier a root carry joins into one MERGE, and the
@@ -134,7 +134,7 @@ fn attachment_image<R, M>(
 ) -> Result<AttachmentImage<M::Target>, CollectionRealizationError>
 where
     R: StoreRead,
-    M: MapMapping,
+    M: AttachMapping,
 {
     let handle = Handle::<SimpleArchive>::from_hash(node);
     let Some(metadata) = reader.metadata(handle).map_err(|error| {
@@ -326,7 +326,7 @@ pub(super) struct AttachedSelection {
     pub(super) residual: CoverageSet,
 }
 
-/// An attachment of `node` in `attached` a reader can use: a believed MAP
+/// An attachment of `node` in `attached` a reader can use: a believed ATTACH
 /// whose attachment is resident with every representation dependency it
 /// names (a Rank9 attachment's raw Succinct child, say).
 fn usable_attachment<R, E>(
@@ -389,10 +389,10 @@ where
 /// highest nodes beneath it that have one ([`walk`]). What no taken
 /// attachment reaches is the residual, a set of parent foundations.
 ///
-/// Only attachments of nodes the walk reaches are read, so a MAP whose node
+/// Only attachments of nodes the walk reaches are read, so an ATTACH whose node
 /// the parent's lattice does not reach -- a node only a foreign merge
 /// produced, or one of a join still blocked -- is never used, and only the
-/// host's MAPs are believed in the first place.
+/// host's ATTACHes are believed in the first place.
 pub(super) fn select_attached<R, E>(
     snapshot: &R,
     coverage: &Coverage,
@@ -471,7 +471,7 @@ fn publish<S: Store>(
     Ok(())
 }
 
-/// Persist the image before publishing its host-signed MAP. Callers that
+/// Persist the image before publishing its host-signed ATTACH. Callers that
 /// continue planning on an operation frontier include the returned record
 /// there; staged upkeep needs only the durable publication.
 fn publish_attachment<S, E>(
@@ -490,11 +490,15 @@ where
     store
         .put::<E, _>(image)
         .map_err(|error| CollectionRealizationError::storage("store an attachment", error))?;
-    let record =
-        CollectionRecord::Map(CollectionMap::sign(signing_key, attached, node, attachment));
+    let record = CollectionRecord::Attach(CollectionAttach::sign(
+        signing_key,
+        attached,
+        node,
+        attachment,
+    ));
     store
         .insert(record)
-        .map_err(|error| CollectionRealizationError::storage("publish attachment MAP", error))?;
+        .map_err(|error| CollectionRealizationError::storage("publish attachment ATTACH", error))?;
     Ok(record)
 }
 
@@ -863,7 +867,7 @@ pub(super) fn bind_attached<R, M>(
 ) -> Result<BoundAttachment<M>, CollectionRealizationError>
 where
     R: StoreRead,
-    M: MapMapping,
+    M: AttachMapping,
 {
     let (parent, attached_descriptor, parent_descriptor) = attached_lineage(snapshot, attached)?;
     let mapping = M::bind(&parent_descriptor, &attached_descriptor).map_err(|error| {
@@ -1031,12 +1035,12 @@ where
 /// The same walk a reader makes ([`walk`]), taking a node that already has a
 /// usable attachment, and otherwise building one: the node's own bytes, and
 /// a usable attachment of the node in each sibling the mapping reads, are
-/// mapped, the image stored and `MAP(attached; node -> image)` published. A
+/// mapped, the image stored and `ATTACH(attached; node -> image)` published. A
 /// node whose bytes or siblings are not here, or whose attachment the
 /// mapping cannot represent (`Capacity`), is descended, so its finer nodes
 /// get attachments instead: frontier nodes first, finer ones only where a
 /// frontier node cannot have one. Only frontier nodes are maintained: an
-/// interior node a merge has consumed needs no attachment, and one a MAP
+/// interior node a merge has consumed needs no attachment, and one an ATTACH
 /// gave before its merge stays in the store until a compaction collects it.
 ///
 /// A dependency the mapping names that is not here is wanted, not required:
@@ -1049,14 +1053,14 @@ where
 /// attachment is an index of its node and never the only way to read it --
 /// what no taken attachment covers is the reader's named residual -- so an
 /// absent dependency costs lag, never a
-/// wrong or a falsely complete read. The node itself gets no MAP while its
+/// wrong or a falsely complete read. The node itself gets no ATTACH while its
 /// dependency is absent, and its finer nodes are mapped in its place where
 /// their own dependencies are here; each such attachment is complete for its
 /// own node. A foundation whose own mapping still names an absent blob has
 /// no attachment and stays residual. Once the bytes arrive, a later pass
 /// meets the node again -- it still has no usable attachment -- and maps
 /// it; the reader then takes it, widest first, and the finer attachments
-/// beneath it are no longer selected, left in the store like any MAP a
+/// beneath it are no longer selected, left in the store like any ATTACH a
 /// merge supersedes. A blob already asked for and not got in this call
 /// ([`Unfetched`]) is not wanted again: the node is descended for the rest
 /// of the call, and its foundations stay residual until a later call gets
@@ -1077,7 +1081,7 @@ pub(super) fn attach_frontier<S, M>(
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store,
-    M: MapMapping,
+    M: AttachMapping,
 {
     let planning = open(store, frontier, "open attachment planning snapshot")?;
     visit_attachments::<_, M, _>(
@@ -1119,7 +1123,7 @@ fn visit_attachments<R, M, F>(
 ) -> Result<(), CollectionRealizationError>
 where
     R: StoreRead,
-    M: MapMapping,
+    M: AttachMapping,
     F: FnMut(
         CollectionData,
         &M,
@@ -1145,7 +1149,7 @@ where
         {
             return Ok(true);
         }
-        // A MAP another key signed is believed nowhere: building one here
+        // An ATTACH another key signed is believed nowhere: building one here
         // would be work nothing reads. Refused before anything is mapped or
         // fetched; a pass with nothing to attach needs no host.
         if host != Some(signer) {
@@ -1191,7 +1195,7 @@ where
 
 /// Opaque work prepared for durable attachment upkeep, never a query view.
 /// Dropping it publishes nothing. Publication checks the destination's host
-/// again; completed MAPs are idempotent and remain valid across later arrivals.
+/// again; completed ATTACHes are idempotent and remain valid across later arrivals.
 pub struct PreparedAttachmentUpkeep {
     attached: CollectionHandle,
     parent: CollectionHandle,
@@ -1200,9 +1204,9 @@ pub struct PreparedAttachmentUpkeep {
 }
 
 impl PreparedAttachmentUpkeep {
-    /// Store the prepared images and host-signed MAPs. This exposes no logical
+    /// Store the prepared images and host-signed ATTACHes. This exposes no logical
     /// value; only a fresh stored observation can show which gaps are closed.
-    /// If publication fails, earlier completed MAPs remain valid.
+    /// If publication fails, earlier completed ATTACHes remain valid.
     pub fn publish<S: Store>(
         self,
         store: &mut S,
@@ -1249,7 +1253,7 @@ pub fn prepare_attached_with<M, R>(
     limit: AttachmentLimit,
 ) -> Result<PreparedAttachmentUpkeep, CollectionRealizationError>
 where
-    M: MapMapping,
+    M: AttachMapping,
     R: StoreRead,
 {
     let bound = bind_attached::<_, M>(reader, attached)?;

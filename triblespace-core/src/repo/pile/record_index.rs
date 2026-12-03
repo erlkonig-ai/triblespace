@@ -7,7 +7,7 @@
 
 use super::*;
 use anybytes::View;
-use crate::collection::{CollectionRecordView, EncodedCommit, EncodedDerive, EncodedMap};
+use crate::collection::{CollectionRecordView, EncodedCommit, EncodedDerive, EncodedAttach};
 use crate::patch::PATCHIntoOrderedIterator;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
@@ -27,20 +27,20 @@ impl Body for EncodedDerive {
     const KIND: FixedKind = FixedKind::Derive;
     fn decode(&self) -> CollectionRecord { CollectionRecord::Derive(self.to_record_trusted()) }
 }
-impl Body for EncodedMap {
-    const KIND: FixedKind = FixedKind::Map;
-    fn decode(&self) -> CollectionRecord { CollectionRecord::Map(self.to_record_trusted()) }
+impl Body for EncodedAttach {
+    const KIND: FixedKind = FixedKind::Attach;
+    fn decode(&self) -> CollectionRecord { CollectionRecord::Attach(self.to_record_trusted()) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CollectionRecordIndex {
     commits: Fixed<EncodedCommit>,
     derives: Fixed<EncodedDerive>,
-    maps: Fixed<EncodedMap>,
+    attaches: Fixed<EncodedAttach>,
     pub(super) occurrences: CollectionOccurrenceIndex,
 }
 #[derive(Clone, Copy)]
-enum FixedKind { Commit, Derive, Map }
+enum FixedKind { Commit, Derive, Attach }
 impl FixedKind {
     fn admits(self, selector: &CollectionRecordSelector) -> bool {
         use CollectionRecordSelector::*;
@@ -48,7 +48,7 @@ impl FixedKind {
             Collection(_) | ProducedMember(..) => true,
             CommitMember(..) => matches!(self, Self::Commit),
             DeriveTarget(_) => matches!(self, Self::Derive),
-            Foundations(_) => !matches!(self, Self::Map),
+            Foundations(_) => !matches!(self, Self::Attach),
             MergeCollection(_) => false,
         }
     }
@@ -149,20 +149,20 @@ fn checked_insert<T: Body>(root: &mut Fixed<T>, key: &[u8; KEY_LEN], body: &[u8]
 
 impl CollectionRecordIndex {
     pub(super) fn new() -> Self {
-        Self { commits: PATCH::new(), derives: PATCH::new(), maps: PATCH::new(), occurrences: PATCH::new() }
+        Self { commits: PATCH::new(), derives: PATCH::new(), attaches: PATCH::new(), occurrences: PATCH::new() }
     }
     #[cfg(test)]
-    pub(super) fn len(&self) -> u64 { self.commits.len() + self.derives.len() + self.maps.len() + self.occurrences.len() }
+    pub(super) fn len(&self) -> u64 { self.commits.len() + self.derives.len() + self.attaches.len() + self.occurrences.len() }
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool { self.len() == 0 }
     pub(super) fn shares_root(&self, other: &Self) -> bool {
         self.commits.shares_root(&other.commits) && self.derives.shares_root(&other.derives)
-            && self.maps.shares_root(&other.maps) && self.occurrences.shares_root(&other.occurrences)
+            && self.attaches.shares_root(&other.attaches) && self.occurrences.shares_root(&other.occurrences)
     }
     pub(super) fn shares_selected(&self, other: &Self, s: &CollectionRecordSelector) -> bool {
         if (!FixedKind::Commit.admits(s) || shares_selected(&self.commits, &other.commits, s))
             && (!FixedKind::Derive.admits(s) || shares_selected(&self.derives, &other.derives, s))
-            && (!FixedKind::Map.admits(s) || shares_selected(&self.maps, &other.maps, s)) {
+            && (!FixedKind::Attach.admits(s) || shares_selected(&self.attaches, &other.attaches, s)) {
             use CollectionRecordSelector::*;
             match *s {
                 ProducedMember(c, h) => self.occurrences.shares_prefix(&other.occurrences, &member_prefix(c, h)),
@@ -174,13 +174,13 @@ impl CollectionRecordIndex {
     pub(super) fn difference(&self, other: &Self) -> Self {
         // Caller must establish the same record_origin before comparing keys.
         Self { commits: self.commits.difference(&other.commits), derives: self.derives.difference(&other.derives),
-            maps: self.maps.difference(&other.maps), occurrences: self.occurrences.difference(&other.occurrences) }
+            attaches: self.attaches.difference(&other.attaches), occurrences: self.occurrences.difference(&other.occurrences) }
     }
     pub(super) fn contains_fixed(&self, record: &CollectionRecord) -> bool {
         match record {
             CollectionRecord::Commit(r) => contains(&self.commits, &r.to_bytes()),
             CollectionRecord::Derive(r) => contains(&self.derives, &r.to_bytes()),
-            CollectionRecord::Map(r) => contains(&self.maps, &r.to_bytes()),
+            CollectionRecord::Attach(r) => contains(&self.attaches, &r.to_bytes()),
             CollectionRecord::Merge(_) => false,
         }
     }
@@ -188,7 +188,7 @@ impl CollectionRecordIndex {
         let mut result = Vec::new();
         self.commits.infixes(&[], |c: &[u8; 32]| result.push(Inline::new(*c)));
         self.derives.infixes(&[], |c: &[u8; 32]| result.push(Inline::new(*c)));
-        self.maps.infixes(&[], |c: &[u8; 32]| result.push(Inline::new(*c)));
+        self.attaches.infixes(&[], |c: &[u8; 32]| result.push(Inline::new(*c)));
         self.occurrences.infixes(&[], |c: &[u8; 32]| result.push(Inline::new(*c)));
         result.sort_unstable(); result.dedup(); result
     }
@@ -200,14 +200,14 @@ impl CollectionRecordIndex {
     pub(super) fn select_fixed(&self, s: &BTreeSet<CollectionRecordSelector>) -> Vec<CollectionRecord> {
         let mut result = selected_records(&self.commits, s);
         result.extend(selected_records(&self.derives, s));
-        result.extend(selected_records(&self.maps, s));
+        result.extend(selected_records(&self.attaches, s));
         result
     }
     pub(super) fn into_fixed(self) -> FixedRecordIter {
         FixedRecordIter {
             commits: self.commits.into_iter_ordered(),
             derives: self.derives.into_iter_ordered(),
-            maps: self.maps.into_iter_ordered(),
+            attaches: self.attaches.into_iter_ordered(),
         }
     }
     pub(super) fn insert_current_fixed(&mut self, record: &CollectionRecord, offset: usize, frame: &[u8], mmap: &Arc<MmapRaw>) -> Result<(), ReadError> {
@@ -216,7 +216,7 @@ impl CollectionRecordIndex {
         match record {
             CollectionRecord::Commit(_) => checked_insert(&mut self.commits, &key, body, mmap),
             CollectionRecord::Derive(_) => checked_insert(&mut self.derives, &key, body, mmap),
-            CollectionRecord::Map(_) => checked_insert(&mut self.maps, &key, body, mmap),
+            CollectionRecord::Attach(_) => checked_insert(&mut self.attaches, &key, body, mmap),
             CollectionRecord::Merge(_) => unreachable!("MERGE occurrence relation unchanged"),
         }
     }
@@ -225,14 +225,14 @@ impl CollectionRecordIndex {
 pub(super) struct FixedRecordIter {
     commits: PATCHIntoOrderedIterator<KEY_LEN, collection_record_key::Schema, View<EncodedCommit>>,
     derives: PATCHIntoOrderedIterator<KEY_LEN, collection_record_key::Schema, View<EncodedDerive>>,
-    maps: PATCHIntoOrderedIterator<KEY_LEN, collection_record_key::Schema, View<EncodedMap>>,
+    attaches: PATCHIntoOrderedIterator<KEY_LEN, collection_record_key::Schema, View<EncodedAttach>>,
 }
 impl Iterator for FixedRecordIter {
     type Item = CollectionRecord;
     fn next(&mut self) -> Option<Self::Item> {
         self.commits.next_with(|_, value| decode(value))
             .or_else(|| self.derives.next_with(|_, value| decode(value)))
-            .or_else(|| self.maps.next_with(|_, value| decode(value)))
+            .or_else(|| self.attaches.next_with(|_, value| decode(value)))
     }
 }
 

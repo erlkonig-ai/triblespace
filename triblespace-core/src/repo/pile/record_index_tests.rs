@@ -19,13 +19,13 @@ fn collection_prefix_native_frames_match_canonical_bytes_and_old_kinds_stay_opaq
             record_kind::KIND_COLLECTION_DERIVE_V11,
         ),
         (
-            CollectionRecord::Map(crate::collection::CollectionMap::sign(
+            CollectionRecord::Attach(crate::collection::CollectionAttach::sign(
                 &signer,
                 collection,
                 Inline::new([8; 32]),
                 produced,
             )),
-            record_kind::KIND_COLLECTION_MAP_V1,
+            record_kind::KIND_COLLECTION_ATTACH_V1,
         ),
     ];
     let mut old_frames = Vec::new();
@@ -109,8 +109,8 @@ fn native_fixed_index_matches_raw_oracle_and_selected_order() {
         member,
         Inline::new([77; 32]),
     )));
-    records.push(CollectionRecord::Map(
-        crate::collection::CollectionMap::sign(&key, collection, collection_test_hash(91), member),
+    records.push(CollectionRecord::Attach(
+        crate::collection::CollectionAttach::sign(&key, collection, collection_test_hash(91), member),
     ));
     records.push(CollectionRecord::Derive(CollectionDerive::sign(
         &key,
@@ -321,7 +321,7 @@ fn native_fixed_record_physical_census() {
         before.len(),
         frozen
     );
-    let mut counts = [0_u64; 3]; // canonical COMMIT/DERIVE/MAP at frame offset +32
+    let mut counts = [0_u64; 3]; // canonical COMMIT/DERIVE/ATTACH at frame offset +32
     let mut examples: [Vec<usize>; 3] = std::array::from_fn(|_| Vec::new());
     let mut physical = 0_u64;
     let mut opaque = 0_u64;
@@ -345,7 +345,7 @@ fn native_fixed_record_physical_census() {
                 record: CollectionRecord::Derive(_),
             } => 1,
             PileRecordContent::Collection {
-                record: CollectionRecord::Map(_),
+                record: CollectionRecord::Attach(_),
             } => 2,
             PileRecordContent::Opaque { .. } => {
                 opaque += 1;
@@ -364,7 +364,7 @@ fn native_fixed_record_physical_census() {
             examples[kind].push(decoded.offset);
         }
     }
-    for (kind, name) in ["COMMIT", "DERIVE", "MAP"].into_iter().enumerate() {
+    for (kind, name) in ["COMMIT", "DERIVE", "ATTACH"].into_iter().enumerate() {
         println!(
             "native-census kind={name} canonical_offset=32 count={} examples={:?}",
             counts[kind], examples[kind]
@@ -652,8 +652,8 @@ fn native_fixed_cross_owner_mixed_deltas_and_invalidation_match_set_oracle() {
     let key = SigningKey::from_bytes(&[17; 32]);
     let mut old = collection_test_records();
     let c = old[0].collection();
-    old.push(CollectionRecord::Map(
-        crate::collection::CollectionMap::sign(
+    old.push(CollectionRecord::Attach(
+        crate::collection::CollectionAttach::sign(
             &key,
             c,
             collection_test_hash(9),
@@ -673,8 +673,8 @@ fn native_fixed_cross_owner_mixed_deltas_and_invalidation_match_set_oracle() {
         SourceLocator::of([23; 32]),
         collection_test_hash(6),
     )));
-    new.push(CollectionRecord::Map(
-        crate::collection::CollectionMap::sign(
+    new.push(CollectionRecord::Attach(
+        crate::collection::CollectionAttach::sign(
             &key,
             c,
             collection_test_hash(11),

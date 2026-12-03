@@ -9,7 +9,7 @@
 //! - a [`CollectionDerivation`] lets one target encoding own its canonical,
 //!   parameterized, join-preserving conversion from one source encoding;
 //! - a [`DeriveMapping`] is an explicit mapping whose images are derived into
-//!   a collection of their own, and a [`MapMapping`] (or the target-owned
+//!   a collection of their own, and a [`AttachMapping`] (or the target-owned
 //!   [`CollectionAttachment`]) indexes another collection's nodes instead,
 //!   into an attached collection;
 //! - [`Collection`] binds an encoding to one exact, content-addressed
@@ -245,7 +245,7 @@ pub trait CollectionDerivation: CollectionEncoding {
 /// Its images are published as `DERIVE` leaves of the derived collection and
 /// replicate with it. Only a mapping not every reader of a node can compute
 /// is derived; an index that every reader of a node can compute for itself
-/// is a [`MapMapping`] instead. The contract an implementor takes on:
+/// is a [`AttachMapping`] instead. The contract an implementor takes on:
 ///
 /// - It maps foundations only: a commit payload of a root source, or a leaf
 ///   image of a derived one. It never maps a merge result: the derived
@@ -400,7 +400,7 @@ impl<T: CollectionDerivation> DeriveMapping for CanonicalDerivation<T> {
 /// not a collection of its own.
 ///
 /// An attached collection's descriptor names its parent collection and one
-/// concrete mapping, and no policy: its records are `MAP(node ->
+/// concrete mapping, and no policy: its records are `ATTACH(node ->
 /// attachment)` signed by the host, which no other host believes: one that
 /// reaches another store stays inert there. The contract an implementor
 /// takes on:
@@ -456,7 +456,7 @@ impl<T: CollectionDerivation> DeriveMapping for CanonicalDerivation<T> {
 /// `archive_block_covers_answer_like_the_union_when_parts_spread_over_nodes`
 /// are the acceptance tests of the structural fix: a per-fact text index
 /// over the content fact's payload, with blocks ranked at query time.
-pub trait MapMapping: Sized {
+pub trait AttachMapping: Sized {
     /// Encoding of the attachments.
     type Target: CollectionEncoding;
 
@@ -492,7 +492,7 @@ pub trait MapMapping: Sized {
 }
 
 /// The canonical attachment owned by one target encoding: the
-/// [`MapMapping`] counterpart of [`CollectionDerivation`], with the same
+/// [`AttachMapping`] counterpart of [`CollectionDerivation`], with the same
 /// contract and law.
 ///
 /// The target names the runtime argument its mapping fragment carries.
@@ -514,12 +514,12 @@ pub trait CollectionAttachment: CollectionEncoding {
         attached: &Fragment,
     ) -> Result<Self::Argument, CollectionOperationError>;
 
-    /// See [`MapMapping::siblings`].
+    /// See [`AttachMapping::siblings`].
     fn siblings(_argument: &Self::Argument) -> Vec<CollectionHandle> {
         Vec::new()
     }
 
-    /// See [`MapMapping::map`].
+    /// See [`AttachMapping::map`].
     fn map<R>(
         argument: &Self::Argument,
         node: &Blob<SimpleArchive>,
@@ -545,7 +545,7 @@ impl<T: CollectionAttachment> CanonicalAttachment<T> {
     }
 }
 
-impl<T: CollectionAttachment> MapMapping for CanonicalAttachment<T> {
+impl<T: CollectionAttachment> AttachMapping for CanonicalAttachment<T> {
     type Target = T;
 
     fn fragment(&self) -> Fragment {
