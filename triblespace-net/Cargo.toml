@@ -37,6 +37,10 @@ futures = "0.3"
 tracing = "0.1"
 hifitime = "4.1.2"
 libc = "0.2"
+# The sync transport's TLS provider (transport::iroh::transport_crypto_provider):
+# aws-lc-rs for the hybrid post-quantum key exchange X25519MLKEM768, which
+# ring does not implement.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
 # `test-utils` exposes `iroh::test_utils::test_transport::TestNetwork`,
@@ -46,6 +50,9 @@ libc = "0.2"
 # API isn't stable yet — we only depend on it for real-transport integration
 # tests, which is fine.
 iroh = { version = "1.0", features = ["test-utils", "unstable-custom-transports"] }
+# The key-exchange tests read the negotiated group from noq's rustls
+# handshake data.
+noq-proto = { version = "1.4", default-features = false }
 
 [features]
 matched-probe-meter = []

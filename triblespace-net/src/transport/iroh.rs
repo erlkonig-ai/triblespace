@@ -312,6 +312,23 @@ async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<ir
     Ok(ep)
 }
 
+/// The rustls provider for every TLS session the sync endpoint makes: its
+/// QUIC connections and its relay HTTPS.
+///
+/// aws-lc-rs, with the hybrid post-quantum key exchange X25519MLKEM768 offered
+/// first and plain X25519 second. A peer that also offers the hybrid group
+/// agrees on it, so traffic recorded today cannot be decrypted later by
+/// breaking X25519 alone. A peer that only knows X25519, such as one built on
+/// iroh's ring preset, still connects, on X25519. Authentication is unchanged:
+/// endpoint identities remain Ed25519 keys.
+pub fn transport_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519],
+        ..default_provider()
+    })
+}
+
 /// Start from the same ordinary iroh/N0 reachability policy everywhere.
 ///
 /// Authorization and inventory-reconciliation semantics are layered above this builder;
@@ -319,6 +336,7 @@ async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<ir
 fn n0_endpoint_builder(secret: iroh_base::SecretKey) -> iroh::endpoint::Builder {
     let relay_map = crate::host::dot_stripped_default_relay_map();
     iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+        .crypto_provider(transport_crypto_provider())
         .secret_key(secret)
         .ca_tls_config(iroh::tls::CaTlsConfig::system())
         .relay_mode(iroh::RelayMode::Custom(relay_map))
@@ -500,5 +518,145 @@ mod tests {
         assert!(calls > 1, "8 MiB exceeds one write's stream credit");
         dialler.transport.shutdown().await;
         listener.transport.shutdown().await;
+    }
+
+    /// The ALPN the key-exchange tests below speak; nothing reads its streams.
+    const KX_TEST_ALPN: &[u8] = b"/triblespace/kx-test/0";
+
+    /// Bind `builder` to one loopback socket, with no relay and no address
+    /// lookup, accepting [`KX_TEST_ALPN`]. Only reachability is overridden:
+    /// the crypto provider is whatever `builder` already carries.
+    async fn kx_loopback(builder: iroh::endpoint::Builder) -> iroh::Endpoint {
+        builder
+            .relay_mode(iroh::RelayMode::Disabled)
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .clear_address_lookup()
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .alpns(vec![KX_TEST_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// The production builder, as `bind` starts from it.
+    async fn kx_production(byte: u8) -> iroh::Endpoint {
+        kx_loopback(n0_endpoint_builder(SecretKey::from_bytes(&[byte; 32]))).await
+    }
+
+    /// An endpoint as every deployed peer before this change builds it:
+    /// the N0 preset alone, which installs rustls's ring provider.
+    async fn kx_ring_preset(byte: u8) -> iroh::Endpoint {
+        kx_loopback(
+            iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+                .secret_key(SecretKey::from_bytes(&[byte; 32])),
+        )
+        .await
+    }
+
+    /// The key-exchange group rustls negotiated for `conn`, read from the
+    /// handshake data noq records once the TLS handshake has completed.
+    fn negotiated_group(conn: &iroh::endpoint::Connection) -> Option<rustls::NamedGroup> {
+        conn.handshake_data()
+            .expect("an established connection has handshake data")
+            .downcast::<noq_proto::crypto::rustls::HandshakeData>()
+            .expect("iroh connections use noq's rustls session")
+            .negotiated_key_exchange_group
+    }
+
+    /// Dial `listener` from `dialler` over loopback QUIC and return the group
+    /// each side negotiated: (dialler's view, listener's view).
+    async fn kx_handshake(
+        dialler: &iroh::Endpoint,
+        listener: &iroh::Endpoint,
+    ) -> (Option<rustls::NamedGroup>, Option<rustls::NamedGroup>) {
+        let deadline = Duration::from_secs(10);
+        let accepting = listener.clone();
+        let accepted = tokio::spawn(async move {
+            let incoming = accepting.accept().await.expect("endpoint open");
+            let conn = incoming.await.expect("handshake completes on the listener");
+            let group = negotiated_group(&conn);
+            (conn, group)
+        });
+        let addr = EndpointAddr::from_parts(
+            listener.id(),
+            listener.bound_sockets().into_iter().map(TransportAddr::Ip),
+        );
+        let conn = tokio::time::timeout(deadline, dialler.connect(addr, KX_TEST_ALPN))
+            .await
+            .expect("dial within the deadline")
+            .expect("handshake completes on the dialler");
+        let dialled = negotiated_group(&conn);
+        let (accepted_conn, accepted_group) = tokio::time::timeout(deadline, accepted)
+            .await
+            .expect("accept within the deadline")
+            .unwrap();
+        assert_eq!(conn.remote_id(), listener.id());
+        assert_eq!(accepted_conn.remote_id(), dialler.id());
+        conn.close(0u32.into(), b"done");
+        accepted_conn.close(0u32.into(), b"done");
+        (dialled, accepted_group)
+    }
+
+    /// The provider offers the hybrid group first and plain X25519 second,
+    /// and carries the suite QUIC's initial packets need.
+    #[test]
+    fn transport_provider_offers_hybrid_then_x25519() {
+        let provider = transport_crypto_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            [
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519
+            ]
+        );
+        assert!(
+            provider
+                .cipher_suites
+                .iter()
+                .any(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+        );
+    }
+
+    /// Two peers built by the production builder agree on the hybrid
+    /// post-quantum group, X25519MLKEM768, as both sides report it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_peers_negotiate_x25519mlkem768() {
+        let a = kx_production(11).await;
+        let b = kx_production(12).await;
+        let (dialler, listener) = kx_handshake(&a, &b).await;
+        assert_eq!(dialler, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(listener, Some(rustls::NamedGroup::X25519MLKEM768));
+        a.close().await;
+        b.close().await;
+    }
+
+    /// A mixed fleet keeps connecting while peers move over: a production
+    /// peer and a peer on the old ring preset meet on plain X25519, in
+    /// both dial directions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_and_ring_preset_peers_meet_on_x25519() {
+        let new = kx_production(13).await;
+        let old = kx_ring_preset(14).await;
+        assert_eq!(
+            kx_handshake(&new, &old).await,
+            (
+                Some(rustls::NamedGroup::X25519),
+                Some(rustls::NamedGroup::X25519)
+            ),
+            "new peer dials an old one"
+        );
+        assert_eq!(
+            kx_handshake(&old, &new).await,
+            (
+                Some(rustls::NamedGroup::X25519),
+                Some(rustls::NamedGroup::X25519)
+            ),
+            "old peer dials a new one"
+        );
+        new.close().await;
+        old.close().await;
     }
 }
