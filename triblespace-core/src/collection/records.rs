@@ -2213,6 +2213,42 @@ mod tests {
         assert_eq!(&record.to_bytes()[96..128], &record.input().raw());
     }
 
+    /// A MAP record exactly as it sits in sky's live pile: read on
+    /// 2026-12-03 from the 256-byte block at byte 491413462784 (the record at
+    /// +32, after the recovery prefix), written by sky's key 15335AAC… for
+    /// the Rank9 attached collection af7a028e…. Renaming the record must
+    /// read, verify and re-emit these bytes unchanged, under the same kind
+    /// marker and fingerprint.
+    #[test]
+    fn an_existing_map_record_keeps_its_bytes_marker_and_fingerprint() {
+        const STORED: [u8; 224] = hex!(
+            "4C8850C0D6E70FB67AA6DB87122824E068D8F1526F663870463ABD5290DFF3D9"
+            "AF7A028EC486170E014F49A391E8967226FAD630F2A84BABDFDA8CC727541448"
+            "AC569B65CD93B030FF06AC8E4F56787674DC01BA1D5CA2544BEF0477513A7B62"
+            "5E5B6C52C8803698A969C57B8F37FA3C94A2B5994F23904930E44E88B5355A69"
+            "15335AAC60218F3FE74E09168B871EFFD2A271D9F745F65D01722F6FF1F952B3"
+            "97B8F60199D9C204C6A1FC0CF471B568B13D68ED0520CD897700231E4C5E0877"
+            "8F6E86DDD778BDB3836581BA3654AE87EBE6373E4F54EAB297667E7342DD2501"
+        );
+        assert_eq!(
+            KIND_COLLECTION_MAP,
+            hex!("4C8850C0D6E70FB67AA6DB87122824E068D8F1526F663870463ABD5290DFF3D9"),
+            "the kind marker is an opaque constant; it never changes"
+        );
+        assert_eq!(STORED[..32], KIND_COLLECTION_MAP);
+        let record = CollectionMap::from_bytes(STORED).expect("the stored record verifies");
+        assert_eq!(record.to_bytes(), STORED);
+        assert_eq!(record.signing_transcript(), STORED[..160]);
+        assert_eq!(
+            record.fingerprint().raw(),
+            *blake3::hash(&STORED).as_bytes()
+        );
+        let general = CollectionRecord::from_bytes(&STORED).expect("the general decoder reads it");
+        assert!(matches!(general, CollectionRecord::Map(r) if r == record));
+        assert_eq!(general.to_bytes(), STORED.to_vec());
+        assert_eq!(general.fingerprint(), record.fingerprint());
+    }
+
     #[test]
     fn map_roundtrips_and_names_its_node_by_handle() {
         let record = CollectionMap::sign(&fixture_key(), collection(2), hash(3), hash(4));
