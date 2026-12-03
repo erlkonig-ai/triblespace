@@ -257,6 +257,13 @@ pile's content (*Where peers come from*).
 
 ## One connection per peer
 
+The endpoint's TLS uses the aws-lc-rs provider with two key-exchange groups,
+the hybrid post-quantum X25519MLKEM768 first and plain X25519 second
+(`transport_crypto_provider`). Two current peers agree on the hybrid group, so
+recorded traffic stays confidential even if X25519 is later broken; a peer that
+offers only X25519 still connects, on X25519. Endpoint keys, and so peer
+authentication, remain Ed25519.
+
 A `ConnectionTable` holds the connections of both directions, keyed by the
 remote's TLS-authenticated endpoint key. Every connection, dialled or
 accepted, runs one accept loop, and the first byte of every stream is its type
