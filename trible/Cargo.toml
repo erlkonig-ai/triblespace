@@ -68,6 +68,8 @@ predicates = "3.1.3"
 tempfile = "3.24.0"
 blake3 = "1.8.3"
 sha2 = "0.10"
+# tests/tls_providers.rs asks rustls whether a crate-feature default exists.
+rustls = { version = "0.23", default-features = false }
 
 [features]
 default = ["search", "dashboard-gui"]

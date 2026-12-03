@@ -46,6 +46,10 @@ libc = "0.2"
 # API isn't stable yet — we only depend on it for real-transport integration
 # tests, which is fine.
 iroh = { version = "1.0", features = ["test-utils", "unstable-custom-transports"] }
+# The key-exchange tests read the negotiated group from noq's rustls
+# handshake data and name rustls's group constants.
+noq-proto = { version = "1.4", default-features = false }
+rustls = { version = "0.23", default-features = false }
 
 [features]
 matched-probe-meter = []
