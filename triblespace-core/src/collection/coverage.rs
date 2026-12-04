@@ -396,10 +396,29 @@ impl Coverage {
     /// it. A COMMIT is believed when its signer owns its data in a
     /// collection with no believed leaf (a derived collection's owners come
     /// only from leaves, a root's only from COMMITs); a DERIVE when its
-    /// signer owns its output and that exact leaf is believed. Admission is
-    /// per signer per collection, so every record of one kind, signer and
-    /// collection is decided alike. A MERGE or an attachment is never a
-    /// foundation: `false`.
+    /// signer owns its output and that exact leaf is believed. A MERGE or an
+    /// attachment is never a foundation: `false`.
+    ///
+    /// Why two independent lookups suffice. The owner row
+    /// `(collection, node, signer)` and the leaf row
+    /// `(collection, locator, output)` may come from two different
+    /// attestations. That is sound because a foundation's eligibility does
+    /// not depend on its locator, data or output, only on its collection and
+    /// signer: [`CoverageIndex::attest`] and replay's [`CoverageIndex::settle`] reach `decide`.
+    /// `folds` is `true` for every foundation and leaf. `decide` then reads
+    /// `admission.source(collection)` (the kind: a leaf needs `Derived`, a
+    /// foundation must not be `Derived` or `Attached`) and
+    /// `admission.admits(collection, signer)`, and nothing else before
+    /// `believe`. So once any record of one kind by `signer` in
+    /// `collection` is believed, every record of that kind, signer and
+    /// collection is believed in the same settled index, because a wake
+    /// (a proof keyed by the signer, a lineage blob keyed by its handle)
+    /// re-decides every entry parked on it. Owners in a derived collection
+    /// come only from leaves, and in a root only from COMMITs. So
+    /// `owned_by(c, output, signer)` says this signer's leaves of `c` are
+    /// believed, and the leaf row pins this record's own `(locator, output)`
+    /// as believed. If eligibility ever depended on the locator or the data,
+    /// this would have to check the relation jointly.
     ///
     /// This is what a reader that acts per record asks, for example a
     /// hydration that fetches only the payloads of admitted records.
