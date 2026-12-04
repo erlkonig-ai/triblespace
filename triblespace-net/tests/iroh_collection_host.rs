@@ -1,5 +1,7 @@
 //! Real-Iroh collection peering and repair coverage.
 
+mod roots;
+
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
@@ -256,21 +258,20 @@ async fn three_root_current_state_scenario(restart: bool) {
     )
     .unwrap();
     let policy = CollectionPolicy::new(admission.clone(), admission);
+    // The three nodes' ML-DSA-44 endpoint keys are also the descriptor's
+    // one-share READ and WRITE roots: that is what makes them candidates of
+    // each other, and admits them. The v5 quorum admits their records.
+    let three = [&source_key, &reader_key, &other_key];
+    let hold = |store: &mut MemoryRepo| {
+        let name = "real-iroh-three-root-current-state";
+        roots::hold(store, name, policy.clone(), &three, &three)
+    };
     let mut source_store = MemoryRepo::default();
-    let collection = source_store
-        .collection("real-iroh-three-root-current-state", policy.clone())
-        .unwrap()
-        .handle();
+    let collection = hold(&mut source_store);
     let mut reader_store = MemoryRepo::default();
     let mut other_store = MemoryRepo::default();
     for store in [&mut reader_store, &mut other_store] {
-        assert_eq!(
-            store
-                .collection("real-iroh-three-root-current-state", policy.clone())
-                .unwrap()
-                .handle(),
-            collection
-        );
+        assert_eq!(hold(store), collection);
     }
     for (store, key) in [
         (&mut source_store, &source_key),

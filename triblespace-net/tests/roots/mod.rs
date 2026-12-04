@@ -3,8 +3,10 @@
 //!
 //! A simulated node joining as an Ed25519 `SigningKey` presents the ML-DSA-44
 //! key derived from the same seed ([`peer_key`]), and its `/38` id is that
-//! key's handle. A v5 Ed25519 policy, grant or commit author names no such
-//! handle, so it neither makes a node a candidate nor admits it. A one-share
+//! key's handle; the real-iroh tests derive their nodes' endpoint identities
+//! from the seed the same way. A v5 Ed25519 policy, grant or commit author
+//! names no such handle, so it neither makes a node a candidate nor admits
+//! it. A one-share
 //! READ (or WRITE) binding rooted at a node's key does both: the descriptor's
 //! roots are its candidates, and that root alone meets the quorum.
 //!
@@ -13,6 +15,7 @@
 #![allow(dead_code)]
 
 use ed25519_dalek::SigningKey;
+use triblespace_core::blob::Blob;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::capability::capability_action;
 use triblespace_core::collection::descriptor::named_with_policies;
@@ -22,8 +25,16 @@ use triblespace_core::collection::{
 };
 use triblespace_core::prelude::entity;
 use triblespace_core::repo::memoryrepo::MemoryRepo;
+use triblespace_core::signing::{Signer, SigningPublicKey};
 use triblespace_core::trible::Fragment;
-use triblespace_net::transport::sim::peer_key;
+
+/// The ML-DSA-44 key the node of `key` presents: derived from the same 32
+/// seed bytes (`transport::sim::peer_key` in the simulated transport).
+pub fn peer_key(key: &SigningKey) -> Blob<SigningPublicKey> {
+    Signer::ml_dsa_44_from_seed(&key.to_bytes())
+        .expect("an ML-DSA-44 key derives from any 32-byte seed")
+        .public_key()
+}
 
 /// One-share READ and WRITE quorum bindings rooted at the seeded nodes'
 /// ML-DSA-44 keys; an empty side has no binding.

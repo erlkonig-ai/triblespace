@@ -1,10 +1,14 @@
 //! Pushes lost to a partition recover after it, beside a healthy replica.
 //!
 //! The three replicas are the roots of the collection's quorum, so each is a
-//! peering candidate of the others. A partition ends the peerings it cuts, and
+//! peering candidate of the others: their ML-DSA-44 keys are the descriptor's
+//! one-share READ and WRITE roots, beside the v5 Ed25519 quorum of the same
+//! three that admits their records. A partition ends the peerings it cuts, and
 //! a replica asks again when its candidate order is drawn again; the new
 //! peering is pushed to at once.
 #![cfg(feature = "sim")]
+
+mod roots;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,21 +129,17 @@ fn periodic_pushes_recover_a_healed_partition_beside_a_healthy_replica() {
         ];
         let admission = AdmissionPolicy::quorum(roots, 1, None).unwrap();
         let policy = CollectionPolicy::new(admission.clone(), admission);
+        let replicas = [&a_key, &b_key, &c_key];
+        let hold = |store: &mut MemoryRepo| {
+            let name = "transient-replica-recovery";
+            roots::hold(store, name, policy.clone(), &replicas, &replicas)
+        };
         let mut a_store = MemoryRepo::default();
-        let collection = a_store
-            .collection("transient-replica-recovery", policy.clone())
-            .unwrap()
-            .handle();
+        let collection = hold(&mut a_store);
         let mut b_store = MemoryRepo::default();
         let mut c_store = MemoryRepo::default();
         for store in [&mut b_store, &mut c_store] {
-            assert_eq!(
-                store
-                    .collection("transient-replica-recovery", policy.clone())
-                    .unwrap()
-                    .handle(),
-                collection,
-            );
+            assert_eq!(hold(store), collection);
         }
         for (store, key) in [
             (&mut a_store, &a_key),
