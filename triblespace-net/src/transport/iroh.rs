@@ -401,12 +401,19 @@ pub fn transport_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// The relay mode for the configured relays: exactly those, or none at all.
 ///
 /// Stock n0 relays refuse the fork's handle protocol, so n0's map is never a
-/// fallback: with no relay configured, relays are off.
+/// fallback: with no relay configured, relays are off. The relays carry no QUIC
+/// address discovery: our relay doesn't serve it (its UDP port stays closed),
+/// and a bare URL would otherwise ask for it.
 pub(crate) fn relay_mode(relays: &[iroh::RelayUrl]) -> iroh::RelayMode {
     if relays.is_empty() {
         iroh::RelayMode::Disabled
     } else {
-        iroh::RelayMode::Custom(relays.iter().cloned().collect())
+        iroh::RelayMode::Custom(
+            relays
+                .iter()
+                .map(|url| iroh::RelayConfig::new(url.clone(), None))
+                .collect(),
+        )
     }
 }
 
