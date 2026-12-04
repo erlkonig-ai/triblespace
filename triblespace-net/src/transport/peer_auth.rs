@@ -308,19 +308,29 @@ pub fn verify_frame(
     alpn: &[u8],
     exporter: &[u8; EXPORTER_LEN],
 ) -> Result<Blob<SigningPublicKey>, PeerAuthError> {
-    // RED STUB: parses the key and trusts it; checks no role, ALPN, session
-    // or signature.
-    let _ = (from, alpn, exporter);
     let mut r = Reader(frame);
     if r.take(16, "format id")? != IDENTITY_FRAME_V1.raw() {
         return Err(PeerAuthError::UnknownFormat);
     }
-    r.take(1, "role")?;
+    if r.take(1, "role")?[0] != from as u8 {
+        return Err(PeerAuthError::WrongRole);
+    }
     let alpn_len = r.take(1, "alpn length")?[0] as usize;
-    r.take(alpn_len, "alpn")?;
+    if r.take(alpn_len, "alpn")? != alpn {
+        return Err(PeerAuthError::WrongAlpn);
+    }
     let key_len = r.len32(MAX_KEY_LEN, "key length")?;
     let key_bytes = r.take(key_len, "key")?;
-    Ok(Blob::<SigningPublicKey>::new(Bytes::from_source(key_bytes.to_vec())))
+    let sig_len = r.len32(MAX_SIGNATURE_LEN, "signature length")?;
+    let signature = r.take(sig_len, "signature")?;
+    if !r.0.is_empty() {
+        return Err(PeerAuthError::Malformed("trailing bytes"));
+    }
+    let blob = Blob::<SigningPublicKey>::new(Bytes::from_source(key_bytes.to_vec()));
+    let key = PublicKey::try_from_blob(blob.clone()).map_err(PeerAuthError::Key)?;
+    let message = transcript(from, alpn, exporter, &blob.get_handle())?;
+    signing::verify(&key, &message, signature).map_err(PeerAuthError::Signature)?;
+    Ok(blob)
 }
 
 /// This connection's exporter value for identity frames.
