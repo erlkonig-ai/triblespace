@@ -318,11 +318,35 @@ where
 /// read.
 impl<B, R> crate::collection::covered::RecordDelta for HybridSnapshot<B, R>
 where
+    B: StoreSnapshot,
     R: crate::collection::covered::RecordDelta,
 {
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         self.records
             .for_each_record_since(since.map(|since| &since.records), each)
+    }
+
+    fn keyed_replay_collections(
+        &self,
+        before: Option<&Self>,
+    ) -> Vec<crate::collection::CollectionHandle> {
+        // Key/signature/descriptor arrivals on the blob side can change a
+        // decision even when the record side is the very same snapshot.
+        let records_before = before.and_then(|before| {
+            (!self
+                .blobs
+                .changes_since(&before.blobs)
+                .contains(StoreChanges::BLOBS))
+            .then_some(&before.records)
+        });
+        self.records.keyed_replay_collections(records_before)
+    }
+
+    fn keyed_replay_evidence(
+        &self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
+        self.records.keyed_replay_evidence(collection)
     }
 }
 

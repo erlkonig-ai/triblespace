@@ -18,7 +18,7 @@ use crate::patch::{Entry, PATCH};
 use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource, StoreChanges};
 use crate::signing::{Signer, SigningFailed, SigningPublicKey, SigningSignature};
 use crate::trible::Fragment;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 crate::key_segmentation!(Segments, 65, [1, 32, 32]);
 crate::key_schema!(FrameSchema, Segments, 65, [0, 1, 2]);
@@ -257,14 +257,15 @@ impl PileFileSnapshot {
         {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
-        if self.keyed_frames.has_prefix(&commit) {
+        let proof = KeyedFrameKind::Proof.prefix(&collection.raw);
+        if self.keyed_frames.has_prefix(&commit) || self.keyed_frames.has_prefix(&proof) {
             if !self.blobs.shares_root(&before.blobs) {
                 changes = changes.union(StoreChanges::BLOBS);
             }
-            if !self.keyed_frames.shares_prefix(
-                &before.keyed_frames,
-                &KeyedFrameKind::Proof.prefix(&collection.raw),
-            ) {
+            if !self
+                .keyed_frames
+                .shares_prefix(&before.keyed_frames, &proof)
+            {
                 changes = changes.union(StoreChanges::CAPABILITY_PROOFS);
             }
         }
@@ -281,15 +282,22 @@ impl PileFileSnapshot {
         }) {
             return collections;
         }
-        self.keyed_frames
-            .infixes(&[KeyedFrameKind::Commit as u8], |resource: &[u8; 32]| {
-                let collection = Inline::new(*resource);
-                if before.is_none_or(|before| {
-                    !self.keyed_coverage_changes(before, collection).is_empty()
-                }) {
-                    collections.push(collection);
-                }
-            });
+        // Scratch for this observation: proofs may precede every COMMIT.
+        let mut resources = BTreeSet::new();
+        for kind in [KeyedFrameKind::Commit, KeyedFrameKind::Proof] {
+            self.keyed_frames
+                .infixes(&[kind as u8], |resource: &[u8; 32]| {
+                    resources.insert(*resource);
+                });
+        }
+        for resource in resources {
+            let collection = Inline::new(resource);
+            if before
+                .is_none_or(|before| !self.keyed_coverage_changes(before, collection).is_empty())
+            {
+                collections.push(collection);
+            }
+        }
         collections
     }
 
@@ -298,11 +306,7 @@ impl PileFileSnapshot {
         collection: CollectionHandle,
     ) -> Result<(Vec<KeyedCommit>, Vec<KeyedCapabilityProof>), ReadError> {
         let commits = self.keyed_commits(collection)?;
-        let proofs = if commits.is_empty() {
-            Vec::new()
-        } else {
-            self.keyed_proofs(collection.into())?
-        };
+        let proofs = self.keyed_proofs(collection.into())?;
         Ok((commits, proofs))
     }
 }

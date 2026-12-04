@@ -99,6 +99,32 @@ migration that once re-signed them under a current writer's key was applied
 to the live piles and then removed with the record kinds it produced. Ordinary
 GC never deletes the historical frames.
 
+## Keyed successor records
+
+Native keyed COMMIT and AUTH frames remain physically opaque to the retained
+Pile copier. Its existing conservative rule preserves each distinct frame
+and every resident blob. This includes detached key/signature blobs and
+proof operands, even when a claim lacks enough exact-resource WRITE shares.
+Yard reclamation and semantic reframe still refuse these opaque frames; this
+is not a production migration path.
+
+Held inventory is narrower than physical retention. Its ordinary driver
+seeds a keyed COMMIT's descriptor, data, metadata, public key and signature.
+A keyed AUTH contributes its operands when it names the exact collection,
+starts at a root of a supported descriptor quorum and has valid signatures.
+An individual share need not complete a quorum to be inventory. Proof-only
+resources and later key/signature arrivals are observed through the same
+keyed index; blob scanning stays outside the held-index lock. A hybrid reader
+uses its blob half to judge evidence from its record half.
+
+Memory retention follows the existing direct-reference rule for both proof
+grammars, including proofs not admitted by a collection. The resource bytes
+are not a retention edge. Ordinary collection views separately require a
+verified WRITE quorum. Admitted keyed foundations can take part in the host's
+ordinary root carry; the resulting MERGE is still signed by the local
+Ed25519 host. Keyed DERIVE ownership and native record-transfer integration
+are separate work.
+
 ## Backend Boundaries
 
 `MemoryRepo::keep`, `Pile::rewrite_retained_into`, and Yard collection apply

@@ -69,14 +69,16 @@ pub trait RecordDelta: CollectionRead {
     /// current bag instead. This feed does not describe semantic removals.
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord));
 
-    /// Keyed collections whose coverage inputs changed, or all keyed
-    /// collections when there is no previous observation.
+    /// Keyed resources whose coverage or held-inventory inputs changed, or
+    /// all keyed resources when there is no previous observation. Includes
+    /// resources with proofs but no COMMIT yet and changes in blob residency.
     fn keyed_replay_collections(&self, _before: Option<&Self>) -> Vec<CollectionHandle> {
         Vec::new()
     }
 
-    /// Scoped evidence for a successor WRITE decision. Backends without
-    /// persisted keyed claims have no evidence to offer.
+    /// Scoped claims and proofs for successor WRITE decisions and held
+    /// inventory. Proofs can precede every claim. Backends without keyed
+    /// evidence have nothing to offer.
     fn keyed_replay_evidence(
         &self,
         _collection: CollectionHandle,

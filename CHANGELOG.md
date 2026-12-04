@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Held inventories include keyed COMMIT dependencies and exact-resource,
+  rooted keyed AUTH operands, including proof-only and delayed-blob arrivals.
+  Hybrid snapshots forward the same keyed evidence. Memory retention keeps
+  both proof grammars' operands; Pile retains its conservative opaque path.
+
 - Ordinary Pile views include keyed COMMITs with a verified successor WRITE
   quorum. Replay indexes keyed frames by resource so a view reads only its
   own claims and proof candidates.

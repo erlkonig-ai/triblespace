@@ -324,6 +324,37 @@ impl KeyedProofStore for MemoryStore {
 }
 
 impl crate::collection::covered::RecordDelta for MemoryStoreSnapshot {
+    fn keyed_replay_collections(
+        &self,
+        before: Option<&Self>,
+    ) -> Vec<crate::collection::CollectionHandle> {
+        let proofs = match before {
+            Some(before)
+                if !self
+                    .blobs
+                    .changes_since(&before.blobs)
+                    .contains(StoreChanges::BLOBS) =>
+            {
+                self.keyed_proofs.difference(&before.keyed_proofs)
+            }
+            _ => self.keyed_proofs.clone(),
+        };
+        // Scratch for this observation; the proof PATCH remains the source.
+        proofs
+            .iter_entries_ordered()
+            .map(|(_, proof)| Inline::new(proof.resource().into_bytes()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn keyed_replay_evidence(
+        &self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
+        Ok((Vec::new(), self.keyed_proofs(collection.into())?))
+    }
+
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         let fresh = match since {
             Some(since) => self
@@ -527,6 +558,23 @@ impl crate::repo::BlobStoreKeep for MemoryStore {
                 .expect("collection key from PATCH must retain its value");
             for root in record.blob_references() {
                 if crate::repo::BlobStoreList::contains_blob(&reader, root).unwrap_or(false) {
+                    roots.retain_recursive(root);
+                }
+            }
+        }
+        // Retaining a proof also retains its operands, independently of
+        // whether its resource is a collection or its grant is admitted.
+        // The opaque resource itself is not a lifetime edge.
+        for (_, proof) in self.capability_proofs.iter_entries_ordered() {
+            for root in proof.blob_references() {
+                if reader.contains_blob(root).unwrap_or(false) {
+                    roots.retain_recursive(root);
+                }
+            }
+        }
+        for (_, proof) in self.keyed_proofs.iter_entries_ordered() {
+            for root in proof.blob_references() {
+                if reader.contains_blob(root).unwrap_or(false) {
                     roots.retain_recursive(root);
                 }
             }
