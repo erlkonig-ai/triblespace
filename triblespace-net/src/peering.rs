@@ -26,6 +26,16 @@
 //! flows toward each side from the peers its selector chose, within its
 //! neighbour budget; a peer it serves but did not choose sends it nothing.
 //!
+//! The two directions end independently. A side that stops pulling C from
+//! a peer whose own pull from it stands (a swap, the reserved slot moving on)
+//! clears only its receive flag with PEER_FLAGS; the peering stays for the
+//! peer's pull and leaves this side's asked-for set for the places others
+//! asked for, and with none of those free it ends instead. A peering on which
+//! C flows neither way any more ends at both sides, which compute it from the
+//! same flags, so crossed withdrawals need no UNPEER. An UNPEER ends both
+//! directions: it is sent where nothing else would flow, and when C is no
+//! longer selected.
+//!
 //! A side that refuses a request remembers it for the connection. When a
 //! credential, an arriving definition, a new proof or its own selection
 //! admits the asker, or a place frees for a request refused only for want of
@@ -292,6 +302,14 @@ fn awaiting(
 /// and this side accepts.
 fn directions(mine: Flags, theirs: Flags) -> (bool, bool) {
     (mine.send && theirs.receive, theirs.send && mine.receive)
+}
+
+/// Whether C flows either way on a peering with these flags. A peering on
+/// which nothing flows any more ends at both sides without an UNPEER: each
+/// side computes it from the same two flag sets.
+fn flows(mine: Flags, theirs: Flags) -> bool {
+    let (sends, receives) = directions(mine, theirs);
+    sends || receives
 }
 
 /// This side's answer to a request from `peer` with `theirs`: its own flags
@@ -884,7 +902,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                         Side::Idle
                     }
                     (Side::Peered { asked, mine, .. }, Frame::PeerFlags { flags: theirs, .. }) => {
-                        if mine.send || theirs.send {
+                        if flows(mine, theirs) {
                             Side::Peered {
                                 asked,
                                 mine,
@@ -1079,7 +1097,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                         collection,
                         flags: mine,
                     });
-                    peering.side = if mine.send || theirs.send {
+                    peering.side = if flows(mine, theirs) {
                         Side::Peered {
                             asked,
                             mine,
@@ -1378,8 +1396,16 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                 .is_some_and(|mesh| mesh.dialling.contains(&peer))
     }
 
-    /// End the peering for C on connection `id`.
+    /// End this side's pull of C on connection `id`. Where the peer's own
+    /// authorized pull from this side still stands, only this side's
+    /// direction ends: PEER_FLAGS clears its receive flag (it keeps receiving
+    /// what the peer may WRITE), the peering stays for the peer's pull, and
+    /// it no longer counts among the neighbours this side asked for. Where
+    /// nothing else flows, the peering ends with an UNPEER.
     fn end_peering(&mut self, collection: CollectionHandle, id: u64) {
+        if self.end_pull(collection, id) {
+            return;
+        }
         let Some(mesh) = self.meshes.get_mut(&collection.raw) else {
             return;
         };
@@ -1392,6 +1418,56 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         }
         mesh.peerings.retain(|_, peering| !peering.is_empty());
         self.changed = true;
+    }
+
+    /// End only this side's direction of a peering on which the peer's pull
+    /// continues; false if the peering is not one. The peering then counts
+    /// among those others asked for, so it needs a place there: with none
+    /// free, the whole peering ends, as a request beyond them is refused.
+    fn end_pull(&mut self, collection: CollectionHandle, id: u64) -> bool {
+        let Some(link) = self.links.get(&id).cloned() else {
+            return false;
+        };
+        if self.inbound(collection, id) >= MAX_INBOUND_PEERINGS {
+            return false;
+        }
+        let local = self
+            .snapshot
+            .clone()
+            .and_then(|snapshot| snapshot.selected(collection).map(|local| (snapshot, local)));
+        let full = self.full(collection);
+        let peering = self.peering(collection, id);
+        let Side::Peered { mine, theirs, .. } = peering.side else {
+            return false;
+        };
+        let current = match &local {
+            Some((snapshot, local)) => flags(local, snapshot.store(), full, link.peer(), false),
+            None => Flags {
+                receive: false,
+                ..mine
+            },
+        };
+        let (sends, _) = directions(current, theirs);
+        if !sends {
+            return false;
+        }
+        peering.solicits = false;
+        if let Some((snapshot, local)) = &local {
+            peering.awaiting = awaiting(local, snapshot.store(), link.peer(), false);
+        }
+        if current != mine {
+            link.send(Frame::PeerFlags {
+                collection,
+                flags: current,
+            });
+        }
+        peering.side = Side::Peered {
+            asked: false,
+            mine: current,
+            theirs,
+        };
+        self.changed = true;
+        true
     }
 
     /// The reserved slot's holder for C, while it holds it: it is being
@@ -3461,16 +3537,25 @@ mod tests {
             assert_eq!(after.len(), MAX_ASKED);
             assert!(after.contains(&candidate));
         }
-        let mut unpeered = Vec::new();
+        // The neighbours accepted with their receive flag set, so the one
+        // that leaves keeps its own pull: this side ends only its direction.
+        let mut left = Vec::new();
         for (peer, (_, frames)) in &mut links {
             while let Ok(frame) = frames.try_recv() {
-                if matches!(frame, Frame::Unpeer { .. }) {
-                    unpeered.push(*peer);
+                if matches!(
+                    frame,
+                    Frame::Unpeer { .. }
+                        | Frame::PeerFlags {
+                            flags: Flags { receive: false, .. },
+                            ..
+                        }
+                ) {
+                    left.push(*peer);
                 }
             }
         }
-        assert_eq!(unpeered.len(), 1);
-        assert!(five.contains(&unpeered[0]), "one of the old five");
+        assert_eq!(left.len(), 1);
+        assert!(five.contains(&left[0]), "one of the old five");
     }
 
     /// A candidate that refuses is followed by the next of the same draw, one
