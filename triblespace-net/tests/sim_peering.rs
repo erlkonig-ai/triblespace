@@ -1078,3 +1078,137 @@ fn an_invited_read_only_asker_pulls_and_its_push_is_declined() {
         );
     }));
 }
+
+/// Resource control, measured (goal a5fcb3bb): what a source this side chose
+/// can make it keep. The owner, a READ root of C like the reader, keeps
+/// adding COMMITs signed by a key C's WRITE policy does not admit, each over
+/// its own 4 KiB data blob. The reader selects C, peers with the owner on its
+/// own and hydrates C in Shallow. Between rounds the link is cut and healed,
+/// so every round runs on a new connection with no agreed tree.
+///
+/// What the reader keeps grows by exactly what the owner minted, records and
+/// data blobs alike, and none of it is admitted: no per-walk, per-peer or
+/// per-collection budget stops it, and a reconnect resets nothing because
+/// nothing is counted.
+#[test]
+fn a_chosen_source_can_make_the_reader_keep_unadmitted_records_and_blobs_without_bound() {
+    const ROUNDS: usize = 3;
+    const PER_ROUND: usize = 150;
+    const BLOB: usize = 4096;
+    let _guard = test_guard();
+    let clock = virtual_clock();
+    clock.reset();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let net = SimNet::new(0x9EE7_B0D6, SimConfig::default());
+        let owner_key = key(121);
+        let reader_key = key(122);
+        let inert = key(123);
+        let (mut owner_pile, mut reader_pile) = granted_pair(&owner_key, &reader_key);
+        let collection = owner_pile.collection;
+        select(&mut owner_pile);
+        select(&mut reader_pile);
+        let (owner_id, reader_id) = (
+            triblespace_net::transport::sim::peer_id(&owner_key),
+            triblespace_net::transport::sim::peer_id(&reader_key),
+        );
+        let mut owner = bring_up(&net, &owner_key, owner_pile.store);
+        let mut reader = bring_up(&net, &reader_key, reader_pile.store);
+        owner.activate_collection(collection);
+        reader.activate_collection(collection);
+        reader.set_replication(ReplicationMode::Shallow, [collection]);
+        let mut reconciler = triblespace_net::reconcile::Reconciler::with_backoff(
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        )
+        .with_replication(ReplicationMode::Shallow, [collection])
+        .with_fetch_budget(Duration::from_secs(2));
+
+        let mut minted = Vec::new();
+        let mut seen = Vec::new();
+        for round in 0..ROUNDS {
+            for i in 0..PER_ROUND {
+                let mut body = vec![0u8; BLOB];
+                body[..8].copy_from_slice(&((round * PER_ROUND + i) as u64).to_le_bytes());
+                let mut store = owner.store();
+                let data = store
+                    .put::<UnknownBlob, _>(Bytes::from_source(body))
+                    .unwrap();
+                let record = CollectionRecord::Commit(CollectionCommit::sign(
+                    &inert,
+                    collection,
+                    CollectionData::new(data.raw),
+                    empty_metadata_handle(),
+                ));
+                store.insert(record).unwrap();
+                minted.push((record, data.raw));
+            }
+            owner.refresh();
+            if round > 0 {
+                // A new connection: the agreed trees of the old one are gone.
+                net.partition(owner_id, reader_id);
+                advance(&clock, &mut [&mut owner, &mut reader], 2).await;
+                net.heal(owner_id, reader_id);
+            }
+            let (mut records, mut blobs) = (0, 0);
+            for _ in 0..240 {
+                advance(&clock, &mut [&mut owner, &mut reader], 1).await;
+                // One hydration tick, stepping the net while it runs.
+                {
+                    let mut tick = Box::pin(reconciler.tick(&mut reader));
+                    loop {
+                        tokio::select! {
+                            _ = &mut tick => break,
+                            () = SimNet::step(&clock, Duration::from_millis(100)) => owner.refresh(),
+                        }
+                    }
+                }
+                let snapshot = reader.snapshot().unwrap();
+                records = minted
+                    .iter()
+                    .filter(|(record, _)| {
+                        snapshot.records().unwrap().any(|held| held.unwrap() == *record)
+                    })
+                    .count();
+                blobs = minted
+                    .iter()
+                    .filter(|(_, data)| {
+                        BlobStoreGet::get::<Bytes, UnknownBlob>(
+                            &snapshot,
+                            triblespace_core::inline::Inline::new(*data),
+                        )
+                        .is_ok()
+                    })
+                    .count();
+                if records == minted.len() && blobs == minted.len() {
+                    break;
+                }
+            }
+            let snapshot = reader.snapshot().unwrap();
+            let admitted = Collection::<SimpleArchive>::open(&snapshot, collection)
+                .unwrap()
+                .writer_is_admitted(&snapshot, inert.verifying_key())
+                .unwrap();
+            eprintln!(
+                "round {round}: owner minted {} inert COMMITs; reader keeps {records} of them ({} record bytes) and {blobs} of their data blobs ({} blob bytes); inert writer admitted: {admitted}; reader peerings {:?}",
+                minted.len(),
+                records * 224,
+                blobs * BLOB,
+                peerings(&reader),
+            );
+            seen.push((records, blobs, admitted));
+        }
+        for (round, seen) in seen.iter().enumerate() {
+            let expected = (round + 1) * PER_ROUND;
+            assert_eq!(
+                *seen,
+                (expected, expected, false),
+                "round {round}: (inert records kept, their data blobs kept, writer admitted) after {expected} minted; a bound would stop the first two short of {expected}"
+            );
+        }
+    }));
+}
