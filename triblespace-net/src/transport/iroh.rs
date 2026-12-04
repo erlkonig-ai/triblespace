@@ -398,24 +398,37 @@ pub fn transport_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     })
 }
 
+/// The relay mode for the configured relays: exactly those, or none at all.
+///
+/// Stock n0 relays refuse the fork's handle protocol, so n0's map is never a
+/// fallback: with no relay configured, relays are off.
+pub(crate) fn relay_mode(relays: &[iroh::RelayUrl]) -> iroh::RelayMode {
+    if relays.is_empty() {
+        iroh::RelayMode::Disabled
+    } else {
+        iroh::RelayMode::Custom(relays.iter().cloned().collect())
+    }
+}
+
 /// Start from the same reachability policy everywhere: an ML-DSA-44 identity,
-/// the hybrid key-exchange provider, the relay map, and no pkarr.
+/// the hybrid key-exchange provider, the configured relays, and no pkarr.
 ///
 /// The fork refuses pkarr publishing (pkarr names an endpoint by raw Ed25519
 /// key, and ids here are key handles), so this starts from iroh's minimal
 /// preset rather than N0. LAN peers are found by mDNS ([`bind_n0_endpoint`]).
-/// Stock n0 relays refuse the fork's handle protocol, so relay reachability
-/// needs a forked relay in this map: a cutover dependency, not wired here.
+/// Relay certificates are checked against the system roots.
 ///
 /// Authorization and inventory-reconciliation semantics are layered above this builder;
 /// neither a direct address nor relay reachability grants an operation.
-fn n0_endpoint_builder(identity: iroh::MlDsa44SecretKey) -> iroh::endpoint::Builder {
-    let relay_map = crate::host::dot_stripped_default_relay_map();
+fn n0_endpoint_builder(
+    identity: iroh::MlDsa44SecretKey,
+    relays: &[iroh::RelayUrl],
+) -> iroh::endpoint::Builder {
     iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .crypto_provider(transport_crypto_provider())
         .identity(identity)
         .ca_tls_config(iroh::tls::CaTlsConfig::system())
-        .relay_mode(iroh::RelayMode::Custom(relay_map))
+        .relay_mode(relay_mode(relays))
 }
 
 /// Build the production transport: bind the ordinary iroh endpoint, register
@@ -427,7 +440,7 @@ pub async fn bind(
     identity: iroh::MlDsa44SecretKey,
     config: &PeerConfig,
 ) -> anyhow::Result<Harness<IrohTransport>> {
-    let mut builder = n0_endpoint_builder(identity);
+    let mut builder = n0_endpoint_builder(identity, &config.relays);
     if let Some(addr) = config.bind {
         // Exactly this socket: the default wildcard sockets are dropped.
         builder = builder
@@ -645,7 +658,7 @@ mod tests {
 
     /// The production builder, as `bind` starts from it.
     async fn kx_production(byte: u8) -> iroh::Endpoint {
-        kx_loopback(n0_endpoint_builder(ml(byte))).await
+        kx_loopback(n0_endpoint_builder(ml(byte), &[])).await
     }
 
     /// An endpoint as every deployed peer before this change builds it:

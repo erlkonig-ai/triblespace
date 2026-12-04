@@ -139,6 +139,7 @@ async fn bring_up_owned(
         provider_publication_budget: None,
         bind: None,
         handle_directory: None,
+        relays: Vec::new(),
     };
     let harness = triblespace_net::transport::iroh::bind_with_endpoint(endpoint).await;
     let (sender, receiver, wiring) = host::wire(id, authority.verifying_key());

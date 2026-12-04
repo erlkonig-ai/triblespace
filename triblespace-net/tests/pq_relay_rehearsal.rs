@@ -278,6 +278,7 @@ async fn whole_peer(
             provider_publication_budget: None,
             bind: None,
             handle_directory: None,
+            relays: Vec::new(),
         },
         wiring,
     ));

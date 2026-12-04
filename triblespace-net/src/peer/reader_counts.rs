@@ -765,6 +765,7 @@ fn leech_public_lazy_resident_snapshots_and_writes_remain_dormant() {
                 provider_publication_budget: Some(1),
                 bind: None,
                 handle_directory: None,
+                relays: Vec::new(),
             },
         );
         assert!(matches!(
