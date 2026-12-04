@@ -541,3 +541,71 @@ fn confirmed_pq_prefix_survives_an_ineligible_suffix_and_a_missing_intermediate_
         .unwrap();
     assert_eq!(decide(&mut store, c, &record, &[suffix]), Decision::Met);
 }
+
+#[test]
+fn quorum_roots_list_linked_ml_dsa_bindings_only_and_admit_nobody() {
+    use crate::capability::policy::AdmissionPolicy;
+    use crate::collection::read_capability;
+    let (a, b, c, w, stray, loose) = (pq(1), pq(2), pq(3), pq(4), pq(5), pq(6));
+    let handle = |s: &Signer| s.public_key().get_handle();
+    let linked = quorum_binding(
+        read_definition(),
+        [a.public_key(), b.public_key(), c.public_key()],
+        2,
+    )
+    .unwrap();
+    let writers = quorum_binding(write_definition(), [w.public_key()], 1).unwrap();
+    let open = AdmissionPolicy::Open.binding(read_capability());
+    // A quorum binding that is written into the descriptor blob but not linked
+    // by resource_policy, a root fact on an untagged entity, and a linked
+    // binding whose threshold exceeds its roots: none of them is a binding the
+    // collection has, so none contributes a candidate.
+    let unlinked = quorum_binding(read_definition(), [loose.public_key()], 1).unwrap();
+    let untagged = entity! { admission_key_root: handle(&stray) };
+    let definition = IntoBlob::<SimpleArchive>::to_blob(read_definition().facts().clone());
+    let oversized = entity! {
+        capability_handle: definition.get_handle(),
+        metadata::tag: KIND_ML_DSA_44_QUORUM,
+        admission_key_root: handle(&stray),
+        admission_invoke_threshold: 2u32,
+    };
+    let descriptor = descriptor::named_with_policies::<SimpleArchive>(
+        "roots",
+        linked.clone() + writers.clone() + open + oversized,
+    ) + unlinked
+        + untagged;
+    let expected: BTreeSet<_> = [&a, &b, &c, &w].into_iter().map(handle).collect();
+    assert_eq!(ml_dsa_44_quorum_roots(descriptor.facts()), expected);
+
+    // Not one sole descriptor entity: nothing to read roots from.
+    let twice = descriptor::named_with_policies::<SimpleArchive>("one", writers.clone())
+        + descriptor::named_with_policies::<SimpleArchive>("two", writers);
+    assert!(ml_dsa_44_quorum_roots(twice.facts()).is_empty());
+    assert!(ml_dsa_44_quorum_roots(&TribleSet::new()).is_empty());
+
+    // Listed is not admitted: one root of the 2-of-3 READ binding, dialled
+    // and authenticated as itself, holds one share and stays unmet until a
+    // second root delegates to it.
+    let mut store = MemoryRepo::default();
+    let collection = register(&mut store, "two of three", linked);
+    let facts = store
+        .snapshot()
+        .unwrap()
+        .get::<TribleSet, SimpleArchive>(collection)
+        .unwrap();
+    let roots = ml_dsa_44_quorum_roots(&facts);
+    assert!(roots.contains(&handle(&a)));
+    store.put::<SigningPublicKey, _>(a.public_key()).unwrap();
+    let read = |store: &mut MemoryRepo, forest: &[KeyedCapabilityProof]| {
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            collection,
+            handle(&a),
+            ACTION_READ,
+            forest,
+        )
+    };
+    assert_eq!(read(&mut store, &[]), Decision::Unmet);
+    let second = proof(&mut store, collection, &b, &a, read_capability());
+    assert_eq!(read(&mut store, &[second]), Decision::Met);
+}
