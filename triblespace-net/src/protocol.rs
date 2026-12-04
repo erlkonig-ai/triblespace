@@ -68,7 +68,13 @@ use crate::transport::PeerId;
 /// the peer's announced root, so the cells resume there. Both are new wire
 /// bytes a generation-35 peer would reject as malformed, so they need a
 /// handshake boundary.
-pub const PILE_SYNC_ALPN: &[u8] = b"/triblespace/pile-sync/36";
+/// Generation 38 names every peer by the handle of its typed public key and
+/// authenticates it with ML-DSA-44 in both directions; the 32 bytes are never
+/// read as an Ed25519 key. A generation-36 peer names peers by raw Ed25519
+/// key, so the two refuse each other at the handshake: no alias, no fallback.
+/// Generation 37 was the superseded application-proof experiment. The ALPN
+/// grants nothing; each collection action is still decided by its policy.
+pub const PILE_SYNC_ALPN: &[u8] = b"/triblespace/pile-sync/38";
 
 // Stream type tags — first byte on each stream, read before any admission
 // permit is taken. An unknown tag resets only its own stream.

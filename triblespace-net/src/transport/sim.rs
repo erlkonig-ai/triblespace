@@ -62,6 +62,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use triblespace_core::collection::CollectionHandle;
+use triblespace_core::blob::Blob;
+use triblespace_core::signing::{Signer, SigningPublicKey};
 
 use super::{Alpn, Conn, Harness, Incoming, PeerId, Transport};
 use crate::patch_repair::PatchSummary;
@@ -96,6 +98,24 @@ impl Default for SimConfig {
 struct NodeSlot {
     incoming_tx: mpsc::UnboundedSender<Incoming<SimConn>>,
     up: bool,
+    /// The node's typed ML-DSA-44 public-key blob; its handle is the id.
+    key: Arc<[u8]>,
+}
+
+/// The ML-DSA-44 key a simulated node joining as `signing_key` authenticates
+/// with: derived from the same 32 seed bytes, so a test's node keys stay
+/// derived from its seed. The Ed25519 key itself remains the node's pile
+/// authority; it is never the node's id.
+pub fn peer_key(signing_key: &SigningKey) -> Blob<SigningPublicKey> {
+    Signer::ml_dsa_44_from_seed(&signing_key.to_bytes())
+        .expect("an ML-DSA-44 key derives from any 32-byte seed")
+        .public_key()
+}
+
+/// The id of the simulated node joining as `signing_key`: core's handle of
+/// its ML-DSA-44 key blob ([`peer_key`]).
+pub fn peer_id(signing_key: &SigningKey) -> PeerId {
+    peer_key(signing_key).get_handle().raw
 }
 
 struct SimNetInner {
@@ -164,10 +184,11 @@ impl SimNet {
         }
     }
 
-    /// Join the network as `id`. Returns the transport harness for the node's
-    /// host loop.
+    /// Join the network as the node whose keys derive from `signing_key`
+    /// ([`peer_id`]). Returns the transport harness for the node's host loop.
     pub fn join(&self, signing_key: &SigningKey) -> Harness<SimTransport> {
-        let id = signing_key.verifying_key().to_bytes();
+        let key = peer_key(signing_key);
+        let id = key.get_handle().raw;
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
 
         let mut inner = self.inner.lock().unwrap();
@@ -176,6 +197,7 @@ impl SimNet {
             NodeSlot {
                 incoming_tx,
                 up: true,
+                key: Arc::from(&key.bytes[..]),
             },
         );
         drop(inner);
@@ -337,7 +359,7 @@ impl Transport for SimTransport {
     }
 
     async fn dial(&self, peer: PeerId, alpn: Alpn) -> anyhow::Result<Self::Conn> {
-        let (latency, incoming_tx, stalled) = {
+        let (latency, incoming_tx, stalled, keys) = {
             let mut inner = self.net.inner.lock().unwrap();
             inner.dials.push((self.id, peer));
             if inner.partitioned(&self.id, &peer) {
@@ -358,10 +380,12 @@ impl Transport for SimTransport {
                 if me.map(|m| !m.up).unwrap_or(true) {
                     anyhow::bail!("simnet: dial from downed node {}", hex_prefix(&self.id));
                 }
-                slot.incoming_tx.clone()
+                let keys = (me.unwrap().key.clone(), slot.key.clone());
+                (slot.incoming_tx.clone(), keys)
             };
+            let (incoming_tx, keys) = incoming_tx;
             let stalled = inner.stalled_dials.contains(&peer);
-            (inner.latency(), incoming_tx, stalled)
+            (inner.latency(), incoming_tx, stalled, keys)
         };
 
         if stalled {
@@ -374,7 +398,7 @@ impl Transport for SimTransport {
         // Connection setup costs one round trip.
         tokio::time::sleep(latency * 2).await;
 
-        let (dialer, acceptor) = SimConn::pair(self.id, peer);
+        let (dialer, acceptor) = SimConn::pair((self.id, keys.0), (peer, keys.1));
         {
             let mut inner = self.net.inner.lock().unwrap();
             // Re-check liveness after the dial latency: a crash that
@@ -411,6 +435,8 @@ impl Transport for SimTransport {
 pub struct SimConn {
     local: PeerId,
     remote: PeerId,
+    /// The remote's key blob, as a real transport authenticates it.
+    remote_key: Arc<[u8]>,
     /// Streams we open land on the remote's accept queue.
     open_tx: mpsc::UnboundedSender<(SimSendStream, SimRecvStream)>,
     /// Streams the remote opens land here.
@@ -685,7 +711,10 @@ impl AsyncWrite for SimSendStream {
 }
 
 impl SimConn {
-    fn pair(dialer: PeerId, acceptor: PeerId) -> (SimConn, SimConn) {
+    fn pair(
+        (dialer, dialer_key): (PeerId, Arc<[u8]>),
+        (acceptor, acceptor_key): (PeerId, Arc<[u8]>),
+    ) -> (SimConn, SimConn) {
         let (d2a_tx, d2a_rx) = mpsc::unbounded_channel();
         let (a2d_tx, a2d_rx) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
@@ -693,6 +722,7 @@ impl SimConn {
         let dialer_end = SimConn {
             local: dialer,
             remote: acceptor,
+            remote_key: acceptor_key,
             open_tx: d2a_tx,
             accept_rx: Arc::new(tokio::sync::Mutex::new(a2d_rx)),
             streams: Arc::new(Semaphore::new(MAX_BIDI_STREAMS)),
@@ -702,6 +732,7 @@ impl SimConn {
         let acceptor_end = SimConn {
             local: acceptor,
             remote: dialer,
+            remote_key: dialer_key,
             open_tx: a2d_tx,
             accept_rx: Arc::new(tokio::sync::Mutex::new(d2a_rx)),
             streams: Arc::new(Semaphore::new(MAX_BIDI_STREAMS)),
@@ -718,6 +749,10 @@ impl Conn for SimConn {
 
     fn remote_id(&self) -> PeerId {
         self.remote
+    }
+
+    fn remote_key(&self) -> Option<Arc<[u8]>> {
+        Some(self.remote_key.clone())
     }
 
     async fn open_bi(&self) -> anyhow::Result<(SimSendStream, SimRecvStream)> {
@@ -1017,6 +1052,10 @@ impl Conn for TappedConn {
         self.inner.remote_id()
     }
 
+    fn remote_key(&self) -> Option<Arc<[u8]>> {
+        self.inner.remote_key()
+    }
+
     async fn open_bi(&self) -> anyhow::Result<(TappedSend, TappedRecv)> {
         Ok(self.halves(self.inner.open_bi().await?, true))
     }
@@ -1238,7 +1277,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn close_between_open_check_and_listener_poll_is_not_lost() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let (mut send, mut recv) = dialer.open_bi().await.unwrap();
         let (_s_send, _s_recv) = acceptor.accept_bi().await.unwrap();
         // Split check_open at exactly its flag-check/listener-poll boundary.
@@ -1260,7 +1299,7 @@ mod tests {
         use std::future::Future as _;
         use std::task::Context;
 
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let (mut c_send, mut c_recv) = dialer.open_bi().await.unwrap();
         let (mut s_send, mut s_recv) = acceptor.accept_bi().await.unwrap();
         c_send.write_all(&vec![b'x'; STREAM_WINDOW]).await.unwrap();
@@ -1353,7 +1392,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn drop_of_acceptor_fails_dialer_open_bi() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         drop(acceptor);
         assert!(
             dialer.open_bi().await.is_err(),
@@ -1363,7 +1402,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn drop_of_dialer_ends_acceptor_accept_loop() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         drop(dialer);
         assert!(
             acceptor.accept_bi().await.is_none(),
@@ -1373,7 +1412,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn close_wakes_blocked_accept() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let acceptor2 = acceptor.clone();
         let waiter = tokio::spawn(async move { acceptor2.accept_bi().await.is_none() });
         tokio::task::yield_now().await;
@@ -1391,7 +1430,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn close_while_accept_waits_for_queue_lock_is_not_lost() {
         for queued_stream in [false, true] {
-            let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+            let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
             let _stream = if queued_stream {
                 Some(dialer.open_bi().await.unwrap())
             } else {
@@ -1412,7 +1451,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn close_wakes_accept_without_waiting_for_queue_lock() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let _queue = acceptor.accept_rx.lock().await;
         let mut accept = Box::pin(acceptor.accept_bi());
         let wake = Arc::new(WakeCount::default());
@@ -1431,7 +1470,7 @@ mod tests {
     async fn reset_and_stop_fail_only_their_own_stream() {
         use crate::transport::{RecvStream as _, SendStream as _};
 
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let (mut c_send, mut c_recv) = dialer.open_bi().await.unwrap();
         let (mut s_send, mut s_recv) = acceptor.accept_bi().await.unwrap();
         // A parked read wakes on reset, and buffered bytes are not delivered.
@@ -1469,7 +1508,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn open_bi_beyond_the_limit_waits_until_the_acceptor_closes_a_stream() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let mut opened = Vec::new();
         for _ in 0..MAX_BIDI_STREAMS {
             opened.push(dialer.open_bi().await.unwrap());
@@ -1497,7 +1536,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_writer_blocks_while_its_reader_does_not_read() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let (mut send, _recv) = dialer.open_bi().await.unwrap();
         let (_send, mut recv) = acceptor.accept_bi().await.unwrap();
         send.write_all(&vec![b'x'; STREAM_WINDOW]).await.unwrap();
@@ -1513,7 +1552,7 @@ mod tests {
     async fn reset_surfaces_its_code_on_the_peer_read_which_frees_the_slot() {
         use crate::transport::SendStream as _;
 
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let mut opened = Vec::new();
         for _ in 0..MAX_BIDI_STREAMS {
             opened.push(dialer.open_bi().await.unwrap());
@@ -1534,7 +1573,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn handler_dropping_stream_halves_eofs_client_read() {
-        let (dialer, acceptor) = SimConn::pair([1; 32], [2; 32]);
+        let (dialer, acceptor) = SimConn::pair(([1; 32], Arc::from([1u8; 0])), ([2; 32], Arc::from([2u8; 0])));
         let (mut c_send, mut c_recv) = dialer.open_bi().await.unwrap();
         let (s_send, mut s_recv) = acceptor.accept_bi().await.unwrap();
         c_send.write_all(b"hi").await.unwrap();
@@ -1577,7 +1616,7 @@ mod tests {
         let (tapped, taps) = net.tap(&SigningKey::from_bytes(&[1; 32]));
         let other = SigningKey::from_bytes(&[2; 32]);
         let mut joined = net.join(&other);
-        let other = other.verifying_key().to_bytes();
+        let other = peer_id(&other);
         let conn = tapped
             .transport
             .dial(other, crate::protocol::PILE_SYNC_ALPN)
@@ -1637,7 +1676,7 @@ mod tests {
         let (tapped, taps) = net.tap(&SigningKey::from_bytes(&[1; 32]));
         let other = SigningKey::from_bytes(&[2; 32]);
         let mut joined = net.join(&other);
-        let other = other.verifying_key().to_bytes();
+        let other = peer_id(&other);
         let conn = tapped
             .transport
             .dial(other, crate::protocol::PILE_SYNC_ALPN)

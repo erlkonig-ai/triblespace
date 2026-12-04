@@ -33,6 +33,8 @@ fn freeze(routes: &RoutingTable) -> Blob<RawBytes> {
 
 /// Bound the read before allocation, then validate the entire packed relation
 /// before touching live state. Rejecting this disposable cache loses no facts.
+/// An endpoint id is an opaque 32-byte key handle, so any 32 bytes are one:
+/// what is checked is the framing and the canonical order, never the bytes.
 fn restore(routes: &mut RoutingTable, reader: impl Read) -> Result<()> {
     let mut bytes = Vec::new();
     reader
@@ -43,7 +45,6 @@ fn restore(routes: &mut RoutingTable, reader: impl Read) -> Result<()> {
     let mut previous: Option<PeerId> = None;
     for key in bytes.chunks_exact(32) {
         let peer: PeerId = key.try_into().unwrap();
-        iroh_base::EndpointId::from_bytes(&peer)?;
         ensure!(
             previous.is_none_or(|last| last < peer),
             "noncanonical endpoint set"
@@ -260,19 +261,30 @@ fn warm_start_invalid_cache_is_rejected_before_admission() {
     pair.reverse();
     assert!(restore(&mut routes, pair.concat().as_slice()).is_err());
     assert_eq!(routes.learned_len(), 0);
-    let invalid = (0..=u8::MAX)
-        .map(|byte| [byte; 32])
-        .find(|peer| iroh_base::EndpointId::from_bytes(peer).is_err())
-        .unwrap();
-    let mut pair = [peer, invalid];
-    pair.sort_unstable();
-    assert!(restore(&mut routes, pair.concat().as_slice()).is_err());
-    assert_eq!(routes.learned_len(), 0);
     assert_eq!(MAX_CACHE_BYTES, 163_840);
 
     let interrupted = std::io::Cursor::new(peer).chain(std::io::repeat(0).take(1));
     assert!(restore(&mut routes, interrupted).is_err());
     assert_eq!(routes.learned_len(), 0);
+}
+
+/// An endpoint id is a key handle, opaque bytes: any 32 bytes in canonical
+/// order are restored as they were frozen, whatever they would read as.
+#[test]
+fn warm_start_restores_any_32_byte_endpoint_id() {
+    let handle = triblespace_core::signing::Signer::ml_dsa_44_from_seed(&[7; 32])
+        .unwrap()
+        .public_key()
+        .get_handle()
+        .raw;
+    let mut ids = [handle, [0xFF; 32], [0x80; 32], endpoint(1)];
+    ids.sort_unstable();
+    let mut routes = RoutingTable::new(endpoint(0));
+    restore(&mut routes, ids.concat().as_slice()).unwrap();
+    assert_eq!(routes.learned_len(), ids.len());
+    let mut restored = routes.closest(ids[0], ROUTING_CAPACITY);
+    restored.sort_unstable();
+    assert_eq!(restored, ids);
 }
 
 #[test]

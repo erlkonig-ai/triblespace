@@ -52,10 +52,17 @@ where
         + 'static,
     S::Snapshot: StoreRead + BlobChildren + HeldRead,
 {
-    /// Attach lazy exact acquisition without starting a host or serving the pile.
-    pub fn lazy(store: S, key: SigningKey, config: PeerConfig) -> Self {
+    /// Attach lazy exact acquisition without starting a host or serving the
+    /// pile. The endpoint authenticates with the ML-DSA-44 `identity`; the
+    /// pile is configured under `authority`.
+    pub fn lazy(
+        store: S,
+        identity: iroh::MlDsa44SecretKey,
+        authority: VerifyingKey,
+        config: PeerConfig,
+    ) -> Self {
         Self {
-            peer: Peer::lazy(store, key, config),
+            peer: Peer::lazy(store, identity, authority, config),
         }
     }
 

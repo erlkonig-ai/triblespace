@@ -98,14 +98,21 @@ pub trait Conn: Clone + Send + Sync + 'static {
     type SendHalf: SendStream;
     type RecvHalf: RecvStream;
 
-    /// The remote peer's verified identity. In production this is
-    /// iroh's TLS-level `remote_id` — the subject checked by pinned local
-    /// READ(C) admission, and the key whose participation decides what the
-    /// grant exchange lists and walks.
+    /// The remote peer's verified identity: the handle of the typed public
+    /// key it authenticated with ([`Self::remote_key`]). In production this
+    /// is iroh's TLS-level `remote_id`, the subject of local admission. It is
+    /// a handle, never a key: nothing reads these bytes as an Ed25519 point.
     /// The simulator forges nothing: it returns the actual id of the
     /// node that dialed, so identity-dependent protocol logic is
     /// exercised honestly.
     fn remote_id(&self) -> PeerId;
+
+    /// The typed public-key blob (scheme id, then the canonical key) the
+    /// remote proved possession of, whose BLAKE3 handle is
+    /// [`Self::remote_id`]. Admission reads the subject's key from it. A
+    /// transport that authenticated no such key answers `None`, and its peer
+    /// is admitted to nothing.
+    fn remote_key(&self) -> Option<std::sync::Arc<[u8]>>;
 
     /// Open an outgoing bidirectional stream.
     fn open_bi(

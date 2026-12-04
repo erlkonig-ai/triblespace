@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use anybytes::Bytes;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
+#[cfg(test)]
+use ed25519_dalek::SigningKey;
 use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use iroh_base::{EndpointAddr, EndpointId, TransportAddr};
 use tokio::io::AsyncReadExt as _;
@@ -45,7 +47,6 @@ use crate::collection_wire::manifest;
 use crate::connection::{ConnectionTable, RESET_UNKNOWN, ReconEvent, Service};
 use crate::grants::GrantIndex;
 use crate::health::{CollectionHealth, Health, HealthSnapshot, StoreHealth};
-use crate::identity::iroh_secret;
 use crate::landing::{Land, LandSlot};
 use crate::protocol::{
     OP_FIND_VALUE, OP_PROVIDER_PUT, PILE_SYNC_ALPN, PROVIDER_PUT_FULL, PROVIDER_PUT_OK, RawHash,
@@ -76,14 +77,13 @@ pub(crate) type ActiveCollections = PATCH<32, IdentitySchema>;
 /// decide it (cached RIBLT both ways, Prefix one way; see the `walk` module).
 #[derive(Clone)]
 pub struct PeerConfig {
-    /// The key of this pile's sync daemon: the key its configuration is
-    /// written under, which the daemon runs as. A process whose pile names
-    /// no peer reaches the DHT through it. Its first lookup dials the
-    /// daemon at the addresses the daemon recorded in that configuration
+    /// This pile's sync daemon. A process whose pile names no peer reaches
+    /// the DHT through it. Its first lookup dials the daemon's endpoint
+    /// handle at the addresses the daemon recorded in its configuration
     /// ([`sync_addresses`](triblespace_core::collection::selection::sync_addresses)),
-    /// or through discovery by key when there are none. The daemon itself
+    /// or through discovery by handle when there are none. The daemon itself
     /// leaves this unset.
-    pub daemon: Option<VerifyingKey>,
+    pub daemon: Option<SyncDaemon>,
     /// Maximum DHT provider-announcement attempts during this process.
     ///
     /// `None` preserves the ordinary unlimited scheduler. `Some(0)` disables
@@ -97,6 +97,31 @@ pub struct PeerConfig {
     /// port, and IPv6 where available). `Some` binds this address and no
     /// other, so a peer's route can be written down before it starts.
     pub bind: Option<SocketAddr>,
+}
+
+/// A pile's sync daemon, as a process of that pile first dials it.
+///
+/// Its endpoint is the handle of the daemon's ML-DSA-44 key. Its addresses,
+/// when the pile records any, are in the configuration register written under
+/// `authority`, the Ed25519 key the daemon's configuration is signed with.
+/// Nothing in the pile binds that authority to the endpoint handle yet: the
+/// caller supplies both (a v6 record could carry the binding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncDaemon {
+    /// The handle the daemon's endpoint authenticates as.
+    pub endpoint: EndpointId,
+    /// Whose configuration records the daemon's addresses, if any.
+    pub authority: Option<VerifyingKey>,
+}
+
+impl SyncDaemon {
+    /// A daemon found by its endpoint handle alone, through discovery.
+    pub fn endpoint(endpoint: EndpointId) -> Self {
+        Self {
+            endpoint,
+            authority: None,
+        }
+    }
 }
 
 /// What a started production host hands back from its thread.
@@ -253,7 +278,10 @@ type CollectionSnapshotIndex = PATCH<32, IdentitySchema, Arc<CollectionObservati
 #[derive(Clone)]
 pub(crate) struct StoreSnapshot<R> {
     collections: CollectionSnapshotIndex,
-    local: VerifyingKey,
+    /// This node's endpoint handle.
+    local: PeerId,
+    /// The key this pile's configuration is written under.
+    authority: VerifyingKey,
     /// The store snapshot itself, a copy-on-write observation.
     blobs: R,
     bearer_locators: BearerLocatorIndex,
@@ -278,7 +306,8 @@ impl<R> StoreSnapshot<R> {
         snapshot: R,
         active: &ActiveCollections,
         full: &ActiveCollections,
-        local: VerifyingKey,
+        local: PeerId,
+        authority: VerifyingKey,
         previous_store: Option<&R>,
         previous: Option<&Self>,
         changes: StoreChanges,
@@ -300,12 +329,12 @@ impl<R> StoreSnapshot<R> {
         let config = match previous {
             Some(previous)
                 if previous_store.is_some()
-                    && previous.local == local
+                    && previous.authority == authority
                     && !changes.contains(StoreChanges::COLLECTION_RECORDS) =>
             {
                 previous.config.clone()
             }
-            _ => config_facts(&snapshot, local).unwrap_or_else(|error| {
+            _ => config_facts(&snapshot, authority).unwrap_or_else(|error| {
                 warn!(%error, "configuration unreadable; no collection is selected for sync");
                 TribleSet::new()
             }),
@@ -433,6 +462,7 @@ impl<R> StoreSnapshot<R> {
         Ok(Self {
             collections,
             local,
+            authority,
             blobs: snapshot,
             bearer_locators,
             config,
@@ -456,9 +486,9 @@ impl<R> StoreSnapshot<R> {
         &self.grants
     }
 
-    /// This node's key.
+    /// This node's endpoint handle.
     pub(crate) fn local(&self) -> PeerId {
-        self.local.to_bytes()
+        self.local
     }
 
     /// Whether this side replicates the collection in full.
@@ -522,6 +552,7 @@ impl<R> StoreSnapshot<R> {
         StoreSnapshot {
             collections: self.collections,
             local: self.local,
+            authority: self.authority,
             blobs: map(self.blobs),
             bearer_locators: self.bearer_locators,
             config: self.config,
@@ -630,12 +661,19 @@ pub struct NetSender<R> {
     /// Where the store side installs the landing of what walks receive.
     lander: tokio::sync::watch::Sender<Option<Arc<dyn Land>>>,
     id: EndpointId,
+    authority: VerifyingKey,
     health: Health,
 }
 
 impl<R> NetSender<R> {
+    /// The handle this node's endpoint authenticates as.
     pub fn id(&self) -> EndpointId {
         self.id
+    }
+
+    /// The key this pile's configuration is written under.
+    pub fn authority(&self) -> VerifyingKey {
+        self.authority
     }
 
     /// Read bounded runtime evidence without starting work or refreshing its age.
@@ -813,7 +851,12 @@ impl<R> HostWiring<R> {
     }
 }
 
-pub fn wire<R>(id: EndpointId) -> (NetSender<R>, NetReceiver, HostWiring<R>) {
+/// Allocate a host's inert wiring for the node whose endpoint authenticates
+/// as `id` and whose pile is configured under `authority`.
+pub fn wire<R>(
+    id: EndpointId,
+    authority: VerifyingKey,
+) -> (NetSender<R>, NetReceiver, HostWiring<R>) {
     let (evt_tx, evt_rx) = tokio::sync::mpsc::channel(crate::channel::MAX_ADMISSION_BRIDGE_BATCHES);
     let (snapshot_tx, snapshot) = tokio::sync::watch::channel(None);
     let (cap_tx, cap_rx) = tokio::sync::watch::channel(None);
@@ -825,6 +868,7 @@ pub fn wire<R>(id: EndpointId) -> (NetSender<R>, NetReceiver, HostWiring<R>) {
             cap: cap_rx,
             lander: lander_tx,
             id,
+            authority,
             health: health.clone(),
         },
         NetReceiver { evt_rx },
@@ -848,19 +892,20 @@ pub async fn run_host<T: Transport, R>(
     host_loop(harness, config, wiring).await;
 }
 
-/// Start a production host. `daemon_addresses` are the addresses
-/// [`PeerConfig::daemon`] recorded in the pile's configuration.
+/// Start a production host whose endpoint authenticates with `identity` and
+/// whose pile is configured under `authority`. `daemon_addresses` are the
+/// addresses [`PeerConfig::daemon`] recorded in the pile's configuration.
 pub fn spawn<R>(
-    key: SigningKey,
+    identity: iroh::MlDsa44SecretKey,
+    authority: VerifyingKey,
     config: PeerConfig,
     daemon_addresses: Vec<SocketAddr>,
 ) -> anyhow::Result<(NetSender<R>, NetReceiver, HostStarted)>
 where
     R: BlobStoreGet + Clone + Send + Sync + 'static,
 {
-    let id: EndpointId = iroh_secret(&key).endpoint_id();
-    let (sender, receiver, wiring) = wire(id);
-    let started = start(key, config, daemon_addresses, wiring)?;
+    let (sender, receiver, wiring) = wire(identity.endpoint_id(), authority);
+    let started = start(identity, config, daemon_addresses, wiring)?;
     Ok((sender, receiver, started))
 }
 
@@ -869,7 +914,7 @@ where
 /// Separating this boundary from [`wire`] lets a local store defer the thread,
 /// runtime, endpoint, and discovery services until a live acquisition needs them.
 pub(crate) fn start<R>(
-    key: SigningKey,
+    identity: iroh::MlDsa44SecretKey,
     config: PeerConfig,
     daemon_addresses: Vec<SocketAddr>,
     wiring: HostWiring<R>,
@@ -877,7 +922,6 @@ pub(crate) fn start<R>(
 where
     R: BlobStoreGet + Clone + Send + Sync + 'static,
 {
-    let secret = iroh_secret(&key);
     let (startup_tx, startup_rx) = mpsc::sync_channel(1);
     let (shutdown, mut stopping) = tokio::sync::watch::channel(false);
     let thread = thread::Builder::new()
@@ -891,18 +935,16 @@ where
                 }
             };
             runtime.block_on(async move {
-                let harness = match crate::transport::iroh::bind(secret, &config).await {
+                let harness = match crate::transport::iroh::bind(identity, &config).await {
                     Ok(harness) => harness,
                     Err(error) => {
                         let _ = startup_tx.send(Err(error));
                         return Ok(());
                     }
                 };
-                if let Some(key) = config.daemon.filter(|_| !daemon_addresses.is_empty()) {
-                    let id = EndpointId::from_bytes(&key.to_bytes())
-                        .expect("an Ed25519 key is an endpoint id");
+                if let Some(daemon) = config.daemon.filter(|_| !daemon_addresses.is_empty()) {
                     harness.transport.learn(EndpointAddr::from_parts(
-                        id,
+                        daemon.endpoint,
                         daemon_addresses.iter().copied().map(TransportAddr::Ip),
                     ));
                 }
@@ -1195,7 +1237,7 @@ async fn host_loop<T: Transport, R>(
     // names no peer; every connection a pile's content opens adds another.
     let mut routes = RoutingTable::new(my_id);
     if let Some(daemon) = config.daemon {
-        routes.note_candidate(daemon.to_bytes());
+        routes.note_candidate(*daemon.endpoint.as_bytes());
     }
     let candidates = Arc::new(Mutex::new(routes));
     let providers = Arc::new(Mutex::new(ProviderDirectory::new(my_id)));
@@ -1225,7 +1267,7 @@ async fn host_loop<T: Transport, R>(
         providers: providers.clone(),
         candidates: candidates.clone(),
         my_id,
-        daemon: config.daemon.map(|daemon| daemon.to_bytes()),
+        daemon: config.daemon.map(|daemon| *daemon.endpoint.as_bytes()),
         salt: rand::random(),
     };
     // Peerings ride the connections' recon/1 streams, and the push
@@ -1933,9 +1975,8 @@ impl ReplicaLookup {
                 });
                 let issued = self.machine.record_authenticated_response(
                     peer,
-                    referrals
-                        .into_iter()
-                        .filter(|candidate| EndpointId::from_bytes(candidate).is_ok()),
+                    // Every 32 bytes name a key handle; none is parsed.
+                    referrals.into_iter(),
                     routes,
                 );
                 self.remote_responded |= issued;
@@ -2123,8 +2164,8 @@ where
         W: SendStream,
         V: RecvStream,
     {
-        let peer = VerifyingKey::from_bytes(&peer)
-            .map_err(|error| anyhow::anyhow!("invalid transport peer key: {error}"))?;
+        // `peer` is the handle the transport authenticated; it is passed on
+        // as it is, never read as a key.
         match tag {
             TAG_BLOB => {
                 let activity = self.health.begin_blob_serve();
@@ -2134,7 +2175,7 @@ where
                 serve_get_blob(
                     recv,
                     send,
-                    peer.to_bytes(),
+                    peer,
                     self.local_id,
                     move |locator| {
                         snapshot
@@ -2183,7 +2224,7 @@ impl<R> SnapshotHandler<R> {
     /// Serve one `dht/1` operation.
     async fn serve_dht<W, V>(
         &self,
-        peer: VerifyingKey,
+        peer: PeerId,
         send: &mut W,
         recv: &mut V,
     ) -> anyhow::Result<()>
@@ -2200,7 +2241,7 @@ impl<R> SnapshotHandler<R> {
                 require_stream_eof(recv).await?;
                 let stored = self.providers.lock().unwrap().put(
                     key,
-                    peer.to_bytes(),
+                    peer,
                     token,
                     crate::clock::mono_now(),
                 );
@@ -2215,7 +2256,7 @@ impl<R> SnapshotHandler<R> {
                 .await?;
             }
             OP_FIND_VALUE => {
-                let requester = peer.to_bytes();
+                let requester = peer;
                 let routes = |key| {
                     let mut routes = self.candidates.lock().unwrap().closest_verified(key, K);
                     routes.retain(|route| *route != requester);
@@ -2711,8 +2752,8 @@ mod tests {
         let _guard = crate::protocol::exact_blob_receive_test_guard();
         let requester_key = SigningKey::from_bytes(&[91; 32]);
         let provider_key = SigningKey::from_bytes(&[92; 32]);
-        let requester = requester_key.verifying_key().to_bytes();
-        let provider = provider_key.verifying_key().to_bytes();
+        let requester = crate::transport::sim::peer_id(&requester_key);
+        let provider = crate::transport::sim::peer_id(&provider_key);
         let net = SimNet::new(0xB10B_CAFE, SimConfig::default());
         let requester_harness = net.join(&requester_key);
         let mut provider_harness = net.join(&provider_key);
@@ -2821,7 +2862,7 @@ mod tests {
             before.clone(),
             &active,
             &active,
-            reader,
+            crate::peer_keys::ed25519_handle(&reader), reader,
             None,
             None,
             StoreChanges::ALL,
@@ -2840,7 +2881,7 @@ mod tests {
             after,
             &active,
             &active,
-            reader,
+            crate::peer_keys::ed25519_handle(&reader), reader,
             Some(&before),
             Some(&serving_before),
             changes,

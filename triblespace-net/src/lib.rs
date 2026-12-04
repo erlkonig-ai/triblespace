@@ -39,6 +39,7 @@ pub mod identity;
 pub(crate) mod landing;
 pub mod patch_repair;
 pub mod peer;
+pub(crate) mod peer_keys;
 pub(crate) mod peering;
 pub mod protocol;
 pub mod provider;

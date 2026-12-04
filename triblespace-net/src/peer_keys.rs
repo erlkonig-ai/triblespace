@@ -1,0 +1,179 @@
+//! The public keys of authenticated peers, and the one admission decision.
+//!
+//! A [`PeerId`] is the BLAKE3 handle of a typed public-key blob, the same
+//! handle triblespace-core gives that key (`Blob<SigningPublicKey>::get_handle`).
+//! It is never read as a key. A transport authenticates the key itself
+//! ([`Conn::remote_key`](crate::transport::Conn::remote_key)); the blob is kept
+//! here by its handle, so a decision about the peer can read it.
+//!
+//! The cache is content-addressed: a blob is kept only under its own handle,
+//! so it can hold only the one key a handle names, whoever supplied it.
+//! Holding a public key confers nothing. What binds a connection to a handle
+//! is the transport's authentication of `remote_id`, and what admits it is
+//! triblespace-core's [`decide_authenticated_peer`] on the exact collection
+//! and action.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+use std::sync::{Mutex, OnceLock};
+
+use anybytes::Bytes;
+use triblespace_core::blob::{Blob, BlobEncoding, TryFromBlob};
+use triblespace_core::capability::{CapabilityHandle, QuorumOutcome};
+use triblespace_core::collection::successor::{AdmissionDependency, decide_authenticated_peer};
+use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionHandle};
+use triblespace_core::inline::encodings::hash::Handle;
+use triblespace_core::inline::{Inline, InlineEncoding};
+use triblespace_core::repo::BlobStoreGet;
+use triblespace_core::signing::{SCHEME_ED25519, SigningPublicKey};
+
+use crate::transport::PeerId;
+
+/// Keys kept at most; past it the cache starts over. A live connection's key
+/// is noted again when its next connection is registered.
+const CAPACITY: usize = 16 * 1024;
+
+fn keys() -> &'static Mutex<HashMap<PeerId, Blob<SigningPublicKey>>> {
+    static KEYS: OnceLock<Mutex<HashMap<PeerId, Blob<SigningPublicKey>>>> = OnceLock::new();
+    KEYS.get_or_init(Default::default)
+}
+
+/// Keep `blob` as the key of `peer` if it is: its handle must be `peer`.
+/// Answers whether it was.
+pub(crate) fn note(peer: PeerId, blob: &[u8]) -> bool {
+    let blob = Blob::<SigningPublicKey>::new(Bytes::from_source(blob.to_vec()));
+    if blob.get_handle().raw != peer {
+        return false;
+    }
+    let mut keys = keys().lock().expect("peer key cache");
+    if keys.len() >= CAPACITY && !keys.contains_key(&peer) {
+        keys.clear();
+    }
+    keys.insert(peer, blob);
+    true
+}
+
+/// The key `peer` names, if a transport authenticated it here.
+pub(crate) fn key(peer: &PeerId) -> Option<Blob<SigningPublicKey>> {
+    keys().lock().expect("peer key cache").get(peer).cloned()
+}
+
+/// The peer id of a v5 Ed25519 record author or grant subject: core's handle
+/// of its typed key blob. The 32 key bytes themselves are never a peer id.
+pub(crate) fn ed25519_handle(key: &ed25519_dalek::VerifyingKey) -> PeerId {
+    let mut bytes = SCHEME_ED25519.raw().to_vec();
+    bytes.extend_from_slice(key.as_bytes());
+    Blob::<SigningPublicKey>::new(Bytes::from_source(bytes))
+        .get_handle()
+        .raw
+}
+
+/// Whether `peer` may READ (or WRITE) `collection`: triblespace-core's
+/// [`decide_authenticated_peer`] on that exact collection and action, with the
+/// peer's authenticated key read beside `reader`. Only `Met` admits.
+///
+/// The portable v6 proof forest is not stored or exchanged yet, so no proof
+/// is supplied: an explicit Open policy for the action, or the peer being an
+/// ML-DSA-44 root of a quorum it alone satisfies, are what can admit it now.
+/// v5 Ed25519 proofs name keys, not handles, and add nothing. An undecided
+/// outcome names the capability definitions whose arrival could change it;
+/// other missing inputs (descriptor, key, signature) are not fetched for it.
+pub(crate) fn admits<R: BlobStoreGet>(
+    reader: &R,
+    collection: CollectionHandle,
+    peer: PeerId,
+    write: bool,
+) -> QuorumOutcome {
+    let action = if write { ACTION_WRITE } else { ACTION_READ };
+    let reader = WithKey {
+        reader,
+        key: key(&peer),
+    };
+    match decide_authenticated_peer(&reader, collection, Inline::new(peer), action, &[]) {
+        QuorumOutcome::Met => QuorumOutcome::Met,
+        QuorumOutcome::Unmet => QuorumOutcome::Unmet,
+        QuorumOutcome::Undefined(missing) => QuorumOutcome::Undefined(
+            missing
+                .into_iter()
+                .filter_map(|dependency| match dependency {
+                    AdmissionDependency::Definition(handle) => Some(handle),
+                    _ => None,
+                })
+                .collect::<Vec<CapabilityHandle>>(),
+        ),
+    }
+}
+
+/// `reader`, with one more blob: the subject's authenticated key.
+struct WithKey<'a, R> {
+    reader: &'a R,
+    key: Option<Blob<SigningPublicKey>>,
+}
+
+/// A read through [`WithKey`] failed in its reader, or its key blob did not
+/// decode as the type asked for.
+#[derive(Debug)]
+enum WithKeyError<Read, Decode> {
+    Read(Read),
+    Decode(Decode),
+}
+
+impl<Read: fmt::Display, Decode: fmt::Display> fmt::Display for WithKeyError<Read, Decode> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(error) => error.fmt(f),
+            Self::Decode(error) => write!(f, "authenticated key blob: {error}"),
+        }
+    }
+}
+
+impl<Read: Error, Decode: Error> Error for WithKeyError<Read, Decode> {}
+
+impl<R: BlobStoreGet> BlobStoreGet for WithKey<'_, R> {
+    type GetError<E: Error + Send + Sync + 'static> = WithKeyError<R::GetError<E>, E>;
+
+    fn get<T, S>(
+        &self,
+        handle: Inline<Handle<S>>,
+    ) -> Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
+    where
+        S: BlobEncoding + 'static,
+        T: TryFromBlob<S>,
+        Handle<S>: InlineEncoding,
+    {
+        if let Some(key) = &self.key
+            && key.get_handle().raw == handle.raw
+        {
+            return T::try_from_blob(Blob::<S>::new(key.bytes.clone()))
+                .map_err(WithKeyError::Decode);
+        }
+        self.reader.get(handle).map_err(WithKeyError::Read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use triblespace_core::signing::Signer;
+
+    #[test]
+    fn a_key_is_kept_only_under_its_own_handle() {
+        let blob = Signer::ml_dsa_44_from_seed(&[0x5A; 32]).unwrap().public_key();
+        let handle = blob.get_handle().raw;
+        let mut other = handle;
+        other[0] ^= 1;
+        assert!(!note(other, &blob.bytes));
+        assert!(key(&other).is_none());
+        assert!(note(handle, &blob.bytes));
+        assert_eq!(key(&handle).unwrap().bytes, blob.bytes);
+    }
+
+    #[test]
+    fn an_ed25519_author_is_named_by_its_key_handle() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x5B; 32]);
+        let expected = Signer::Ed25519(signing.clone()).public_key().get_handle().raw;
+        assert_eq!(ed25519_handle(&signing.verifying_key()), expected);
+        assert_ne!(expected, signing.verifying_key().to_bytes());
+    }
+}

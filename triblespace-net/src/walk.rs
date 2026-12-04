@@ -69,7 +69,6 @@ use std::time::Duration;
 
 use anyhow::bail;
 use anybytes::View;
-use ed25519_dalek::VerifyingKey;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -652,14 +651,10 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
                 .map(|peering| peering.sends);
         });
         flagged.unwrap_or_else(|| {
-            VerifyingKey::from_bytes(&peer).is_ok_and(|peer| {
-                let evidence = pinned.repair().authorization_evidence();
-                let proofs = evidence.proofs().cloned().collect::<Vec<_>>();
-                matches!(
-                    evidence.reader_is_admitted_by(reader, peer, &proofs),
-                    QuorumOutcome::Met
-                )
-            })
+            matches!(
+                crate::peering::admits(pinned, reader, peer, false),
+                QuorumOutcome::Met
+            )
         })
     }
 
@@ -680,14 +675,10 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
                 .map(|peering| peering.receives);
         });
         flagged.unwrap_or_else(|| {
-            VerifyingKey::from_bytes(&peer).is_ok_and(|peer| {
-                let evidence = pinned.repair().authorization_evidence();
-                let proofs = evidence.proofs().cloned().collect::<Vec<_>>();
-                matches!(
-                    evidence.writer_is_admitted_by(reader, peer, &proofs),
-                    QuorumOutcome::Met
-                )
-            })
+            matches!(
+                crate::peering::admits(pinned, reader, peer, true),
+                QuorumOutcome::Met
+            )
         })
     }
 }
@@ -2587,8 +2578,10 @@ pub(crate) mod tests {
         impl Node {
             pub(crate) fn new(byte: u8) -> Self {
                 let key = key(byte);
+                // Peers meet over no transport here: note each node's key as
+                // its authentication would.
                 let health =
-                    Health::new(EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap());
+                    Health::new(EndpointId::from_raw(crate::identity::authenticate_seeded(&key)));
                 let mut store = MemoryRepo::default();
                 let config = store
                     .collection(CONFIG_COLLECTION_NAME, private_policy(key.verifying_key()))
@@ -2604,7 +2597,7 @@ pub(crate) mod tests {
             }
 
             pub(crate) fn id(&self) -> PeerId {
-                self.key.verifying_key().to_bytes()
+                crate::identity::seeded_id(&self.key)
             }
 
             /// Hold the collection `name` names: active here, selected for
@@ -2663,7 +2656,7 @@ pub(crate) mod tests {
                     self.store.snapshot().unwrap(),
                     &self.active,
                     &self.active,
-                    self.key.verifying_key(),
+                    crate::identity::seeded_id(&self.key), self.key.verifying_key(),
                     None,
                     None,
                     StoreChanges::ALL,
@@ -2941,7 +2934,7 @@ pub(crate) mod tests {
                 store,
                 &node.active,
                 full,
-                node.key.verifying_key(),
+                crate::identity::seeded_id(&node.key), node.key.verifying_key(),
                 None,
                 None,
                 StoreChanges::ALL,

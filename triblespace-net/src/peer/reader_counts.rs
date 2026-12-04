@@ -417,7 +417,7 @@ impl Fixture {
         let remote = Self::remote();
         let key = SigningKey::from_bytes(&[86; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let capability = Arc::new(ExactBlob {
             blob: remote.clone(),
             counts: counts.clone(),
@@ -729,7 +729,7 @@ fn a_serving_snapshot_builds_the_grant_index() {
         ))
         .unwrap();
     let (sender, receiver, wiring) =
-        host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+        host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
     let startup = Box::new(move || {
         let _wiring = wiring;
         Ok(None)
@@ -758,7 +758,8 @@ fn leech_public_lazy_resident_snapshots_and_writes_remain_dormant() {
                 inner,
                 counts: counts.clone(),
             },
-            SigningKey::from_bytes(&[87; 32]),
+            crate::identity::seeded_identity(&SigningKey::from_bytes(&[87; 32])),
+            SigningKey::from_bytes(&[87; 32]).verifying_key(),
             PeerConfig {
                 daemon: None,
                 provider_publication_budget: Some(1),

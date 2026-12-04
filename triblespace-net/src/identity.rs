@@ -1,15 +1,16 @@
 //! Node identity management.
 //!
-//! Each node gets a persistent ed25519 identity. The key identifies
-//! the node on the network and signs commits. It is NOT tied to any
-//! specific pile or storage backend.
+//! Each node gets a persistent ed25519 key. It signs the node's commits and
+//! its pile configuration. On the network the node authenticates with an
+//! ML-DSA-44 key and is named by that key's handle ([`endpoint_identity`]);
+//! the Ed25519 key is never its network id. It is NOT tied to any specific
+//! pile or storage backend.
 //!
 //! Default location: `$TRIBLESPACE_KEY` env, or `./self.key` in the
 //! current directory, or an explicit path.
 
 use anyhow::{Result, anyhow};
 use ed25519_dalek::SigningKey;
-use iroh_base::SecretKey;
 use std::fs;
 use std::path::Path;
 use tracing::info;
@@ -42,9 +43,55 @@ pub fn load_or_create_key(
     Ok(key)
 }
 
-/// Convert an ed25519 signing key to an iroh secret key.
-pub fn iroh_secret(key: &SigningKey) -> SecretKey {
-    SecretKey::from(key.to_bytes())
+/// LANE PLACEHOLDER (goal a5fcb3bb, slice 3), not a decided design: the
+/// ML-DSA-44 endpoint identity of the node whose pile key is `key`, derived
+/// from the key's secret with a domain-separated BLAKE3 key derivation, so
+/// one key file keeps working. Whether a node's endpoint identity is derived
+/// from its pile key or held independently is an open key-management
+/// decision; nothing here has been used with a real key.
+pub fn endpoint_identity(key: &SigningKey) -> iroh::MlDsa44SecretKey {
+    let seed = blake3::derive_key(
+        "triblespace-net 2026-12-04 endpoint ML-DSA-44 seed from pile key (lane placeholder)",
+        &key.to_bytes(),
+    );
+    iroh::MlDsa44SecretKey::from_seed(&seed)
+        .expect("an ML-DSA-44 key derives from any 32-byte seed")
+}
+
+/// The ML-DSA-44 endpoint identity tests and the simulator give the node
+/// whose Ed25519 pile key is `key`: derived from the same 32 seed bytes, as
+/// [`crate::transport::sim::peer_key`] derives it through triblespace-core.
+/// Test-only: one seed must not serve two schemes for a real node.
+#[cfg(any(test, feature = "sim"))]
+pub fn seeded_identity(key: &SigningKey) -> iroh::MlDsa44SecretKey {
+    iroh::MlDsa44SecretKey::from_seed(&key.to_bytes())
+        .expect("an ML-DSA-44 key derives from any 32-byte seed")
+}
+
+/// The peer id of [`seeded_identity`]: the handle of its key. Test-only.
+#[cfg(any(test, feature = "sim"))]
+pub fn seeded_id(key: &SigningKey) -> [u8; 32] {
+    *seeded_identity(key).endpoint_id().as_bytes()
+}
+
+/// Note the key of [`seeded_identity`] as a transport's authentication of
+/// it would ([`crate::peer_keys`]), for a fixture whose peers meet over no
+/// transport, and answer its peer id. Test-only: in the simulator and on
+/// iroh, registering an authenticated connection does this.
+///
+/// Unreachable in a production build: it exists only under `cfg(test)` or
+/// the test-only `sim` feature, which no production crate enables. Noting a
+/// key is what lets admission read it, so outside a fixture only a
+/// transport's authentication of the connection may do it.
+#[cfg(any(test, feature = "sim"))]
+pub fn authenticate_seeded(key: &SigningKey) -> [u8; 32] {
+    let blob = triblespace_core::signing::Signer::ml_dsa_44_from_seed(&key.to_bytes())
+        .expect("an ML-DSA-44 key derives from any 32-byte seed")
+        .public_key();
+    let id = blob.get_handle().raw;
+    assert!(crate::peer_keys::note(id, &blob.bytes));
+    debug_assert_eq!(id, seeded_id(key));
+    id
 }
 
 fn load_key_from_file(p: &Path) -> Result<SigningKey> {

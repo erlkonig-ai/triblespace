@@ -116,17 +116,21 @@ where
     }
 }
 
-/// The addresses the pile's configuration records for the sync daemon that
-/// runs as `daemon` ([`PeerConfig::daemon`]). A configuration that cannot be
-/// read records none, and the daemon is then found by key.
-fn daemon_addresses<S>(store: &mut S, daemon: Option<VerifyingKey>) -> Vec<std::net::SocketAddr>
+/// The addresses the pile's configuration records for its sync daemon
+/// ([`PeerConfig::daemon`]): the register its authority wrote. A daemon named
+/// without an authority, or a configuration that cannot be read, records
+/// none, and the daemon is then found by its endpoint handle.
+fn daemon_addresses<S>(
+    store: &mut S,
+    daemon: Option<host::SyncDaemon>,
+) -> Vec<std::net::SocketAddr>
 where
     S: SnapshotSource,
     S::Snapshot: StoreRead,
 {
     use triblespace_core::collection::selection::{config_facts, sync_addresses};
 
-    let Some(daemon) = daemon else {
+    let Some(daemon) = daemon.and_then(|daemon| daemon.authority) else {
         return Vec::new();
     };
     let facts = store
@@ -395,8 +399,8 @@ where
             snapshot.clone(),
             &publication.active,
             &publication.full,
-            VerifyingKey::from_bytes(self.sender.id().as_bytes())
-                .expect("endpoint id is an Ed25519 key"),
+            *self.sender.id().as_bytes(),
+            self.sender.authority(),
             publication.last_store_snapshot.as_ref(),
             previous_snapshot.as_ref(),
             changes,
@@ -539,11 +543,18 @@ where
         + 'static,
     S::Snapshot: StoreRead + BlobChildren + HeldRead,
 {
-    /// Spawn a production host. No team scope or connection proof exists.
-    pub fn new(mut store: S, key: SigningKey, config: PeerConfig) -> Result<Self, PeerOpenError> {
+    /// Spawn a production host whose endpoint authenticates with the
+    /// ML-DSA-44 `identity` and whose pile is configured under `authority`.
+    /// No team scope or connection proof exists.
+    pub fn new(
+        mut store: S,
+        identity: iroh::MlDsa44SecretKey,
+        authority: VerifyingKey,
+        config: PeerConfig,
+    ) -> Result<Self, PeerOpenError> {
         let daemon = daemon_addresses(&mut store, config.daemon);
-        let (sender, receiver, started) =
-            host::spawn(key, config, daemon).map_err(PeerOpenError::HostStartup)?;
+        let (sender, receiver, started) = host::spawn(identity, authority, config, daemon)
+            .map_err(PeerOpenError::HostStartup)?;
         Ok(Self::assemble(
             store,
             sender,
@@ -561,9 +572,13 @@ where
     /// Startup is attempted once; a failure is reported by later network
     /// operations without disabling resident store access. No operation here
     /// implicitly creates a durable WANT.
-    pub fn lazy(store: S, key: SigningKey, config: PeerConfig) -> Self {
-        let id = crate::identity::iroh_secret(&key).endpoint_id();
-        let (sender, receiver, wiring) = host::wire(id);
+    pub fn lazy(
+        store: S,
+        identity: iroh::MlDsa44SecretKey,
+        authority: VerifyingKey,
+        config: PeerConfig,
+    ) -> Self {
+        let (sender, receiver, wiring) = host::wire(identity.endpoint_id(), authority);
         let store = Arc::new(Mutex::new(Some(store)));
         let pile = Arc::downgrade(&store);
         let startup = Box::new(move || {
@@ -575,7 +590,7 @@ where
                     Some(daemon_addresses(store.as_mut()?, config.daemon))
                 })
                 .unwrap_or_default();
-            host::start(key, config, daemon, wiring)
+            host::start(identity, config, daemon, wiring)
                 .map(Some)
                 .map_err(PeerOpenError::HostStartup)
         });
@@ -594,12 +609,13 @@ where
     /// [`acquires_remotely`](AsyncBlobStoreAcquire::acquires_remotely) is
     /// `false`, so a miss says only that the bytes are not here.
     ///
-    /// [`id`](Self::id) names a fresh key no endpoint binds: there is no
-    /// network identity to choose.
+    /// [`id`](Self::id) names a fresh handle no endpoint binds, and the
+    /// configuration authority is a fresh key: there is no network identity
+    /// to choose and no configuration to read.
     pub fn local(store: S) -> Self {
-        let key = SigningKey::from_bytes(&rand::random());
-        let id = crate::identity::iroh_secret(&key).endpoint_id();
-        let (sender, receiver, _wiring) = host::wire(id);
+        let authority = SigningKey::from_bytes(&rand::random()).verifying_key();
+        let id = EndpointId::from_raw(rand::random());
+        let (sender, receiver, _wiring) = host::wire(id, authority);
         Self::assemble(store, sender, receiver, None, HostState::LocalOnly)
     }
 
@@ -1424,14 +1440,24 @@ mod tests {
             .map(|text| text.parse().unwrap())
             .into();
         let mut store = MemoryRepo::default();
-        assert!(daemon_addresses(&mut store, Some(daemon)).is_empty());
+        // The endpoint handle plays no part in finding the addresses: they
+        // are in the register the authority wrote.
+        let named = |authority| {
+            Some(host::SyncDaemon {
+                endpoint: EndpointId::from_raw([0x63; 32]),
+                authority: Some(authority),
+            })
+        };
+        assert!(daemon_addresses(&mut store, named(daemon)).is_empty());
         let config = store
             .collection(CONFIG_COLLECTION_NAME, private_policy(daemon))
             .unwrap();
         write_sync_addresses(&mut store, config, &key, daemon, addresses.clone()).unwrap();
-        assert_eq!(daemon_addresses(&mut store, Some(daemon)), addresses);
+        assert_eq!(daemon_addresses(&mut store, named(daemon)), addresses);
         assert!(daemon_addresses(&mut store, None).is_empty());
-        assert!(daemon_addresses(&mut store, Some(other)).is_empty());
+        assert!(daemon_addresses(&mut store, named(other)).is_empty());
+        let unnamed = Some(host::SyncDaemon::endpoint(EndpointId::from_raw([0x63; 32])));
+        assert!(daemon_addresses(&mut store, unnamed).is_empty());
     }
 
     fn foreground_config() -> PeerConfig {
@@ -1479,7 +1505,12 @@ mod tests {
         let bytes = Bytes::from_source(vec![1_u8, 2, 3]);
         let mut store = MemoryRepo::default();
         let handle = store.put::<UnknownBlob, _>(bytes.clone()).unwrap();
-        let mut peer = Peer::lazy(store, key, foreground_config());
+        let mut peer = Peer::lazy(
+            store,
+            crate::identity::seeded_identity(&key),
+            key.verifying_key(),
+            foreground_config(),
+        );
         let health = peer.health();
         assert_eq!(health.observed_at, None);
         let before = peer.snapshot().unwrap();
@@ -1518,7 +1549,7 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(AtomicUsize::new(0));
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let start_count = starts.clone();
         let capability = Arc::new(ExactBlob {
             hash: handle.raw,
@@ -1566,7 +1597,7 @@ mod tests {
     async fn values_a_walk_lands_are_events() {
         let key = SigningKey::from_bytes(&[84; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let before = peer.last_event_at();
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1593,7 +1624,7 @@ mod tests {
             .unwrap()
             .handle();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         let external = peer.store().drive_held().expect("the first driver");
         peer.set_replication(ReplicationMode::Full, [collection]);
@@ -1643,7 +1674,7 @@ mod tests {
             )))
             .unwrap();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         peer.set_replication(ReplicationMode::Full, [collection]);
         let lander = Lander(Arc::downgrade(&peer.serving));
@@ -1696,7 +1727,7 @@ mod tests {
             )))
             .unwrap();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         peer.activate_collection(collection);
         let served = |peer: &mut Peer<MemoryRepo>| {
@@ -1776,7 +1807,7 @@ mod tests {
             )))
             .unwrap();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         peer.activate_collection(collection);
 
@@ -1814,7 +1845,7 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(AtomicUsize::new(0));
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let start_count = starts.clone();
         let capability = Arc::new(ExactBlob {
             hash: handle.raw,
@@ -1869,7 +1900,7 @@ mod tests {
         let handle = source.put::<UnknownBlob, _>(bytes.clone()).unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let capability = Arc::new(ExactBlob {
             hash: handle.raw,
             bytes: bytes.clone(),
@@ -1927,7 +1958,8 @@ mod tests {
     fn snapshot_get_sees_later_local_bytes_without_starting_a_host() {
         let mut peer = Peer::lazy(
             MemoryRepo::default(),
-            SigningKey::from_bytes(&[72; 32]),
+            crate::identity::seeded_identity(&SigningKey::from_bytes(&[72; 32])),
+            SigningKey::from_bytes(&[72; 32]).verifying_key(),
             foreground_config(),
         );
         let snapshot = peer.snapshot().unwrap();
@@ -1969,7 +2001,7 @@ mod tests {
         }
         let key = SigningKey::from_bytes(&[73; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let bytes = Bytes::from_source(b"in flight during close".to_vec());
         let mut source = MemoryRepo::default();
         let handle = source.put::<UnknownBlob, _>(bytes.clone()).unwrap();
@@ -2024,7 +2056,7 @@ mod tests {
     async fn snapshot_never_caches_network_bytes_for_a_different_handle() {
         let key = SigningKey::from_bytes(&[74; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let requested = Inline::<Handle<UnknownBlob>>::new([0x5e; 32]);
         wiring.install_test_capability(Arc::new(ExactBlob {
             hash: requested.raw,
@@ -2060,7 +2092,7 @@ mod tests {
         }
         let key = SigningKey::from_bytes(&[75; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let bytes = Bytes::from_source(b"a payload for some other handle".to_vec());
         let own = Inline::<Handle<UnknownBlob>>::new(*blake3::hash(&bytes[..]).as_bytes());
         wiring.install_test_capability(Arc::new(AnyBlob { bytes }));
@@ -2117,7 +2149,7 @@ mod tests {
         assert_eq!(credit(), 3, "one unit per received body");
         let key = SigningKey::from_bytes(&[80; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         wiring.install_test_capability(Arc::new(ReceivedOnce(Mutex::new(received))));
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut peer = Peer::with_wiring(Pile::open(file.path()).unwrap(), sender, receiver);
@@ -2146,7 +2178,7 @@ mod tests {
     fn a_read_the_latest_snapshot_answers_does_not_wait_for_the_store() {
         let key = SigningKey::from_bytes(&[76; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let frozen = peer.snapshot().unwrap();
         let bytes = Bytes::from_source(b"published by a later refresh".to_vec());
@@ -2189,7 +2221,7 @@ mod tests {
         const ROUNDS: usize = 200;
         let key = SigningKey::from_bytes(&[77; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         // Answers every fetch at once, with nothing.
         wiring.install_test_capability(Arc::new(ExactBlob {
             hash: [0; 32],
@@ -2268,7 +2300,7 @@ mod tests {
     fn close_clears_the_latest_snapshot() {
         let key = SigningKey::from_bytes(&[78; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let frozen = peer.snapshot().unwrap();
         let handle = peer
@@ -2293,7 +2325,7 @@ mod tests {
     fn shutdown_closes_the_latest_snapshot_to_every_producer() {
         let key = SigningKey::from_bytes(&[79; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let frozen = peer.snapshot().unwrap();
         peer.refresh();
@@ -2336,7 +2368,7 @@ mod tests {
     fn lazy_startup_failure_is_reported_once_and_keeps_local_store_usable() {
         let key = SigningKey::from_bytes(&[83; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let starts = Arc::new(AtomicUsize::new(0));
         let start_count = starts.clone();
         let startup = Box::new(move || {
@@ -2388,7 +2420,8 @@ mod tests {
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
         let mut peer = Peer::lazy(
             Pile::open(path.path()).unwrap(),
-            SigningKey::from_bytes(&[86; 32]),
+            crate::identity::seeded_identity(&SigningKey::from_bytes(&[86; 32])),
+            SigningKey::from_bytes(&[86; 32]).verifying_key(),
             foreground_config(),
         );
 
@@ -2416,7 +2449,7 @@ mod tests {
             .unwrap()
             .handle();
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let starts = Arc::new(AtomicUsize::new(0));
         let start_count = starts.clone();
         let startup = Box::new(move || {
@@ -2537,7 +2570,13 @@ mod tests {
         let key = SigningKey::from_bytes(&[86; 32]);
         let mut config = foreground_config();
         config.bind = Some("127.0.0.1:0".parse().unwrap());
-        let mut peer = Peer::new(MemoryRepo::default(), key, config).unwrap();
+        let mut peer = Peer::new(
+            MemoryRepo::default(),
+            crate::identity::seeded_identity(&key),
+            key.verifying_key(),
+            config,
+        )
+        .unwrap();
         let sockets = peer.bound_sockets();
         assert!(!sockets.is_empty());
         // A retained snapshot must not keep the application endpoint alive.
@@ -2578,14 +2617,23 @@ mod tests {
         .unwrap();
         let mut config = foreground_config();
         config.bind = Some("127.0.0.1:0".parse().unwrap());
-        config.daemon = Some(daemon);
+        config.daemon = Some(host::SyncDaemon {
+            endpoint: crate::identity::seeded_identity(&absent).endpoint_id(),
+            authority: Some(daemon),
+        });
         let mut source = MemoryRepo::default();
         let missing = source
             .put::<UnknownBlob, _>(Bytes::from_source(
                 b"stalled native shutdown fixture".to_vec(),
             ))
             .unwrap();
-        let mut peer = Leech::lazy(store, SigningKey::from_bytes(&[88; 32]), config);
+        let leech = SigningKey::from_bytes(&[88; 32]);
+        let mut peer = Leech::lazy(
+            store,
+            crate::identity::seeded_identity(&leech),
+            leech.verifying_key(),
+            config,
+        );
         let retained = peer.snapshot().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2624,7 +2672,7 @@ mod tests {
         let path = tempfile::NamedTempFile::new().unwrap();
         let key = SigningKey::from_bytes(&[85; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let observer = sender.clone();
         let mut peer = Peer::with_wiring(Pile::open(path.path()).unwrap(), sender, receiver);
         let bytes = Bytes::from_source(vec![13_u8, 14, 15]);
@@ -2661,7 +2709,7 @@ mod tests {
         let path = tempfile::NamedTempFile::new().unwrap();
         let key = SigningKey::from_bytes(&[85; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
+            host::wire(crate::identity::seeded_identity(&key).endpoint_id(), key.verifying_key());
         let observer = sender.clone();
         let mut peer = Peer::with_wiring(Pile::open(path.path()).unwrap(), sender, receiver);
         let previous = peer.snapshot().unwrap();
@@ -2692,8 +2740,8 @@ mod tests {
     #[test]
     fn unchanged_peer_snapshots_reuse_the_serving_observation() {
         let key = SigningKey::from_bytes(&[89; 32]);
-        let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
-        let (sender, receiver, _wiring) = host::wire(id);
+        let id = crate::identity::seeded_identity(&key).endpoint_id();
+        let (sender, receiver, _wiring) = host::wire(id, key.verifying_key());
         let observer = sender.clone();
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let snapshot = peer.snapshot().unwrap();
@@ -2711,8 +2759,8 @@ mod tests {
     #[tokio::test]
     async fn active_acquire_miss_does_not_record_a_want() {
         let key = SigningKey::from_bytes(&[90; 32]);
-        let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
-        let (sender, receiver, _wiring) = host::wire(id);
+        let id = crate::identity::seeded_identity(&key).endpoint_id();
+        let (sender, receiver, _wiring) = host::wire(id, key.verifying_key());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let missing = Inline::<Handle<UnknownBlob>>::new([0x5a; 32]);
 
@@ -2723,8 +2771,8 @@ mod tests {
     #[test]
     fn idle_refresh_reuses_the_installed_serving_snapshot() {
         let key = SigningKey::from_bytes(&[91; 32]);
-        let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
-        let (sender, receiver, _wiring) = host::wire(id);
+        let id = crate::identity::seeded_identity(&key).endpoint_id();
+        let (sender, receiver, _wiring) = host::wire(id, key.verifying_key());
         let observer = sender.clone();
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let before = observer.current_snapshot().unwrap();
@@ -2747,7 +2795,7 @@ mod tests {
     #[test]
     fn bulk_activation_publishes_all_collections_in_one_rebuild() {
         let key = SigningKey::from_bytes(&[92; 32]);
-        let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
+        let id = crate::identity::seeded_identity(&key).endpoint_id();
         let policy = CollectionPolicy::new(
             AdmissionPolicy::direct(key.verifying_key()),
             AdmissionPolicy::direct(key.verifying_key()),
@@ -2759,7 +2807,7 @@ mod tests {
                 store.collection(&name, policy.clone()).unwrap().handle()
             })
             .collect::<Vec<_>>();
-        let (sender, receiver, _wiring) = host::wire(id);
+        let (sender, receiver, _wiring) = host::wire(id, key.verifying_key());
         let observer = sender.clone();
         let mut peer = Peer::with_wiring(store, sender, receiver);
         let rebuilds_before = peer.serving_snapshot_rebuilds();
@@ -2786,8 +2834,8 @@ mod tests {
     #[test]
     fn health_retains_active_collection_without_a_serving_view() {
         let key = SigningKey::from_bytes(&[93; 32]);
-        let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
-        let (sender, receiver, _wiring) = host::wire(id);
+        let id = crate::identity::seeded_identity(&key).endpoint_id();
+        let (sender, receiver, _wiring) = host::wire(id, key.verifying_key());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let missing = CollectionHandle::new([0x53; 32]);
         peer.activate_collection(missing);
@@ -2801,8 +2849,8 @@ mod tests {
     #[tokio::test]
     async fn native_authorization_proof_does_not_assert_blob_demand() {
         let key = SigningKey::from_bytes(&[94; 32]);
-        let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
-        let (sender, receiver, wiring) = host::wire(id);
+        let id = crate::identity::seeded_identity(&key).endpoint_id();
+        let (sender, receiver, wiring) = host::wire(id, key.verifying_key());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let proof = CapabilityProof::new(
             CapabilityResource::new([95; 32]),

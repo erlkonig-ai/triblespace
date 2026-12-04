@@ -1,14 +1,16 @@
 //! Production [`Transport`] adapter over iroh QUIC.
 //!
 //! Everything iroh-specific that used to live inline in the host
-//! loop's startup — endpoint building (relay map, CA roots, mDNS +
-//! pkarr + mDNS address lookup) and protocol-handler registration — happens in [`bind`], which returns the
-//! transport-agnostic [`Harness`] the host loop runs against.
+//! loop's startup — endpoint building (ML-DSA-44 identity, relay map, CA
+//! roots, mDNS address lookup) and protocol-handler registration — happens in
+//! [`bind`], which returns the transport-agnostic [`Harness`] the host loop
+//! runs against. Both directions refuse a peer that did not authenticate with
+//! ML-DSA-44 before the host sees the connection.
 
 use std::sync::Arc;
 
 use futures::StreamExt;
-use iroh_base::{EndpointAddr, EndpointId};
+use iroh_base::{EndpointAddr, EndpointId, IdentityScheme};
 use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug, warn};
 
@@ -22,6 +24,17 @@ const CHANNEL_CAP: usize = 64;
 
 /// The protocol ALPN forwarded into the host loop.
 const FORWARDED_ALPNS: [Alpn; 1] = [crate::protocol::PILE_SYNC_ALPN];
+
+/// Close code for a connection whose peer did not authenticate with ML-DSA-44.
+const NOT_ML_DSA_44: u32 = 0x38;
+
+/// Whether `conn`'s remote authenticated with ML-DSA-44, as the sync protocol
+/// requires in both directions. An Ed25519 identity, also a valid fork
+/// identity, is refused here: the TLS handshake authenticates it, but sync
+/// admits only ML-DSA-44 principals.
+fn authenticated_ml_dsa_44(conn: &iroh::endpoint::Connection) -> bool {
+    conn.remote_scheme() == IdentityScheme::MlDsa44
+}
 
 #[derive(Clone)]
 pub struct IrohTransport {
@@ -103,6 +116,10 @@ impl Conn for IrohConn {
         *self.0.remote_id().as_bytes()
     }
 
+    fn remote_key(&self) -> Option<Arc<[u8]>> {
+        authenticated_ml_dsa_44(&self.0).then(|| Arc::from(self.0.remote_public_key_blob()))
+    }
+
     async fn open_bi(&self) -> anyhow::Result<(Self::SendHalf, Self::RecvHalf)> {
         self.0
             .open_bi()
@@ -127,7 +144,8 @@ impl Transport for IrohTransport {
     }
 
     async fn dial(&self, peer: PeerId, alpn: Alpn) -> anyhow::Result<Self::Conn> {
-        let id = EndpointId::from_bytes(&peer).map_err(|e| anyhow::anyhow!("peer id: {e}"))?;
+        // A peer id is a key handle, dialled as one: never read as a key.
+        let id = EndpointId::from_raw(peer);
         let ep = self.ep.clone();
         let connect = self._alive._runtime.spawn(async move {
             debug!(target: "triblespace_net::handoff", peer = %id, "iroh outbound connection started");
@@ -147,6 +165,13 @@ impl Transport for IrohTransport {
             .await
             .map_err(|e| anyhow::anyhow!("connect task: {e}"))?
             .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+        if !authenticated_ml_dsa_44(&conn) {
+            conn.close(NOT_ML_DSA_44.into(), b"sync requires an ML-DSA-44 identity");
+            anyhow::bail!(
+                "peer {id} authenticated with {:?}; sync requires ML-DSA-44",
+                conn.remote_scheme()
+            );
+        }
         // Subscribe before taking the snapshot so a selection change between
         // the two operations is observed rather than silently lost.
         let mut path_events = conn.path_events();
@@ -256,6 +281,12 @@ impl iroh::protocol::ProtocolHandler for ForwardHandler {
     ) -> Result<(), iroh::protocol::AcceptError> {
         let peer = connection.remote_id();
         let connection_id = connection.stable_id();
+        if !authenticated_ml_dsa_44(&connection) {
+            // Refused before the host sees it: no stream is accepted.
+            warn!(%peer, scheme = ?connection.remote_scheme(), "refusing a sync peer without an ML-DSA-44 identity");
+            connection.close(NOT_ML_DSA_44.into(), b"sync requires an ML-DSA-44 identity");
+            return Ok(());
+        }
         let incoming = Incoming {
             alpn: self.alpn,
             conn: IrohConn(connection),
@@ -297,8 +328,8 @@ async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<ir
         .map_err(|error| anyhow::anyhow!("iroh endpoint bind: {error}"))?;
 
     // mDNS is best-effort — add it post-bind so a failure (e.g. no multicast
-    // on the interface) degrades to N0 discovery rather than failing the
-    // endpoint.
+    // on the interface) degrades to relay-only reachability rather than
+    // failing the endpoint.
     match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(ep.id()) {
         Ok(mdns) => {
             if let Ok(lookups) = ep.address_lookup() {
@@ -319,8 +350,8 @@ async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<ir
 /// first and plain X25519 second. A peer that also offers the hybrid group
 /// agrees on it, so traffic recorded today cannot be decrypted later by
 /// breaking X25519 alone. A peer that only knows X25519, such as one built on
-/// iroh's ring preset, still connects, on X25519. Authentication is unchanged:
-/// endpoint identities remain Ed25519 keys.
+/// iroh's ring preset, still completes a handshake, on X25519. Authentication
+/// is ML-DSA-44: the sync adapter refuses any other identity.
 pub fn transport_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
     Arc::new(rustls::crypto::CryptoProvider {
@@ -329,15 +360,22 @@ pub fn transport_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     })
 }
 
-/// Start from the same ordinary iroh/N0 reachability policy everywhere.
+/// Start from the same reachability policy everywhere: an ML-DSA-44 identity,
+/// the hybrid key-exchange provider, the relay map, and no pkarr.
+///
+/// The fork refuses pkarr publishing (pkarr names an endpoint by raw Ed25519
+/// key, and ids here are key handles), so this starts from iroh's minimal
+/// preset rather than N0. LAN peers are found by mDNS ([`bind_n0_endpoint`]).
+/// Stock n0 relays refuse the fork's handle protocol, so relay reachability
+/// needs a forked relay in this map: a cutover dependency, not wired here.
 ///
 /// Authorization and inventory-reconciliation semantics are layered above this builder;
 /// neither a direct address nor relay reachability grants an operation.
-fn n0_endpoint_builder(secret: iroh_base::SecretKey) -> iroh::endpoint::Builder {
+fn n0_endpoint_builder(identity: iroh::MlDsa44SecretKey) -> iroh::endpoint::Builder {
     let relay_map = crate::host::dot_stripped_default_relay_map();
-    iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .crypto_provider(transport_crypto_provider())
-        .secret_key(secret)
+        .identity(identity)
         .ca_tls_config(iroh::tls::CaTlsConfig::system())
         .relay_mode(iroh::RelayMode::Custom(relay_map))
 }
@@ -348,10 +386,10 @@ fn n0_endpoint_builder(secret: iroh_base::SecretKey) -> iroh::endpoint::Builder 
 /// Binding failure is returned to the caller so constructing a production
 /// peer can never appear to succeed with an already-dead network thread.
 pub async fn bind(
-    secret: iroh_base::SecretKey,
+    identity: iroh::MlDsa44SecretKey,
     config: &PeerConfig,
 ) -> anyhow::Result<Harness<IrohTransport>> {
-    let mut builder = n0_endpoint_builder(secret);
+    let mut builder = n0_endpoint_builder(identity);
     if let Some(addr) = config.bind {
         // Exactly this socket: the default wildcard sockets are dropped.
         builder = builder
@@ -409,15 +447,21 @@ mod tests {
     use std::time::Duration;
 
     use iroh_base::{SecretKey, TransportAddr};
+    use iroh::MlDsa44SecretKey;
 
     use super::*;
     use crate::protocol::PILE_SYNC_ALPN;
 
-    /// An endpoint on one loopback socket that finds no address by itself:
-    /// no relay and no address lookup.
+    fn ml(byte: u8) -> MlDsa44SecretKey {
+        MlDsa44SecretKey::from_seed(&[byte; 32]).unwrap()
+    }
+
+    /// An ML-DSA-44 endpoint on one loopback socket that finds no address by
+    /// itself: no relay and no address lookup.
     async fn loopback(byte: u8) -> iroh::Endpoint {
-        iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-            .secret_key(SecretKey::from_bytes(&[byte; 32]))
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .crypto_provider(transport_crypto_provider())
+            .identity(ml(byte))
             .relay_mode(iroh::RelayMode::Disabled)
             .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
             .clear_address_lookup()
@@ -444,7 +488,7 @@ mod tests {
             "nothing told the dialler where the listener is"
         );
         dialler.transport.learn(EndpointAddr::from_parts(
-            EndpointId::from_bytes(&id).unwrap(),
+            EndpointId::from_raw(id),
             listener
                 .transport
                 .endpoint()
@@ -475,7 +519,7 @@ mod tests {
         let dialler = bind_with_endpoint(loopback(4).await).await;
         let id = listener.transport.local_id();
         dialler.transport.learn(EndpointAddr::from_parts(
-            EndpointId::from_bytes(&id).unwrap(),
+            EndpointId::from_raw(id),
             listener
                 .transport
                 .endpoint()
@@ -542,7 +586,7 @@ mod tests {
 
     /// The production builder, as `bind` starts from it.
     async fn kx_production(byte: u8) -> iroh::Endpoint {
-        kx_loopback(n0_endpoint_builder(SecretKey::from_bytes(&[byte; 32]))).await
+        kx_loopback(n0_endpoint_builder(ml(byte))).await
     }
 
     /// An endpoint as every deployed peer before this change builds it:
@@ -571,6 +615,20 @@ mod tests {
         dialler: &iroh::Endpoint,
         listener: &iroh::Endpoint,
     ) -> (Option<rustls::NamedGroup>, Option<rustls::NamedGroup>) {
+        let (dialled, accepted, _) = kx_handshake_schemes(dialler, listener).await;
+        (dialled, accepted)
+    }
+
+    /// [`kx_handshake`], also returning the identity scheme each side
+    /// authenticated the other with: (dialler's view, listener's view).
+    async fn kx_handshake_schemes(
+        dialler: &iroh::Endpoint,
+        listener: &iroh::Endpoint,
+    ) -> (
+        Option<rustls::NamedGroup>,
+        Option<rustls::NamedGroup>,
+        (IdentityScheme, IdentityScheme),
+    ) {
         let deadline = Duration::from_secs(10);
         let accepting = listener.clone();
         let accepted = tokio::spawn(async move {
@@ -594,9 +652,10 @@ mod tests {
             .unwrap();
         assert_eq!(conn.remote_id(), listener.id());
         assert_eq!(accepted_conn.remote_id(), dialler.id());
+        let schemes = (conn.remote_scheme(), accepted_conn.remote_scheme());
         conn.close(0u32.into(), b"done");
         accepted_conn.close(0u32.into(), b"done");
-        (dialled, accepted_group)
+        (dialled, accepted_group, schemes)
     }
 
     /// The provider offers the hybrid group first and plain X25519 second,
@@ -621,14 +680,17 @@ mod tests {
     }
 
     /// Two peers built by the production builder agree on the hybrid
-    /// post-quantum group, X25519MLKEM768, as both sides report it.
+    /// post-quantum group, X25519MLKEM768, as both sides report it, and each
+    /// authenticates the other's ML-DSA-44 identity.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn production_peers_negotiate_x25519mlkem768() {
         let a = kx_production(11).await;
         let b = kx_production(12).await;
-        let (dialler, listener) = kx_handshake(&a, &b).await;
+        let (dialler, listener, schemes) = kx_handshake_schemes(&a, &b).await;
         assert_eq!(dialler, Some(rustls::NamedGroup::X25519MLKEM768));
         assert_eq!(listener, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(schemes, (IdentityScheme::MlDsa44, IdentityScheme::MlDsa44));
+        assert_eq!(a.id(), ml(11).endpoint_id());
         a.close().await;
         b.close().await;
     }

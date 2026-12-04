@@ -555,6 +555,10 @@ impl<C: Conn> Conn for Connection<C> {
         self.conn.remote_id()
     }
 
+    fn remote_key(&self) -> Option<std::sync::Arc<[u8]>> {
+        self.conn.remote_key()
+    }
+
     async fn open_bi(&self) -> anyhow::Result<(Self::SendHalf, Self::RecvHalf)> {
         let state = self.state();
         let permit = state
@@ -993,8 +997,14 @@ impl<T: Transport, S: Service> Shared<T, S> {
             .unwrap_or_else(|| Connection::new(conn, state)))
     }
 
-    /// Hold a connection and start its accept loop.
+    /// Hold a connection and start its accept loop. The key the transport
+    /// authenticated is kept by its handle for admission decisions.
     fn register(self: &Arc<Self>, conn: T::Conn, state: Arc<State>) -> tokio::task::JoinHandle<()> {
+        if let Some(key) = conn.remote_key()
+            && !crate::peer_keys::note(conn.remote_id(), &key)
+        {
+            tracing::warn!("transport key is not the handle it authenticated; ignored");
+        }
         let evicted = {
             let mut table = self.table.lock().unwrap();
             table.connections.insert(

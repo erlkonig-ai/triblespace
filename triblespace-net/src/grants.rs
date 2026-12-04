@@ -113,7 +113,9 @@ pub(crate) struct ResourceGrants {
     /// Exact stored proof bytes under R | proof id.
     pub(crate) proofs: GrantProofs,
     /// R's roots, and the root and every delegated key of each indexed
-    /// proof.
+    /// proof, each as its key handle
+    /// ([`ed25519_handle`](crate::peer_keys::ed25519_handle)): peers, never
+    /// key bytes.
     pub(crate) participants: PATCH<32, IdentitySchema, ()>,
 }
 
@@ -275,7 +277,7 @@ impl GrantIndex {
                 None => ResourceGrants::rooted(&descriptor),
             };
             for key in std::iter::once(proof.root_key()).chain(proof.delegated_keys()) {
-                grants.participants.insert(&PatchEntry::new(key.as_bytes()));
+                grants.participants.insert(&PatchEntry::new(&crate::peer_keys::ed25519_handle(&key)));
             }
             grants
                 .proofs
@@ -331,7 +333,7 @@ impl GrantIndex {
             .get(&grant_key(resource, id))
     }
 
-    /// Whether `key` takes part in R.
+    /// Whether the peer `key` (a key handle) takes part in R.
     pub(crate) fn participates(&self, resource: CollectionHandle, key: PeerId) -> bool {
         self.resources
             .get(&resource.raw)
@@ -392,7 +394,7 @@ impl ResourceGrants {
         let mut grants = Self::default();
         for policy in resource_grant_policies(descriptor) {
             for root in policy.roots().unwrap_or_default() {
-                grants.participants.insert(&PatchEntry::new(root.as_bytes()));
+                grants.participants.insert(&PatchEntry::new(&crate::peer_keys::ed25519_handle(root)));
             }
         }
         grants
@@ -503,7 +505,7 @@ impl Gate {
         let local = snapshot.local();
         let named = proof
             .prefixes()
-            .any(|prefix| prefix.subject().to_bytes() == local);
+            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == local);
         if !named && !self.peered && !snapshot.grants().participates(self.resource, local) {
             return Gated::Skip;
         }
@@ -896,14 +898,16 @@ pub(crate) struct Fetch {
     pub(crate) sources: Vec<PeerId>,
 }
 
-/// The keys to fetch the definitions `proofs` name from: `presenter`, then
-/// each proof's root and delegated keys.
+/// The peers to fetch the definitions `proofs` name from: `presenter`, then
+/// the handle of each proof's root and delegated keys. v5 proofs name
+/// Ed25519 keys, whose handles the ML-DSA-44 sync transport refuses.
 pub(crate) fn sources(presenter: PeerId, proofs: &[CapabilityProof]) -> Vec<PeerId> {
     let mut sources = vec![presenter];
     for proof in proofs {
         for key in std::iter::once(proof.root_key()).chain(proof.delegated_keys()) {
-            if !sources.contains(&key.to_bytes()) {
-                sources.push(key.to_bytes());
+            let peer = crate::peer_keys::ed25519_handle(&key);
+            if !sources.contains(&peer) {
+                sources.push(peer);
             }
         }
     }
@@ -1126,7 +1130,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                             .get(key)
                             .expect("an ordered grant key holds its proof")
                             .prefixes()
-                            .any(|prefix| prefix.subject().to_bytes() == self.local)
+                            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == self.local)
                     })
                 })
             })
@@ -1332,7 +1336,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         let resource = CollectionHandle::new(proof.resource().into_bytes());
         proof
             .prefixes()
-            .any(|prefix| prefix.subject().to_bytes() == self.local)
+            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == self.local)
             || self.takes_part(resource)
             || self
                 .listings
@@ -1373,7 +1377,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         }
         let mut keys: Vec<PeerId> = first.to_vec();
         keys.extend(self.listers(resource));
-        keys.extend(sources(proof.root_key().to_bytes(), std::slice::from_ref(proof)));
+        keys.extend(sources(crate::peer_keys::ed25519_handle(&proof.root_key()), std::slice::from_ref(proof)));
         let mut sources = Vec::new();
         for key in keys {
             if key != self.local && !sources.contains(&key) {
