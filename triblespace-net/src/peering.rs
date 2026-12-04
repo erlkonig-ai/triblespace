@@ -11,11 +11,13 @@
 //!
 //! A side receives C from a peer only where its selector chose that peer as
 //! a source of C and has not withdrawn the choice, or the peer may WRITE C
-//! here; its receive flag says so. Choosing is asking the peer, inviting
-//! it, or, where the peer's own request already stands on the connection,
-//! upgrading that peering with PEER_FLAGS. A peer's request, its invitation,
-//! its own flags or its being named in this side's records for C never make
-//! that choice, so a sender that may only READ C cannot push C by also
+//! here; its receive flag says so. Choosing is asking the peer or, where
+//! the peer's own request already stands on the connection, upgrading that
+//! peering with PEER_FLAGS. Inviting a refused asker back is no choice: it
+//! serves the request this side refused, and solicits nothing until the
+//! selector chooses the peer as it would any asked-first peering. A peer's
+//! request, its invitation, its own flags or its being named in this side's
+//! records for C never make that choice either, so a sender that may only READ C cannot push C by also
 //! asking to read it: an unsolicited push needs WRITE, whichever way the
 //! request went. Explicit pulls are unchanged: a read-only mirror this side
 //! asked still sends C here, including third-party history it holds. The
@@ -145,10 +147,11 @@ struct Peering {
     /// The peer's credentials for the collection that this side validated.
     presented: Vec<CapabilityProof>,
     /// This side's selector chose the peer as a source of C on this
-    /// connection, and has not withdrawn: it asked it, invited it, or
-    /// upgraded the peer's own peering with PEER_FLAGS. Its own intent to
-    /// receive C from the peer. An answer, refused or accepted, leaves it
-    /// standing, and an invitation that returns satisfies it. Neither the
+    /// connection, and has not withdrawn: it asked it, or upgraded the peer's
+    /// own peering with PEER_FLAGS. Its own intent to receive C from the
+    /// peer. An answer, refused or accepted, leaves it standing, and an
+    /// invitation that returns satisfies it. This side's own invitation does
+    /// not set it: inviting a refused asker serves its read. Neither the
     /// peer's frames nor the peer being named in this side's records for C
     /// set it: naming makes the peer eligible to be chosen, nothing more.
     solicits: bool,
@@ -1179,9 +1182,14 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             // A request of this side, or a peering it solicits, stands.
             _ => return,
         }
-        // A request, or an invitation, is this side's choice of the peer as
-        // a source of C: its intent to receive C from exactly that peer.
-        peering.solicits = true;
+        // A request is this side's choice of the peer as a source of C: its
+        // intent to receive C from exactly that peer. An invitation serves
+        // the request this side refused, and leaves `solicits` as it was;
+        // the selector may still choose the peer later, upgrading the
+        // peering with PEER_FLAGS.
+        if !invitation {
+            peering.solicits = true;
+        }
         let mine = flags(
             &local,
             snapshot.store(),
@@ -2008,18 +2016,25 @@ mod tests {
                 ..
             }
         ));
-        // Neither side holds `asked` once the invitation is taken up, and
-        // neither may WRITE C. The owner's request still stands, and the
-        // reader chose the owner by inviting it: each solicits C from the
-        // other, so C flows both ways.
-        for (node, peer) in [(&owner, reader.id()), (&reader, owner.id())] {
-            let peered = peering(node, peer).unwrap();
-            assert!(
-                peered.peered && peered.solicited && peered.sends && peered.receives,
-                "{peered:?}"
-            );
+        // Neither side holds `asked` once the invitation is taken up, but the
+        // owner's own request still stands: it receives what it solicited.
+        // The reader only invited, which serves the owner's request and
+        // chooses nothing, and neither may WRITE C, so it receives nothing;
+        // it sends, as the owner reads.
+        let at_owner = peering(&owner, reader.id()).unwrap();
+        let at_reader = peering(&reader, owner.id()).unwrap();
+        for peered in [&at_owner, &at_reader] {
+            assert!(peered.peered, "{peered:?}");
             assert!(!peered.asked && !peered.refused_by_me && !peered.refused_by_them);
         }
+        assert!(
+            at_owner.solicited && at_owner.receives && !at_owner.sends,
+            "{at_owner:?}"
+        );
+        assert!(
+            !at_reader.solicited && at_reader.sends && !at_reader.receives,
+            "{at_reader:?}"
+        );
     }
 
     /// A peer this side did not ask is received from only while WRITE
@@ -3777,6 +3792,66 @@ mod tests {
         assert_eq!(invitations, [1, 1]);
     }
 
+    /// An invitation for a request refused for want of room serves that
+    /// request and chooses nothing: the invited asker reads again, and its
+    /// own push is not received, though it is named here and may only READ.
+    /// The selector choosing it later upgrades the standing peering with one
+    /// PEER_FLAGS that sets the receive flag.
+    #[test]
+    fn a_room_invitation_serves_the_asker_and_solicits_nothing() {
+        let (mut node, collection, mut ends) = crowded();
+        unpeer(&mut node, collection, &ends[2].0);
+        let now = crate::clock::mono_now();
+        let mut invitations = Vec::new();
+        for second in 0..50 {
+            assert!(node.peerings.fill(now + PEERING_TICK * second).is_empty());
+            for (index, end) in ends[..2].iter_mut().enumerate() {
+                invitations.extend(std::iter::from_fn(|| end.1.try_recv().ok()).filter_map(
+                    |frame| match frame {
+                        Frame::PeerRequest {
+                            invitation: true,
+                            flags,
+                            ..
+                        } => Some((index, flags)),
+                        _ => None,
+                    },
+                ));
+            }
+        }
+        let [(index, flags)] = invitations[..] else {
+            panic!("one invitation: {invitations:?}");
+        };
+        assert!(flags.send && !flags.receive, "{flags:?}");
+        let link = ends[index].0.clone();
+        accept(&mut node, collection, &link);
+        let invited = peering(&node, link.peer()).unwrap();
+        assert!(
+            invited.peered && !invited.asked && !invited.solicited,
+            "{invited:?}"
+        );
+        assert!(invited.sends && !invited.receives, "{invited:?}");
+
+        // The selector chooses the invited peer: the peering it stands on is
+        // upgraded, not asked for again.
+        node.peerings.ask(collection, &link, false);
+        let frames = std::iter::from_fn(|| ends[index].1.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            matches!(
+                frames[..],
+                [Frame::PeerFlags {
+                    flags: Flags { receive: true, .. },
+                    ..
+                }]
+            ),
+            "{frames:?}"
+        );
+        let chosen = peering(&node, link.peer()).unwrap();
+        assert!(
+            chosen.peered && chosen.asked && chosen.solicited && chosen.receives,
+            "{chosen:?}"
+        );
+    }
+
     /// A place frees when its connection closes too, and an invited peer holds
     /// it: the node never has more inbound peerings than places.
     #[test]
@@ -4367,8 +4442,18 @@ mod tests {
                 owner.peered(collection) && reader.peered(collection)
             })
             .await;
-            // The owner asked, and the reader chose it by inviting it: C
-            // flows both ways, though neither may WRITE C.
+            // The owner asked and receives. The reader's invitation only
+            // served that request; its own selector, which names the owner,
+            // chooses it later and upgrades the peering it stands on (once
+            // the candidate order is drawn again). Then C flows both ways,
+            // though neither may WRITE C.
+            tokio::time::sleep(MIN_RESHUFFLE_INTERVAL + Duration::from_secs(30)).await;
+            let at_reader = reader
+                .peerings()
+                .into_iter()
+                .find(|peering| peering.collection == collection)
+                .unwrap();
+            assert!(at_reader.asked && at_reader.solicited, "{at_reader:?}");
             assert_eq!(owner.directions(collection), Some((true, true)));
             assert_eq!(reader.directions(collection), Some((true, true)));
             assert!(current(&owner, &reader) == connection);

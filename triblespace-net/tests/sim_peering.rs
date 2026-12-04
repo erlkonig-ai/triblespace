@@ -982,3 +982,99 @@ fn a_writers_push_lands_only_in_the_collection_it_may_write() {
     assert!(!pushed, "WRITE on A opened B: {at_peer:?} {at_mirror:?}");
     assert!(!at_peer.sends && !at_mirror.receives, "{at_peer:?} {at_mirror:?}");
 }
+
+/// The automatic invite serves; it does not solicit. `peer` selects first and
+/// asks the mirror, which holds the collection without selecting it and
+/// refuses. Once the mirror selects, its own selection admits the refused
+/// asker and it invites `peer` back: `peer` reads again. The mirror admits
+/// `peer` by Open READ, its records do not name it, so its selector never
+/// chooses it, and `peer` may not WRITE: its push, its send flag set on the
+/// invited peering, stays out of the mirror's record bag.
+#[test]
+fn an_invited_read_only_asker_pulls_and_its_push_is_declined() {
+    let _guard = test_guard();
+    let clock = virtual_clock();
+    clock.reset();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let net = SimNet::new(0x9EE7_2003, SimConfig::default());
+        let mirror_key = key(115);
+        let peer_key = key(116);
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(mirror_key.verifying_key()),
+        );
+        let readers = [&mirror_key];
+        let mut mirror_pile = Pile::new(mirror_key.clone(), policy.clone(), &readers, &[]);
+        let mut peer_pile = Pile::new(peer_key.clone(), policy, &readers, &[]);
+        let collection = mirror_pile.collection;
+        assert_eq!(peer_pile.collection, collection);
+        let m = commit(
+            &mut mirror_pile.store,
+            &mirror_key,
+            collection,
+            b"the mirror's",
+        );
+        let p = commit(&mut peer_pile.store, &peer_key, collection, b"the peer's");
+        select(&mut peer_pile);
+        let (mirror_id, peer_id) = (
+            triblespace_net::transport::sim::peer_id(&mirror_key),
+            triblespace_net::transport::sim::peer_id(&peer_key),
+        );
+        let mirror_config = mirror_pile.config;
+        let mut mirror = bring_up(&net, &mirror_key, mirror_pile.store);
+        let mut peer = bring_up(&net, &peer_key, peer_pile.store);
+        mirror.activate_collection(collection);
+        peer.activate_collection(collection);
+        // The peer asks; the mirror, not selecting, refuses.
+        advance(&clock, &mut [&mut mirror, &mut peer], 5).await;
+        assert!(
+            peerings(&mirror)
+                .iter()
+                .any(|p| p.collection == collection && p.peer == peer_id && p.refused_by_me),
+            "{:?}",
+            peerings(&mirror)
+        );
+        write_sync_selection(
+            &mut *mirror.store(),
+            mirror_config,
+            &mirror_key,
+            collection,
+            true,
+        )
+        .unwrap();
+        mirror.refresh();
+        advance(&clock, &mut [&mut mirror, &mut peer], 60).await;
+        let find = |host: &Peer<MemoryRepo>, other| {
+            peerings(host)
+                .into_iter()
+                .find(|p| p.collection == collection && p.peer == other)
+                .unwrap_or_else(|| panic!("no peering: {:?}", peerings(host)))
+        };
+        let (at_peer, at_mirror) = (find(&peer, mirror_id), find(&mirror, peer_id));
+        assert!(
+            holds(&mut peer, m),
+            "the invite restores the pull: {at_peer:?} {at_mirror:?}"
+        );
+        assert!(
+            !holds(&mut mirror, p),
+            "the invited peer's push reached the mirror's bag: {at_peer:?} {at_mirror:?}"
+        );
+        assert!(
+            at_peer.peered && at_peer.receives && !at_peer.sends,
+            "{at_peer:?}"
+        );
+        assert!(
+            at_mirror.peered
+                && !at_mirror.asked
+                && !at_mirror.solicited
+                && at_mirror.sends
+                && !at_mirror.receives,
+            "{at_mirror:?}"
+        );
+    }));
+}
