@@ -17,11 +17,12 @@ use std::time::Duration;
 use anybytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
 use triblespace_core::blob::encodings::UnknownBlob;
+use triblespace_core::collection::coverage::Coverage;
 use triblespace_core::collection::covered::{Covered, CoveredSnapshot};
 use triblespace_core::collection::held::HeldSource;
 use triblespace_core::collection::{
-    CollectionHandle, CollectionRecordSelector, CollectionStore, HeldRead, HeldStore,
-    RecordViewChanges,
+    CollectionHandle, CollectionRecord, CollectionRecordSelector, CollectionStore, HeldRead,
+    HeldStore, RecordViewChanges,
 };
 use triblespace_core::inline::Inline;
 use triblespace_core::patch::{Entry as PatchEntry, IdentitySchema, PATCH};
@@ -40,8 +41,9 @@ pub enum ReplicationMode {
     /// Repair records and service explicit WANTs, without implicit blob demand.
     #[default]
     Demand,
-    /// Obtain every direct reference of the selected collections' foundations:
-    /// descriptor, COMMIT data and metadata, and DERIVE outputs.
+    /// Obtain the direct references of the selected collections' admitted
+    /// foundations (COMMIT data and metadata, DERIVE outputs), and the
+    /// descriptor and policy definitions admission reads to decide them.
     Shallow,
     /// Also hold what a Full neighbour holds in each selected collection:
     /// its pushed references tree ([`crate::walk`]) names it, and what is
@@ -221,6 +223,22 @@ pub struct Reconciler {
 /// pile, so a root it names but does not yet hold is missing exactly as it
 /// would be at the tail.
 ///
+/// Which references are roots takes admission as an input. A selected
+/// foundation always names its descriptor; its other references are roots
+/// only once the snapshot's coverage index believes it, and the descriptor
+/// or policy definition blobs that index waits on to decide a record are
+/// roots too. Hydration still decides nothing about admission; it is local
+/// acquisition policy, now one that fetches what admission accepted and
+/// what admission needs to read. A record held back is reconsidered from
+/// the store: when proofs changed and the previous snapshot's index held
+/// some of the collection's records waiting on a proof, or when a blob that
+/// index waited on landed, the collection is read whole again against the
+/// current coverage. Nothing is kept on the side, so after a reopen the
+/// advance from empty reads the reopened store's admission. A lineage blob
+/// once named stays a root after it lands, like every root, so a climb may
+/// name a definition that one big step, deciding everything at once, never
+/// waited on; the missing roots are the same either way.
+///
 /// A root is held when the snapshot's blob index has it ([`resident`]). No
 /// payload is read or hashed here: the handle a store indexes was computed
 /// from the bytes when they were written, or checked against them when they
@@ -366,6 +384,19 @@ impl<T: StoreRead> Hydration<T> {
         }
         let mut turn = crate::clock::mono_now();
         let mut added = Vec::new();
+        // Admission is an input here, not a decision made here: the store's
+        // coverage index has decided which records it believes, and this
+        // reads that answer for the snapshot being answered.
+        let lineage: BTreeSet<CollectionHandle> = collections
+            .iter_ordered()
+            .map(|raw| Inline::new(*raw))
+            .collect();
+        let index = snapshot.index(&lineage).map_err(NotAnAppend::Failed)?;
+        let coverage = index.published();
+        let mut changed = self.snapshot.is_none();
+        // Collections answered before whose admission may have moved: a record
+        // the previous snapshot held back may be believed now.
+        let mut reconsider = Vec::new();
         if let Some(previous) = &self.snapshot {
             let selectors: BTreeSet<_> = self
                 .collections
@@ -375,9 +406,11 @@ impl<T: StoreRead> Hydration<T> {
             let read_set = StoreDependencies {
                 records: selectors.iter().copied().collect(),
                 all_blobs: true,
+                capability_proofs: true,
                 ..StoreDependencies::default()
             };
             let changes = snapshot.changes_for(previous, &read_set);
+            changed = !changes.is_empty();
             if changes.contains(StoreChanges::COLLECTION_RECORDS) && !selectors.is_empty() {
                 let views = match snapshot
                     .select_record_view_changes(previous, &selectors)
@@ -391,10 +424,36 @@ impl<T: StoreRead> Hydration<T> {
                     }
                 };
                 for view in views {
-                    for handle in view.to_record().blob_references() {
-                        if self.roots.insert(handle.raw) {
-                            added.push(handle.raw);
+                    for handle in hydration_references(&view.to_record(), coverage) {
+                        if self.roots.insert(handle) {
+                            added.push(handle);
                         }
+                    }
+                    yield_after_turn(&mut turn).await;
+                }
+            }
+            if changes.contains(StoreChanges::CAPABILITY_PROOFS)
+                || changes.contains(StoreChanges::BLOBS)
+            {
+                // What the previous snapshot held back, and on what. Read
+                // from that frozen snapshot, so a reopen, which starts from
+                // empty, needs nothing this process kept.
+                let answered: BTreeSet<CollectionHandle> = self
+                    .collections
+                    .iter_ordered()
+                    .map(|raw| Inline::new(*raw))
+                    .collect();
+                let held_back = previous.index(&answered).map_err(NotAnAppend::Failed)?;
+                for &collection in &answered {
+                    let proof = changes.contains(StoreChanges::CAPABILITY_PROOFS)
+                        && held_back.unadmitted_in(collection) > 0;
+                    let lineage = changes.contains(StoreChanges::BLOBS)
+                        && held_back
+                            .awaited_lineage_in(collection)
+                            .into_iter()
+                            .any(|handle| resident(snapshot, handle.raw));
+                    if proof || lineage {
+                        reconsider.push(collection);
                     }
                     yield_after_turn(&mut turn).await;
                 }
@@ -425,21 +484,36 @@ impl<T: StoreRead> Hydration<T> {
             }
         }
         // Collections not answered for before are read whole: their view in
-        // the previous answer was empty. One indexed read per collection;
-        // COMMIT signatures are checked once, before physical union.
+        // the previous answer was empty. So is a collection whose admission
+        // moved: its records were already read, but some were held back, and
+        // the coverage index keeps which nodes it believes, not which records
+        // it once refused. One indexed read per collection; COMMIT signatures
+        // are checked once, before physical union.
         let fresh = collections.difference(&self.collections);
-        for raw in fresh.iter_ordered() {
-            let selectors =
-                BTreeSet::from([CollectionRecordSelector::Foundations(Inline::new(*raw))]);
+        let whole = fresh
+            .iter_ordered()
+            .map(|raw| Inline::new(*raw))
+            .chain(reconsider);
+        for collection in whole {
+            let selectors = BTreeSet::from([CollectionRecordSelector::Foundations(collection)]);
             let views = snapshot
                 .select_record_views(&selectors)
                 .map_err(NotAnAppend::Failed)?;
             yield_after_turn(&mut turn).await;
             for view in views {
-                // Records are trusted local evidence; foreign signatures were
-                // checked at ingress. WRITE admission does not govern
-                // structural ownership.
-                for handle in view.to_record().blob_references() {
+                for handle in hydration_references(&view.to_record(), coverage) {
+                    if self.roots.insert(handle) {
+                        added.push(handle);
+                    }
+                }
+                yield_after_turn(&mut turn).await;
+            }
+        }
+        // What admission still waits to read: a descriptor or a policy
+        // definition it names. Fetching these is what lets it decide.
+        if changed {
+            for &collection in &lineage {
+                for handle in index.awaited_lineage_in(collection) {
                     if self.roots.insert(handle.raw) {
                         added.push(handle.raw);
                     }
@@ -457,6 +531,28 @@ impl<T: StoreRead> Hydration<T> {
         self.snapshot = Some(snapshot.clone());
         Ok(())
     }
+}
+
+/// The handles one selected foundation contributes to the hydration roots.
+///
+/// Its descriptor always: admission reads it, so it is fetched before
+/// anything can be decided. Its other references only once the store's
+/// coverage believes this exact record ([`Coverage::believes_foundation`]):
+/// per record, per signer and per kind, so another signer's belief in the
+/// same node, or the same signer's belief through the other record kind,
+/// does not carry it. Which records are believed is the coverage index's
+/// decision; this only reads it, so hydration stays a local acquisition
+/// policy that takes admission as an input.
+fn hydration_references(
+    record: &CollectionRecord,
+    coverage: &Coverage,
+) -> impl Iterator<Item = RawHash> {
+    let references: Vec<RawHash> = if coverage.believes_foundation(record) {
+        record.blob_references().map(|handle| handle.raw).collect()
+    } else {
+        vec![record.collection().raw]
+    };
+    references.into_iter()
 }
 
 /// Bytes of pile replayed per [`climb`] step at a daemon's startup. Replay
@@ -595,9 +691,15 @@ impl Reconciler {
     /// Select collection hydration explicitly, independently of READ grants or
     /// Peer activation. This does not activate a collection or publish a WANT.
     ///
-    /// Signature-valid but WRITE-inert COMMITs and DERIVEs contribute direct
-    /// references; a MERGE never replicates and contributes none. Obtaining
-    /// their bytes does not admit their semantic claims. Changing this
+    /// In Shallow, a selected foundation contributes its descriptor, and its
+    /// other direct references only once the store's coverage believes it:
+    /// a WRITE-inert COMMIT or DERIVE costs this side its 224-byte record and
+    /// nothing more until a proof admits its signer, and then the next tick
+    /// fetches its blobs. The blobs admission itself reads (the descriptor,
+    /// a policy definition it names) are fetched so that it can decide.
+    /// This is still local acquisition policy, not admission: it reads the
+    /// store's decision and never makes one, and obtaining bytes admits
+    /// nothing. A MERGE never replicates and contributes none. Changing this
     /// selection forgets only process-local traversal state, never stored
     /// data or demand.
     pub fn with_replication(
@@ -1130,15 +1232,20 @@ mod tests {
         assert!(reconciler.states[&root].first_root_attempt);
     }
 
-    /// Hydration roots are the foundations' direct references: descriptor,
-    /// commit data and metadata, and derive outputs -- never a MERGE's inputs
-    /// or result.
+    /// Hydration roots are a selected foundation's descriptor, and its other
+    /// direct references once the store's coverage believes it: COMMIT data
+    /// and metadata, DERIVE outputs -- never a MERGE's inputs or result.
+    /// Here the COMMIT is admitted (READ and WRITE are open), the MERGE is
+    /// another key's and the DERIVE is written into a root collection, which
+    /// no DERIVE is a foundation of; so only the COMMIT's references are
+    /// roots. This replaces the eager rule, under which the DERIVE's output
+    /// was a root too and no descriptor was consulted.
     #[tokio::test]
-    async fn hydration_roots_are_foundation_references_without_loading_descriptors() {
+    async fn hydration_roots_are_the_descriptor_and_the_references_of_believed_foundations() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let collection = Inline::new([1; 32]);
-        let other = Inline::new([9; 32]);
         let mut store = MemoryRepo::default();
+        let collection = open_collection(&mut store, "foundations");
+        let other = open_collection(&mut store, "other");
         for record in [
             CollectionRecord::Commit(CollectionCommit::sign(
                 &key,
@@ -1148,7 +1255,7 @@ mod tests {
             )),
             CollectionRecord::Merge(
                 CollectionMerge::sign(
-                    &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                    &ed25519_dalek::SigningKey::from_bytes(&[8; 32]),
                     collection,
                     (4..12).map(|byte| Inline::new([byte; 32])),
                     Inline::new([6; 32]),
@@ -1156,7 +1263,7 @@ mod tests {
                 .unwrap(),
             ),
             CollectionRecord::Derive(CollectionDerive::sign(
-                &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                &key,
                 collection,
                 triblespace_core::collection::SourceLocator::of([6; 32]),
                 Inline::new([7; 32]),
@@ -1174,7 +1281,7 @@ mod tests {
         let selected = Hydration::new().advance(&snapshot, &[collection]).await;
         assert_eq!(
             selected.unwrap().roots,
-            [1, 2, 3, 7].map(|byte| [byte; 32]).into_iter().collect(),
+            BTreeSet::from([collection.raw, [2; 32], [3; 32]]),
         );
         let unknown = Hydration::new()
             .advance(&snapshot, &[Inline::new([12; 32])])

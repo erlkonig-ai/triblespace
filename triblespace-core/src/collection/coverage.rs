@@ -388,6 +388,43 @@ impl Coverage {
             .is_some()
     }
 
+    /// Whether this exact foundation record is one this coverage believes.
+    ///
+    /// A foundation of a root collection is a COMMIT and one of a derived
+    /// collection is a DERIVE; the other pairing attests nothing, so its
+    /// signer owning the same node through the believed kind does not carry
+    /// it. A COMMIT is believed when its signer owns its data in a
+    /// collection with no believed leaf (a derived collection's owners come
+    /// only from leaves, a root's only from COMMITs); a DERIVE when its
+    /// signer owns its output and that exact leaf is believed. Admission is
+    /// per signer per collection, so every record of one kind, signer and
+    /// collection is decided alike. A MERGE or an attachment is never a
+    /// foundation: `false`.
+    ///
+    /// This is what a reader that acts per record asks, for example a
+    /// hydration that fetches only the payloads of admitted records.
+    pub fn believes_foundation(&self, record: &CollectionRecord) -> bool {
+        let collection = record.collection();
+        match record {
+            CollectionRecord::Commit(commit) => {
+                self.owned_by(collection, commit.data(), commit.public_key())
+                    && !self.leaves.has_prefix(&collection.raw)
+            }
+            CollectionRecord::Derive(derive) => {
+                self.owned_by(collection, derive.output(), derive.public_key())
+                    && self
+                        .leaves
+                        .get(&triple(
+                            collection.raw,
+                            derive.input().raw(),
+                            derive.output().raw,
+                        ))
+                        .is_some()
+            }
+            CollectionRecord::Merge(_) | CollectionRecord::Attach(_) => false,
+        }
+    }
+
     /// Whether a believed leaf of `collection` maps the source foundation
     /// with this locator.
     pub fn has_leaf(&self, collection: CollectionHandle, locator: SourceLocator) -> bool {
@@ -1124,6 +1161,27 @@ impl CoverageIndex {
     /// replicated yet and may simply arrive.
     pub fn awaiting_lineage_in(&self, collection: CollectionHandle) -> usize {
         parked_in(&self.awaiting_lineage, collection).count()
+    }
+
+    /// The blobs `collection`'s parked attestations wait on: its descriptor
+    /// or a policy definition that descriptor names, by handle.
+    ///
+    /// These are the reads admission needs before it can decide a record of
+    /// the collection, so a reader that fetches by admission fetches these
+    /// first. Only the outer keys whose held entries belong to `collection`
+    /// are returned; [`Self::awaiting_lineage_in`] still counts the waiting
+    /// attestations themselves. A scan of the backlog, like every
+    /// per-collection question here.
+    pub fn awaited_lineage_in(&self, collection: CollectionHandle) -> BTreeSet<CollectionHandle> {
+        self.awaiting_lineage
+            .iter_ordered()
+            .filter(|key| {
+                self.awaiting_lineage.get(*key).is_some_and(|held| {
+                    held_keys(held).any(|entry| parked_collection(&entry) == collection)
+                })
+            })
+            .map(|key| Inline::new(*key))
+            .collect()
     }
 
     /// Number waiting specifically on a descriptor or definition blob.
