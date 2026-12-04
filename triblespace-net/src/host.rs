@@ -491,6 +491,12 @@ impl<R> StoreSnapshot<R> {
         self.local
     }
 
+    /// The key handle of this pile's v5 configuration authority. It is this
+    /// node too, under its Ed25519 key, so it is never a candidate to dial.
+    pub(crate) fn authority_handle(&self) -> PeerId {
+        crate::peer_keys::ed25519_handle(&self.authority)
+    }
+
     /// Whether this side replicates the collection in full.
     pub(crate) fn full(&self, collection: CollectionHandle) -> bool {
         self.full.get(&collection.raw).is_some()

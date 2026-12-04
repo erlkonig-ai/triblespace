@@ -63,8 +63,10 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use rand::seq::SliceRandom as _;
 use triblespace_core::capability::{CapabilityHandle, CapabilityProof, QuorumOutcome};
-use triblespace_core::collection::CollectionHandle;
+use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::collection::{CollectionHandle, successor};
 use triblespace_core::repo::BlobStoreGet;
+use triblespace_core::trible::TribleSet;
 
 use crate::channel::NetEventBatch;
 use crate::clock::Mono;
@@ -282,17 +284,29 @@ fn wanted(
 /// WRITE C under v5 record evidence. Both are v5 Ed25519 keys, and each is
 /// a candidate by its key handle ([`crate::peer_keys::ed25519_handle`]): the
 /// key bytes are never dialled. READ is the peer decision ([`admits`]).
-/// `local` (a handle) is left out. Blobs are read from `reader`.
+/// `local` (a handle) is left out, and so is `authority`, the handle of this
+/// node's own v5 Ed25519 configuration key: a v5 policy naming this pile's
+/// owner would otherwise make the node a candidate of its own. Blobs are read
+/// from `reader`.
 ///
 /// Until v6 keyed records are stored, every record-derived candidate is an
 /// Ed25519 key handle, which the ML-DSA-44-only sync transport refuses: such
 /// candidates rank and are dialled, and fail authentication.
+///
+/// C's descriptor adds the roots of its ML-DSA-44 quorum bindings
+/// (`successor::ml_dsa_44_quorum_roots`) to the first two tiers, beside the
+/// participants: they are descriptor-derived, not learned from records, and
+/// are dialable handles under `/38`. Being listed admits nobody: a root is
+/// dialled, the transport authenticates it, and only a `Met` from [`admits`]
+/// on C and the action lets anything sync. A descriptor that is not readable
+/// here adds no roots.
 pub(crate) fn candidate_order(
     collection: &CollectionSnapshot,
     reader: &impl BlobStoreGet,
     grants: &crate::grants::GrantIndex,
     providers: &[PeerId],
     local: PeerId,
+    authority: PeerId,
     salt: &[u8; 32],
 ) -> Vec<PeerId> {
     let evidence = collection.repair().authorization_evidence();
@@ -317,10 +331,17 @@ pub(crate) fn candidate_order(
         .grants(collection.repair().collection())
         .map(|grants| grants.participants.iter_ordered().copied().collect::<Vec<_>>())
         .unwrap_or_default();
+    // Descriptor-derived ML-DSA-44 roots, kept apart from record-learned
+    // candidates until here; only their rank is shared.
+    let roots = reader
+        .get::<TribleSet, SimpleArchive>(collection.repair().collection())
+        .map(|descriptor| successor::ml_dsa_44_quorum_roots(&descriptor))
+        .unwrap_or_default();
     let keys = participants
         .into_iter()
         .chain(signers.map(|key| crate::peer_keys::ed25519_handle(&key)))
-        .filter(|key| *key != local)
+        .chain(roots.into_iter().map(|root| root.raw))
+        .filter(|key| *key != local && *key != authority)
         .collect::<BTreeSet<_>>();
     let rank = |key: &PeerId| {
         let mut hasher = blake3::Hasher::new();
@@ -337,7 +358,9 @@ pub(crate) fn candidate_order(
         .chain(
             providers
                 .iter()
-                .filter(|provider| **provider != local && !keys.contains(*provider))
+                .filter(|provider| {
+                    **provider != local && **provider != authority && !keys.contains(*provider)
+                })
                 .map(|provider| ((3, rank(provider)), *provider)),
         )
         .collect::<Vec<_>>();
@@ -1343,6 +1366,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                 grants,
                 &mesh.providers,
                 self.local,
+                snapshot.authority_handle(),
                 &rand::random(),
             );
             if reserved {
@@ -1625,6 +1649,26 @@ mod tests {
 
         fn hold_named(&mut self, name: &str, policy: CollectionPolicy) -> CollectionHandle {
             let collection = self.store.collection(name, policy).unwrap().handle();
+            self.active.insert(&PatchEntry::new(&collection.raw));
+            collection
+        }
+
+        /// Hold and activate the collection `policy` names, its descriptor
+        /// also carrying `bindings` (ML-DSA-44 quorums, [`root_bindings`]).
+        fn hold_rooted(
+            &mut self,
+            name: &str,
+            policy: CollectionPolicy,
+            bindings: triblespace_core::trible::Fragment,
+        ) -> CollectionHandle {
+            let descriptor = triblespace_core::collection::descriptor::named_with_policies::<
+                SimpleArchive,
+            >(name, policy.fragment() + bindings);
+            let collection = self
+                .store
+                .register_collection::<SimpleArchive>(descriptor)
+                .unwrap()
+                .handle();
             self.active.insert(&PatchEntry::new(&collection.raw));
             collection
         }
@@ -2209,6 +2253,7 @@ mod tests {
                 snapshot.grants(),
                 &[provider],
                 node.id(),
+                handle(&node.key),
                 &salt,
             );
             assert_eq!(order.len(), 4);
@@ -2293,6 +2338,7 @@ mod tests {
             snapshot.grants(),
             &[],
             node.id(),
+            handle(&node.key),
             &[0; 32],
         )
         .into_iter()
@@ -2418,22 +2464,116 @@ mod tests {
         assert_eq!(asked(&node), MAX_ASKED, "the five regular neighbours stay");
     }
 
-    /// An owner that selects C, with READ grants to `grantees`.
+    /// Descriptor-derived candidates: the roots of C's linked ML-DSA-44 quorum
+    /// bindings are candidates by their key handles; a binding written into
+    /// the descriptor blob but not linked to C is none. Listing admits nobody:
+    /// the linked root ranks in the READ tier only once its key is
+    /// authenticated and its one share meets READ, and the WRITE root, whose
+    /// binding grants no READ, ranks after it.
+    #[test]
+    fn descriptor_roots_are_candidates_only_when_linked() {
+        use triblespace_core::collection::descriptor::named_with_policies;
+        let mut node = Node::new(60);
+        let (reader, writer, loose) = (key(61), key(62), key(63));
+        let owner = AdmissionPolicy::direct(node.key.verifying_key());
+        let policy = CollectionPolicy::new(owner.clone(), owner);
+        let descriptor = named_with_policies::<SimpleArchive>(
+            "roots",
+            policy.fragment() + root_bindings(&[&reader], &[&writer]),
+        ) + root_bindings(&[&loose], &[]).facts().clone();
+        let collection = node
+            .pile
+            .store
+            .register_collection::<SimpleArchive>(descriptor)
+            .unwrap()
+            .handle();
+        node.pile.active.insert(&PatchEntry::new(&collection.raw));
+        node.select(collection, true);
+        let snapshot = node.peerings.snapshot.clone().unwrap();
+        let local = snapshot.selected(collection).unwrap();
+        let order = |snapshot: &StoreSnapshot<MemoryRepoSnapshot>| {
+            candidate_order(
+                &local,
+                snapshot.store(),
+                snapshot.grants(),
+                &[],
+                node.id(),
+                handle(&node.key),
+                &[7; 32],
+            )
+        };
+        let (reader_id, writer_id) = (pq_key(&reader).get_handle().raw, pq_key(&writer).get_handle().raw);
+        let found = order(&snapshot);
+        assert_eq!(
+            found.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([reader_id, writer_id]),
+            "linked roots only, never the unlinked binding's"
+        );
+        assert!(!found.contains(&pq_key(&loose).get_handle().raw));
+        assert!(!found.contains(&handle(&reader)), "never an Ed25519 handle");
+        // Authenticated, the reader's own share meets READ and ranks first.
+        assert_eq!(pq_id(&reader), reader_id);
+        assert_eq!(pq_id(&writer), writer_id);
+        assert_eq!(order(&snapshot), [reader_id, writer_id]);
+        assert!(matches!(admits(&local, snapshot.store(), writer_id, false), QuorumOutcome::Unmet));
+        assert!(matches!(admits(&local, snapshot.store(), writer_id, true), QuorumOutcome::Met));
+    }
+
+    /// An owner that selects C, which `grantees` may READ: each is an
+    /// ML-DSA-44 root of a one-share READ binding on C's descriptor, so each
+    /// is a descriptor-derived candidate and admitted as itself. (Under v5
+    /// these were READ grants; `/38` admission reads no v5 proof, and the v6
+    /// proof forest is not stored yet.) No grantees, no binding.
     fn owner(grantees: std::ops::Range<u8>) -> (Node, CollectionHandle) {
         let mut node = Node::new(80);
         let owner = AdmissionPolicy::direct(node.key.verifying_key());
-        let collection = node.hold(CollectionPolicy::new(owner.clone(), owner));
-        for byte in grantees {
-            let proof = grant(&node.key, &key(byte), read_capability(), collection);
-            node.learn(proof);
-        }
+        let readers = grantees.map(key).collect::<Vec<_>>();
+        let readers = readers.iter().collect::<Vec<_>>();
+        let collection = node.pile.hold_rooted(
+            "peering",
+            CollectionPolicy::new(owner.clone(), owner),
+            root_bindings(&readers, &[]),
+        );
         node.select(collection, true);
         (node, collection)
     }
 
-    /// Open a connection to the key of `byte`.
+    /// The `/38` peer id of a seeded node: the handle of its ML-DSA-44 key,
+    /// noted as its connection's authentication would note it.
+    fn pq_id(key: &SigningKey) -> PeerId {
+        crate::identity::authenticate_seeded(key)
+    }
+
+    /// The ML-DSA-44 key blob a seeded node presents.
+    fn pq_key(key: &SigningKey) -> Blob<triblespace_core::signing::SigningPublicKey> {
+        triblespace_core::signing::Signer::ml_dsa_44_from_seed(&key.to_bytes())
+            .unwrap()
+            .public_key()
+    }
+
+    /// One-share READ and WRITE quorum bindings whose roots are the seeded
+    /// nodes' ML-DSA-44 keys; an empty side has no binding.
+    fn root_bindings(
+        readers: &[&SigningKey],
+        writers: &[&SigningKey],
+    ) -> triblespace_core::trible::Fragment {
+        use triblespace_core::collection::ACTION_WRITE;
+        use triblespace_core::collection::successor::quorum_binding;
+        let mut bindings = triblespace_core::trible::Fragment::default();
+        // The capability definitions core's READ and WRITE policies bind.
+        let read = entity! { capability_action: ACTION_READ };
+        let write = entity! { capability_action: ACTION_WRITE };
+        for (keys, definition) in [(readers, read), (writers, write)] {
+            if !keys.is_empty() {
+                bindings += quorum_binding(definition, keys.iter().map(|k| pq_key(k)), 1).unwrap();
+            }
+        }
+        bindings
+    }
+
+    /// Open a connection to the seeded node of `byte`, by its `/38` id.
     fn open(node: &mut Node, id: u64, byte: u8) -> (Link, Receiver<Frame>) {
-        let (link, frames) = Link::detached(id, handle(&key(byte)));
+        let (link, frames) = Link::detached(id, pq_id(&key(byte)));
         node.peerings.event(ReconEvent::Opened(link.clone()));
         (link, frames)
     }
