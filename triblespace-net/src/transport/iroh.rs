@@ -511,6 +511,27 @@ mod tests {
             .unwrap()
     }
 
+    /// No relay given: relays are off, not n0's.
+    #[test]
+    fn no_relay_given_means_relays_disabled() {
+        assert!(matches!(relay_mode(&[]), iroh::RelayMode::Disabled));
+    }
+
+    /// Relays given: exactly those, nothing of n0's map.
+    #[test]
+    fn the_given_relays_and_only_those() {
+        let ours: Vec<iroh::RelayUrl> = ["https://relay-a.example.org", "https://relay-b.example.org"]
+            .iter()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        let iroh::RelayMode::Custom(map) = relay_mode(&ours) else {
+            panic!("given relays are a custom map");
+        };
+        let mut urls = map.urls::<Vec<_>>();
+        urls.sort();
+        assert_eq!(urls, ours);
+    }
+
     /// A dial by key goes where the transport learned the key listens: the
     /// addresses a daemon recorded in its pile, or a test's loopback socket.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

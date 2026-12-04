@@ -1456,6 +1456,66 @@ mod tests {
     }
 
     #[test]
+    fn sync_takes_relays_and_a_directory() {
+        let super::Command::Sync {
+            relay, directory, ..
+        } = super::Command::try_parse_from([
+            "net",
+            "sync",
+            "pile",
+            "--relay",
+            "https://relay-a.example.org",
+            "--relay",
+            "https://relay-b.example.org",
+            "--directory",
+            "https://relay-a.example.org/statements",
+        ])
+        .unwrap()
+        else {
+            panic!("sync");
+        };
+        let relay: Vec<String> = relay.iter().map(|u| u.to_string()).collect();
+        assert_eq!(
+            relay,
+            ["https://relay-a.example.org/", "https://relay-b.example.org/"]
+        );
+        assert_eq!(
+            directory.map(|u| u.to_string()),
+            Some("https://relay-a.example.org/statements".to_string())
+        );
+    }
+
+    #[test]
+    fn sync_without_flags_has_no_relays_and_no_directory() {
+        let super::Command::Sync {
+            relay, directory, ..
+        } = super::Command::try_parse_from(["net", "sync", "pile"]).unwrap()
+        else {
+            panic!("sync");
+        };
+        let config = super::sync_peer_config(None, None, relay, directory);
+        assert!(config.relays.is_empty(), "no relay unless one is given");
+        assert!(config.handle_directory.is_none(), "no directory unless one is given");
+    }
+
+    #[test]
+    fn sync_publishes_to_the_directory_it_is_given() {
+        let relay: iroh_base::RelayUrl = "https://relay-a.example.org".parse().unwrap();
+        let directory: url::Url = "https://relay-a.example.org/statements".parse().unwrap();
+        let config =
+            super::sync_peer_config(None, None, vec![relay.clone()], Some(directory.clone()));
+        assert_eq!(config.relays, vec![relay]);
+        assert_eq!(
+            config.handle_directory,
+            Some(triblespace_net::host::HandleDirectoryConfig {
+                url: directory,
+                publish: true,
+            }),
+            "the daemon publishes its own statement"
+        );
+    }
+
+    #[test]
     fn sync_takes_its_collections_from_the_selection_alone() {
         assert!(
             super::Command::try_parse_from(["net", "sync", "pile", "--collection", "00"]).is_err()
