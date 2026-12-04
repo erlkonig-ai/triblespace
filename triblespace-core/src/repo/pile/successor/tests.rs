@@ -3,12 +3,13 @@ use crate::blob::{Blob, IntoBlob};
 use crate::capability::{capability_action, QuorumOutcome};
 use crate::collection::successor::{decide_write, quorum_binding};
 use crate::collection::{
-    descriptor, private_policy, write_capability, CollectionStoreExt, ACTION_WRITE,
+    descriptor, private_policy, write_capability, CollectionRecordSelector, CollectionSnapshotExt,
+    CollectionStoreExt, ACTION_WRITE,
 };
 use crate::inline::encodings::hash::Handle;
 use crate::metadata;
 use crate::prelude::{entity, TribleSet};
-use crate::repo::BlobStoreGet;
+use crate::repo::{BlobStoreGet, StoreChanges, StoreDependencies, StoreSnapshot};
 use ed25519_dalek::SigningKey;
 
 #[test]
@@ -44,14 +45,16 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
     let fragment = entity! {
         metadata::name: "authored fact",
     };
-    let data: Blob<SimpleArchive> = fragment.facts().clone().to_blob();
+    let expected = fragment.facts().clone();
+    let data: Blob<SimpleArchive> = expected.clone().to_blob();
     pile.commit(legacy, &legacy_key, fragment.clone()).unwrap();
 
     let before = pile.snapshot().unwrap();
     let fingerprint = pile
-        .commit_keyed(successor, &author, fragment)
+        .commit_keyed(successor, &author, fragment.clone())
         .unwrap()
         .fingerprint();
+    let foreign_commit = pile.commit_keyed(other, &author, fragment).unwrap();
     let (first, signature) = KeyedCapabilityProof::new(
         successor.handle().into(),
         &first_root,
@@ -72,6 +75,14 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
     .unwrap();
     pile.put::<SigningSignature, _>(signature).unwrap();
     pile.insert_keyed_proof(&foreign).unwrap();
+    let (second, signature) = KeyedCapabilityProof::new(
+        successor.handle().into(),
+        &second_root,
+        write_capability(),
+        author_key,
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
     drop((first, foreign));
     pile.close().unwrap();
 
@@ -90,7 +101,10 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
         IntoBlob::<SimpleArchive>::to_blob(facts).get_handle(),
         data.get_handle()
     );
-    assert!(reopened.keyed_commits(other.handle()).unwrap().is_empty());
+    assert_eq!(
+        reopened.keyed_commits(other.handle()).unwrap(),
+        [foreign_commit]
+    );
     let proofs = reopened.keyed_proofs(successor.handle().into()).unwrap();
     assert_eq!(
         proofs
@@ -116,23 +130,57 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
         QuorumOutcome::Unmet
     );
     assert_eq!(legacy.admitted(&reopened).unwrap().len(), 1);
+    let legacy_view: TribleSet = reopened.collection(legacy).unwrap().view().unwrap();
+    assert_eq!(legacy_view, expected);
+    let denied = reopened.collection(successor).unwrap();
+    assert!(denied.view::<TribleSet>().unwrap().is_empty());
+    // The second root's foreign-resource proof cannot complete the first
+    // collection's quorum. The foreign collection has one share of its own.
+    assert!(reopened
+        .collection(other)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap()
+        .is_empty());
     assert!(before.keyed_commits(successor.handle()).unwrap().is_empty());
     assert!(before
         .keyed_proofs(successor.handle().into())
         .unwrap()
         .is_empty());
 
-    let (second, signature) = KeyedCapabilityProof::new(
-        successor.handle().into(),
-        &second_root,
-        write_capability(),
-        author_key,
-    )
-    .unwrap();
-    pile.put::<SigningSignature, _>(signature).unwrap();
     pile.insert_keyed_proof(&second).unwrap();
-    drop(second);
-    drop((commits, proofs, with_foreign, reopened, before));
+    let after_proof = pile.snapshot().unwrap();
+    assert_eq!(
+        after_proof.changes_since(&reopened),
+        StoreChanges::CAPABILITY_PROOFS
+    );
+    let mut scoped = StoreDependencies::default();
+    scoped
+        .records
+        .insert(CollectionRecordSelector::Collection(successor.handle()));
+    assert_eq!(
+        after_proof.changes_for(&reopened, &scoped),
+        StoreChanges::CAPABILITY_PROOFS
+    );
+    assert!(!denied.is_current(&after_proof));
+    let activated: TribleSet = after_proof.collection(successor).unwrap().view().unwrap();
+    assert_eq!(activated, expected);
+    assert!(denied.view::<TribleSet>().unwrap().is_empty());
+    assert!(reopened
+        .collection(successor)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap()
+        .is_empty());
+    drop((
+        commits,
+        proofs,
+        with_foreign,
+        after_proof,
+        denied,
+        reopened,
+        before,
+    ));
     pile.close().unwrap();
 
     let mut pile = super::super::Pile::open(&path).unwrap();
@@ -151,6 +199,14 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
         decide_write(&reopened, other.handle(), commit, &proofs),
         QuorumOutcome::Unmet
     );
+    let recovered: TribleSet = reopened.collection(successor).unwrap().view().unwrap();
+    assert_eq!(recovered, expected);
+    assert!(reopened
+        .collection(other)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap()
+        .is_empty());
     drop(reopened);
     pile.close().unwrap();
 }

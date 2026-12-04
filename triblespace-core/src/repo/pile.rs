@@ -49,7 +49,6 @@ use crate::blob::Blob;
 use crate::blob::BlobEncoding;
 use crate::blob::IntoBlob;
 use crate::blob::TryFromBlob;
-use crate::capability::keyed::KEYED_CAPABILITY_PROOF_MAGIC;
 use crate::capability::{
     CapabilityProof, CapabilityProofId, CAPABILITY_PROOF_EDGE_LEN, CAPABILITY_PROOF_HEADER_LEN,
     CAPABILITY_PROOF_MAGIC, MAX_CAPABILITY_PROOF_STEPS,
@@ -3049,11 +3048,10 @@ pub struct PileFile {
     opaque_records: usize,
     /// Byte ranges `(offset, len)` of every opaque frame in the applied prefix,
     /// in file order. A retained rewrite copies them by their own length and
-    /// keeps whatever resident blob they may name. Explicit keyed readers
-    /// inspect their kinds from these same offsets in an immutable snapshot.
+    /// keeps whatever resident blob they may name.
     opaque_frames: Arc<Vec<(usize, usize)>>,
-    /// Number of distinct v6 AUTH frames in this append-only lineage.
-    keyed_proof_frames: usize,
+    /// Successor claims and proofs selected by exact collection or resource.
+    keyed_frames: successor::KeyedFrameIndex,
     /// Byte ranges `(offset, len)` of every retired capability-proof frame in
     /// the applied prefix, in file order. Inert to replay, but capability
     /// records, so a retained rewrite copies them exactly too. Shared with
@@ -3104,8 +3102,7 @@ pub struct PileFileSnapshot {
     mmap: Arc<MmapRaw>,
     covered_len: usize,
     opaque_records: usize,
-    opaque_frames: Arc<Vec<(usize, usize)>>,
-    keyed_proof_frames: usize,
+    keyed_frames: successor::KeyedFrameIndex,
     /// Physical occurrences keyed by `hash || offset_be`.
     ///
     /// Projecting this relation at its 32-byte segment boundary is the
@@ -3145,8 +3142,7 @@ impl PileFileSnapshot {
         mmap: Arc<MmapRaw>,
         covered_len: usize,
         opaque_records: usize,
-        opaque_frames: Arc<Vec<(usize, usize)>>,
-        keyed_proof_frames: usize,
+        keyed_frames: successor::KeyedFrameIndex,
         blobs: PileBlobIndex,
         collection_records: CollectionRecordIndex,
         legacy_collection_headers: LegacyCollectionHeaderIndex,
@@ -3160,8 +3156,7 @@ impl PileFileSnapshot {
             mmap,
             covered_len,
             opaque_records,
-            opaque_frames,
-            keyed_proof_frames,
+            keyed_frames,
             blobs,
             collection_records,
             legacy_collection_headers,
@@ -3502,11 +3497,12 @@ impl super::StoreSnapshot for PileFileSnapshot {
         }
         if !Arc::ptr_eq(&self.record_origin, &previous.record_origin)
             || previous.collection_records != self.collection_records
+            || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
         {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
         }
         if previous.capability_proofs != self.capability_proofs
-            || self.keyed_proofs_changed_since(previous)
+            || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Proof)
         {
             changes = changes.union(super::StoreChanges::CAPABILITY_PROOFS);
         }
@@ -3528,12 +3524,18 @@ impl super::StoreSnapshot for PileFileSnapshot {
             !self
                 .collection_records
                 .shares_root(&previous.collection_records)
+                || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
         } else {
-            dependencies.records.iter().any(|selector| {
-                !self
+            let mut native_changed = false;
+            for selector in dependencies.records.iter() {
+                native_changed |= !self
                     .collection_records
-                    .shares_selected(&previous.collection_records, &selector)
-            })
+                    .shares_selected(&previous.collection_records, &selector);
+                if let CollectionRecordSelector::Collection(collection) = selector {
+                    changes = changes.union(self.keyed_coverage_changes(previous, collection));
+                }
+            }
+            native_changed
         };
         if records_changed {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
@@ -3551,20 +3553,14 @@ impl super::StoreSnapshot for PileFileSnapshot {
             changes = changes.union(super::StoreChanges::BLOBS);
         }
         if dependencies.capability_proofs
-            && (!self.capability_proofs.shares_root(&previous.capability_proofs)
-                || self.keyed_proofs_changed_since(previous))
+            && (!self
+                .capability_proofs
+                .shares_root(&previous.capability_proofs)
+                || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Proof))
         {
             changes = changes.union(super::StoreChanges::CAPABILITY_PROOFS);
         }
         changes
-    }
-}
-
-impl PileFileSnapshot {
-    fn keyed_proofs_changed_since(&self, previous: &Self) -> bool {
-        self.keyed_proof_frames != previous.keyed_proof_frames
-            || (self.keyed_proof_frames != 0
-                && !Arc::ptr_eq(&self.record_origin, &previous.record_origin))
     }
 }
 
@@ -4069,7 +4065,7 @@ impl PileFile {
             retired_equations: CollectionOccurrenceIndex::new(),
             opaque_records: 0,
             opaque_frames: Arc::new(Vec::new()),
-            keyed_proof_frames: 0,
+            keyed_frames: PATCH::new(),
             retired_proof_frames: Arc::new(Vec::new()),
             exact_frame_digests: PATCH::<32, IdentitySchema>::new(),
             wants: PATCH::<WANT_REQUEST_BYTES_LEN, IdentitySchema>::new(),
@@ -4160,8 +4156,7 @@ impl PileFile {
             self.mmap.clone(),
             self.applied_length,
             self.opaque_records,
-            self.opaque_frames.clone(),
-            self.keyed_proof_frames,
+            self.keyed_frames.clone(),
             self.blobs.clone(),
             self.collection_records.clone(),
             self.legacy_collection_headers.clone(),
@@ -4377,12 +4372,15 @@ impl PileFile {
                 let frame_len = next_applied_length - start_offset;
                 Arc::make_mut(&mut self.opaque_frames).push((start_offset, frame_len));
                 let digest = blake3::hash(&slice[..frame_len]);
-                if matches!(kind, OpaqueKind::Described(KEYED_CAPABILITY_PROOF_MAGIC))
-                    && self.exact_frame_digests.get(digest.as_bytes()).is_none()
-                {
-                    self.keyed_proof_frames += 1;
-                }
-                self.exact_frame_digests.insert(&Entry::new(digest.as_bytes()));
+                successor::index_keyed_frame(
+                    &mut self.keyed_frames,
+                    kind,
+                    &digest,
+                    &slice[..frame_len],
+                    start_offset,
+                );
+                self.exact_frame_digests
+                    .insert(&Entry::new(digest.as_bytes()));
                 Applied::Opaque
             }
         };
@@ -4626,6 +4624,7 @@ impl PileFile {
             std::ptr::drop_in_place(&mut this.legacy_collection_headers);
             std::ptr::drop_in_place(&mut this.retired_equations);
             std::ptr::drop_in_place(&mut this.opaque_frames);
+            std::ptr::drop_in_place(&mut this.keyed_frames);
             std::ptr::drop_in_place(&mut this.retired_proof_frames);
             std::ptr::drop_in_place(&mut this.exact_frame_digests);
             std::ptr::drop_in_place(&mut this.wants);
@@ -5063,6 +5062,17 @@ impl PileFile {
 }
 
 impl crate::collection::covered::RecordDelta for PileFileSnapshot {
+    fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+        PileFileSnapshot::keyed_replay_collections(self, before)
+    }
+
+    fn keyed_replay_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedReplayEvidence, ReadError> {
+        PileFileSnapshot::keyed_replay_evidence(self, collection)
+    }
+
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         // Offsets are comparable only within the same append-only source.
         // Independent observations offer the current bag to this idempotent

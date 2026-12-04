@@ -1,7 +1,5 @@
-//! Explicit keyed publication and inspection while the ordinary lattice still
-//! consumes the historical COMMIT and AUTH kinds. Both keyed kinds use the
-//! native envelope and its conservative opaque-frame retention during this
-//! transition.
+//! Keyed publication and indexed replay. Both keyed kinds use the native
+//! envelope and retain its conservative opaque-frame rewrite semantics.
 
 use super::{
     envelope_blocks_for_prefixed_payload, mapped_frame, CollectionInsertError, InsertError,
@@ -15,10 +13,62 @@ use crate::capability::keyed::{
 use crate::capability::CapabilityResource;
 use crate::collection::records::{KEYED_COMMIT_BYTES_LEN, KIND_COLLECTION_KEYED_COMMIT};
 use crate::collection::{Collection, CollectionHandle, KeyedCommit, PreparedCollectionCommit};
-use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource};
+use crate::inline::Inline;
+use crate::patch::{Entry, PATCH};
+use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource, StoreChanges};
 use crate::signing::{Signer, SigningFailed, SigningPublicKey, SigningSignature};
 use crate::trible::Fragment;
 use std::collections::BTreeMap;
+
+crate::key_segmentation!(Segments, 65, [1, 32, 32]);
+crate::key_schema!(FrameSchema, Segments, 65, [0, 1, 2]);
+
+/// Exact frame identity below the kind and resource. Values locate immutable
+/// frame bytes in the same mapping as the opaque retention log.
+pub(super) type KeyedFrameIndex = PATCH<65, FrameSchema, (usize, usize)>;
+
+#[derive(Clone, Copy)]
+pub(super) enum KeyedFrameKind {
+    Commit,
+    Proof,
+}
+
+impl KeyedFrameKind {
+    fn prefix(self, resource: &[u8; 32]) -> [u8; 33] {
+        let mut prefix = [0; 33];
+        prefix[0] = self as u8;
+        prefix[1..].copy_from_slice(resource);
+        prefix
+    }
+
+    fn key(self, resource: &[u8; 32], digest: &[u8; 32]) -> [u8; 65] {
+        let mut key = [0; 65];
+        key[..33].copy_from_slice(&self.prefix(resource));
+        key[33..].copy_from_slice(digest);
+        key
+    }
+}
+
+pub(super) fn index_keyed_frame(
+    index: &mut KeyedFrameIndex,
+    kind: super::OpaqueKind,
+    digest: &blake3::Hash,
+    frame: &[u8],
+    offset: usize,
+) {
+    let kind = match kind {
+        super::OpaqueKind::Described(KIND_COLLECTION_KEYED_COMMIT) => KeyedFrameKind::Commit,
+        super::OpaqueKind::Described(KEYED_CAPABILITY_PROOF_MAGIC) => KeyedFrameKind::Proof,
+        _ => return,
+    };
+    let resource = frame[FRAME_BODY_OFFSET..FRAME_BODY_OFFSET + 32]
+        .try_into()
+        .expect("an envelope block holds the resource field");
+    index.insert(&Entry::with_value(
+        &kind.key(resource, digest.as_bytes()),
+        (offset, frame.len()),
+    ));
+}
 
 /// Failure to stage or append an explicitly keyed pile record.
 #[derive(Debug)]
@@ -114,38 +164,39 @@ impl PileFileSnapshot {
     /// evidence to pass to admission, where signatures and authority are
     /// checked against the same snapshot.
     ///
-    /// This scratch interface walks the snapshot's opaque frame offsets on
-    /// each call, decoding bodies only for the requested resource.
+    /// Replay indexes the frame locations by resource.
     pub fn keyed_proofs(
         &self,
         resource: CapabilityResource,
     ) -> Result<Vec<KeyedCapabilityProof>, ReadError> {
         let mut proofs = BTreeMap::new(); // This read only, keyed by exact proof identity.
-        for (offset, body) in
-            self.successor_bodies(&KEYED_CAPABILITY_PROOF_MAGIC, resource.as_bytes())
-        {
-            let corrupt = || ReadError::CorruptPile {
-                valid_length: offset,
-            };
-            let proof = KeyedCapabilityProof::from_padded_bytes(body).map_err(|_| corrupt())?;
-            if !has_minimal_span(body, proof.as_bytes().len()) {
-                return Err(corrupt());
-            }
-            proofs.insert(proof.id().raw, proof);
-        }
+        self.visit_keyed_bodies(
+            KeyedFrameKind::Proof,
+            resource.as_bytes(),
+            |offset, body| {
+                let corrupt = || ReadError::CorruptPile {
+                    valid_length: offset,
+                };
+                let proof = KeyedCapabilityProof::from_padded_bytes(body).map_err(|_| corrupt())?;
+                if !has_minimal_span(body, proof.as_bytes().len()) {
+                    return Err(corrupt());
+                }
+                proofs.insert(proof.id().raw, proof);
+                Ok(())
+            },
+        )?;
         Ok(proofs.into_values().collect())
     }
 
     /// Read distinct keyed COMMIT claims for this exact collection in
     /// fingerprint order. Membership still requires a positive WRITE decision.
-    /// Like [`Self::keyed_proofs`], this walks the opaque frame offsets.
+    /// Replay indexes the frame locations by collection.
     pub fn keyed_commits(
         &self,
         collection: CollectionHandle,
     ) -> Result<Vec<KeyedCommit>, ReadError> {
         let mut commits = BTreeMap::new(); // This read only, keyed by exact fingerprint.
-        for (offset, body) in self.successor_bodies(&KIND_COLLECTION_KEYED_COMMIT, &collection.raw)
-        {
+        self.visit_keyed_bodies(KeyedFrameKind::Commit, &collection.raw, |offset, body| {
             let corrupt = || ReadError::CorruptPile {
                 valid_length: offset,
             };
@@ -159,26 +210,100 @@ impl PileFileSnapshot {
             let commit = KeyedCommit::from_bytes_trusted(record.try_into().expect("fixed size"))
                 .map_err(|_| corrupt())?;
             commits.insert(commit.fingerprint().raw(), commit);
-        }
+            Ok(())
+        })?;
         Ok(commits.into_values().collect())
     }
 
-    fn successor_bodies<'a>(
-        &'a self,
-        kind: &'a [u8; 32],
-        resource: &'a [u8; 32],
-    ) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
-        self.opaque_frames.iter().filter_map(move |&(offset, len)| {
-            let frame = mapped_frame(self, offset, len);
-            if frame.starts_with(&FRAME_MAGIC)
-                && frame.get(FRAME_KIND_OFFSET..FRAME_BODY_OFFSET) == Some(kind)
-                && frame.get(FRAME_BODY_OFFSET..FRAME_BODY_OFFSET + resource.len())
-                    == Some(resource)
-            {
-                return Some((offset, &frame[FRAME_KIND_OFFSET..]));
+    fn visit_keyed_bodies(
+        &self,
+        kind: KeyedFrameKind,
+        resource: &[u8; 32],
+        mut visit: impl FnMut(usize, &[u8]) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let prefix = kind.prefix(resource);
+        let mut result = Ok(());
+        self.keyed_frames.infixes(&prefix, |digest: &[u8; 32]| {
+            if result.is_ok() {
+                let &(offset, len) = self
+                    .keyed_frames
+                    .get(&kind.key(resource, digest))
+                    .expect("the index located this exact frame");
+                result = visit(
+                    offset,
+                    &mapped_frame(self, offset, len)[FRAME_KIND_OFFSET..],
+                );
             }
-            None
-        })
+        });
+        result
+    }
+
+    pub(super) fn keyed_kind_changed(&self, before: &Self, kind: KeyedFrameKind) -> bool {
+        !self
+            .keyed_frames
+            .shares_prefix(&before.keyed_frames, &[kind as u8])
+    }
+
+    pub(super) fn keyed_coverage_changes(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> StoreChanges {
+        let commit = KeyedFrameKind::Commit.prefix(&collection.raw);
+        let mut changes = StoreChanges::NONE;
+        if !self
+            .keyed_frames
+            .shares_prefix(&before.keyed_frames, &commit)
+        {
+            changes = changes.union(StoreChanges::COLLECTION_RECORDS);
+        }
+        if self.keyed_frames.has_prefix(&commit) {
+            if !self.blobs.shares_root(&before.blobs) {
+                changes = changes.union(StoreChanges::BLOBS);
+            }
+            if !self.keyed_frames.shares_prefix(
+                &before.keyed_frames,
+                &KeyedFrameKind::Proof.prefix(&collection.raw),
+            ) {
+                changes = changes.union(StoreChanges::CAPABILITY_PROOFS);
+            }
+        }
+        changes
+    }
+}
+
+impl PileFileSnapshot {
+    pub(super) fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+        let mut collections = Vec::new();
+        if before.is_some_and(|before| {
+            self.keyed_frames.shares_root(&before.keyed_frames)
+                && self.blobs.shares_root(&before.blobs)
+        }) {
+            return collections;
+        }
+        self.keyed_frames
+            .infixes(&[KeyedFrameKind::Commit as u8], |resource: &[u8; 32]| {
+                let collection = Inline::new(*resource);
+                if before.is_none_or(|before| {
+                    !self.keyed_coverage_changes(before, collection).is_empty()
+                }) {
+                    collections.push(collection);
+                }
+            });
+        collections
+    }
+
+    pub(super) fn keyed_replay_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<(Vec<KeyedCommit>, Vec<KeyedCapabilityProof>), ReadError> {
+        let commits = self.keyed_commits(collection)?;
+        let proofs = if commits.is_empty() {
+            Vec::new()
+        } else {
+            self.keyed_proofs(collection.into())?
+        };
+        Ok((commits, proofs))
     }
 }
 

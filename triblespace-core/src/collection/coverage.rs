@@ -1180,7 +1180,7 @@ impl CoverageIndex {
                 // row; whether its node is believed is the reader's
                 // question, answered by reaching the node in the parent.
                 if self.folds(&entry.attestation, entry.signer) {
-                    self.believe(entry.collection, entry.attestation, entry.signer);
+                    self.believe(entry.collection, entry.attestation, Some(entry.signer));
                 }
                 return;
             }
@@ -1210,7 +1210,7 @@ impl CoverageIndex {
                     return;
                 }
                 if self.folds(&entry.attestation, entry.signer) {
-                    self.believe(entry.collection, entry.attestation, entry.signer);
+                    self.believe(entry.collection, entry.attestation, Some(entry.signer));
                 }
                 return;
             }
@@ -1257,7 +1257,7 @@ impl CoverageIndex {
                 return;
             }
         }
-        self.believe(entry.collection, entry.attestation, entry.signer);
+        self.believe(entry.collection, entry.attestation, Some(entry.signer));
     }
 
     fn hold(&mut self, awaiting: Awaiting, entry: Parked) {
@@ -1478,7 +1478,7 @@ impl CoverageIndex {
         &mut self,
         collection: CollectionHandle,
         attestation: Attestation,
-        signer: Inline<ED25519PublicKey>,
+        signer: Option<Inline<ED25519PublicKey>>,
     ) {
         // An attachment is recorded against its node and touches nothing
         // else: no row, no frontier, no owner, no consumer edge.
@@ -1497,7 +1497,7 @@ impl CoverageIndex {
         // host's own foundation.
         if matches!(attestation, Attestation::Join { .. }) {
             self.publish_join(collection, &attestation);
-        } else {
+        } else if let Some(signer) = signer {
             self.published.owners.insert(&Entry::new(&triple(
                 collection.raw,
                 attestation.result().raw,
@@ -1538,6 +1538,19 @@ impl CoverageIndex {
                 }
             }
         }
+    }
+
+    /// Reduce a successor claim whose signature and WRITE quorum were just
+    /// checked against this snapshot. Key handles remain in the signed record
+    /// and never enter the legacy Ed25519 owner relation.
+    pub(crate) fn believe_keyed_commit(&mut self, commit: &super::KeyedCommit) {
+        self.believe(
+            commit.collection(),
+            Attestation::Foundation {
+                data: commit.data(),
+            },
+            None,
+        );
     }
 
     /// Note whether one join is still waiting for an input.
