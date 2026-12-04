@@ -1667,6 +1667,78 @@ mod tests {
         }
     }
 
+    /// While a connection is live, the key it authenticated stays readable
+    /// however full the key cache gets, so its peer is still admitted as the
+    /// ML-DSA-44 root of C's READ quorum. Once no connection holds the key,
+    /// a full cache may drop it again.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_connections_key_outlasts_a_full_key_cache() {
+        use crate::peer_keys::{admits, flood, key};
+        use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+        use triblespace_core::capability::{QuorumOutcome, capability_action};
+        use triblespace_core::collection::{ACTION_READ, CollectionStoreExt};
+        use triblespace_core::collection::{descriptor, successor::quorum_binding};
+        use triblespace_core::prelude::entity;
+        use triblespace_core::repo::memoryrepo::MemoryRepo;
+        use triblespace_core::repo::{BlobStorePut, SnapshotSource};
+
+        let net = SimNet::new(0xC0A3, SimConfig::default());
+        let (left, right) = (refusing(&net, 0xD6, 0), refusing(&net, 0xD7, 0));
+        let presented = crate::transport::sim::peer_key(&SigningKey::from_bytes(&[0xD7; 32]));
+        assert_eq!(presented.get_handle().raw, right.id);
+        let read = entity! { capability_action: ACTION_READ };
+        let definition = read.facts().clone();
+        let binding = quorum_binding(read, [presented], 1).unwrap();
+        // The store holds the descriptor and the READ definition, not the
+        // root's key: only an authenticated connection supplies it.
+        let exports = binding.exports().collect::<Vec<_>>();
+        let binding = triblespace_core::trible::Fragment::new(exports, binding.facts().clone());
+        let mut store = MemoryRepo::default();
+        let collection = store
+            .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+                "a live connection's key",
+                binding,
+            ))
+            .unwrap()
+            .handle();
+        store.put::<SimpleArchive, _>(definition).unwrap();
+        let admitted = |store: &mut MemoryRepo| {
+            matches!(
+                admits(&store.snapshot().unwrap(), collection, right.id, false),
+                QuorumOutcome::Met
+            )
+        };
+
+        assert!(!admitted(&mut store), "admitted with no key to read");
+        let connection = left.table.connect(right.id).await.unwrap();
+        assert!(
+            admitted(&mut store),
+            "admitted once its connection authenticated it"
+        );
+        flood();
+        assert!(
+            key(&right.id).is_some(),
+            "the live connection's key was dropped"
+        );
+        assert!(
+            admitted(&mut store),
+            "a live, authenticated peer is no longer admitted"
+        );
+
+        // The connection ends on both sides; nothing holds the key any more.
+        left.table.invalidate(&connection);
+        drop(connection);
+        while !(left.table.is_empty() && right.table.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        flood();
+        assert!(
+            key(&right.id).is_none(),
+            "a key no connection holds stays past capacity"
+        );
+        assert!(!admitted(&mut store));
+    }
+
     #[test]
     fn a_cancelled_old_waiter_cannot_remove_a_replacement_dial() {
         let mut table = Table::<SimConn> {

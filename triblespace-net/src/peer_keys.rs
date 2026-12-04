@@ -152,6 +152,21 @@ impl<R: BlobStoreGet> BlobStoreGet for WithKey<'_, R> {
     }
 }
 
+/// Note one more than [`CAPACITY`] fresh keys that no connection presented,
+/// so the cache passes its capacity after whatever it held before. Test-only.
+#[cfg(test)]
+pub(crate) fn flood() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..=CAPACITY {
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut bytes = b"flooded key ".to_vec();
+        bytes.extend_from_slice(&index.to_be_bytes());
+        let blob = Blob::<SigningPublicKey>::new(Bytes::from_source(bytes));
+        assert!(note(blob.get_handle().raw, &blob.bytes));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
