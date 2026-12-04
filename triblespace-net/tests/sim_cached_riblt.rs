@@ -2,6 +2,8 @@
 //! Unlike the focused scripted-driver tests, no landing receipt is synthesized.
 #![cfg(feature = "sim")]
 
+mod roots;
+
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -60,6 +62,9 @@ fn run(test: impl AsyncFnOnce(Arc<VirtualClock>)) {
     runtime.block_on(tokio::task::LocalSet::new().run_until(test(clock)));
 }
 
+/// Hold and select the collection anyone may read and `writers` write: their
+/// v5 keys admit their records, and their ML-DSA-44 keys are its WRITE
+/// roots, which is how the hosts find each other.
 fn selected(
     store: &mut MemoryRepo,
     signer: &SigningKey,
@@ -69,10 +74,7 @@ fn selected(
         AdmissionPolicy::Open,
         AdmissionPolicy::quorum(writers.iter().map(|key| key.verifying_key()), 1, None).unwrap(),
     );
-    let collection = store
-        .collection("cached-riblt-two-hosts", policy)
-        .unwrap()
-        .handle();
+    let collection = roots::hold(store, "cached-riblt-two-hosts", policy, &[], writers);
     let config = store
         .collection(
             CONFIG_COLLECTION_NAME,
