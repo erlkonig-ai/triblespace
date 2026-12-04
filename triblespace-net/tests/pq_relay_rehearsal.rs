@@ -162,10 +162,9 @@ impl Relay {
     /// The relay only, no QUIC address discovery (off on this relay), no IP
     /// transport, no address lookup but the relay's directory route.
     async fn endpoint(&self, identity: MlDsa44SecretKey, publish: bool) -> Endpoint {
-        let map = iroh::RelayMap::from(iroh::RelayConfig {
-            url: self.url.clone(),
-            quic: None,
-        });
+        let mut relay: iroh::RelayConfig = self.url.clone().into();
+        relay.quic = None;
+        let map = iroh::RelayMap::from(relay);
         let ep = Endpoint::builder(presets::Minimal)
             .identity(identity)
             .crypto_provider(transport_crypto_provider())
@@ -211,7 +210,11 @@ impl Relay {
         let status = res.status().as_u16();
         let body = res.bytes().await.unwrap();
         let held = if status == 200 {
-            decode_response(&body).expect("a well-formed response")
+            decode_response(&body)
+                .expect("a well-formed response")
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect()
         } else {
             Vec::new()
         };
@@ -466,6 +469,7 @@ async fn rehearsal_through_the_relay_binary_and_its_directory_route() {
         .await
         .expect("dial in time")
         .expect("A reaches S");
+    let conn = &conn.0;
     assert_eq!(conn.remote_id(), s);
     assert_eq!(conn.remote_scheme(), IdentityScheme::MlDsa44);
     let group = negotiated_group(&conn);
