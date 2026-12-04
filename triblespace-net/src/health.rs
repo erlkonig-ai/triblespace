@@ -214,9 +214,11 @@ pub struct PeeringHealth {
     /// The collection flows from the peer to this side: the peer sends it,
     /// and this side accepts it.
     pub receives: bool,
-    /// This side asked the peer for the collection and has not withdrawn the
-    /// request. Where it did not, receiving needs the peer's WRITE, which the
-    /// walks check again against the evidence they pin.
+    /// This side's selector chose the peer as a source of the collection --
+    /// it asked it, or upgraded the peer's own peering -- and has not
+    /// withdrawn. Inviting a refused asker back does not set it. Where it is
+    /// unset, receiving needs the peer's WRITE, which the walks check again
+    /// against the evidence they pin.
     pub solicited: bool,
     /// This side refused the peer's request, and invites it once admitted.
     pub refused_by_me: bool,
