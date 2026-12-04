@@ -102,15 +102,16 @@ impl Fixture {
         );
         let provider_key = SigningKey::from_bytes(&[91; 32]);
         let client_key = SigningKey::from_bytes(&[92; 32]);
-        let provider = provider_key.verifying_key().to_bytes();
-        let my_id = client_key.verifying_key().to_bytes();
+        let provider = crate::identity::seeded_id(&provider_key);
+        let my_id = crate::identity::seeded_id(&client_key);
         let mut server_harness = net.join(&provider_key);
         let client_harness = net.join(&client_key);
         let client = ProviderClient::for_test(
             client_harness.transport,
             RoutingTable::with_candidates(my_id, [provider]),
         );
-        let (sender, _receiver, wiring) = wire(EndpointId::from_bytes(&my_id).unwrap());
+        let (sender, _receiver, wiring) =
+            wire(EndpointId::from_raw(my_id), client_key.verifying_key());
         wiring.install_test_capability(Arc::new(NetCap {
             client: client.clone(),
         }));
@@ -122,7 +123,7 @@ impl Fixture {
             store.snapshot().unwrap(),
             &ActiveCollections::new(),
             &ActiveCollections::new(),
-            provider_key.verifying_key(),
+            crate::identity::seeded_id(&provider_key), provider_key.verifying_key(),
             None,
             None,
             StoreChanges::ALL,
@@ -201,7 +202,7 @@ impl RecoveryNode {
     where
         R: BlobStoreGet + Clone + Send + Sync + 'static,
     {
-        let peer = key.verifying_key().to_bytes();
+        let peer = crate::identity::seeded_id(&key);
         let mut harness = net.join(key);
         let directory = Arc::new(Mutex::new(ProviderDirectory::new(peer)));
         let handler = SnapshotHandler {
@@ -261,7 +262,7 @@ impl ScriptedReplica {
         hints: Vec<(PeerId, ProviderToken)>,
         delay: Option<Duration>,
     ) -> Self {
-        let peer = key.verifying_key().to_bytes();
+        let peer = crate::identity::seeded_id(&key);
         let mut harness = net.join(key);
         let queries = Arc::new(AtomicUsize::new(0));
         let counted = queries.clone();
@@ -617,7 +618,7 @@ async fn stale_provider_lease_survives_loss_alternate_fetch_and_same_endpoint_re
         fixture.store.snapshot().unwrap(),
         &ActiveCollections::new(),
         &ActiveCollections::new(),
-        provider_key.verifying_key(),
+        crate::identity::seeded_id(&provider_key), provider_key.verifying_key(),
         None,
         None,
         StoreChanges::ALL,
@@ -736,7 +737,7 @@ async fn alternate_provider_success_cancels_a_stalled_discovered_dial() {
     let directory_key = SigningKey::from_bytes(&[104; 32]);
     let stalled_key = SigningKey::from_bytes(&[105; 32]);
     let directory = RecoveryNode::new::<MemoryRepoSnapshot>(&fixture.net, &directory_key, None);
-    let stalled = stalled_key.verifying_key().to_bytes();
+    let stalled = crate::identity::seeded_id(&stalled_key);
     let _stalled_harness = fixture.net.join(&stalled_key);
     fixture.net.stall_dials(stalled);
     directory.advertise(fixture.hash, stalled);
@@ -798,7 +799,7 @@ async fn mid_transfer_crash_rejects_old_bytes_after_restart_and_allows_fresh_ret
         fixture.store.snapshot().unwrap(),
         &ActiveCollections::new(),
         &ActiveCollections::new(),
-        provider_key.verifying_key(),
+        crate::identity::seeded_id(&provider_key), provider_key.verifying_key(),
         None,
         None,
         StoreChanges::ALL,
@@ -924,11 +925,11 @@ async fn responsive_provider_is_not_held_behind_stalled_secondary_bootstrap() {
     let _guard = crate::protocol::exact_blob_receive_test_guard();
     let mut fixture = Fixture::new(true);
     let stalled_key = SigningKey::from_bytes(&[93; 32]);
-    let stalled = stalled_key.verifying_key().to_bytes();
+    let stalled = crate::identity::seeded_id(&stalled_key);
     let _stalled_harness = fixture.net.join(&stalled_key);
     fixture.net.stall_dials(stalled);
     let learned_key = SigningKey::from_bytes(&[94; 32]);
-    let learned = learned_key.verifying_key().to_bytes();
+    let learned = crate::identity::seeded_id(&learned_key);
     let _learned_harness = fixture.net.join(&learned_key);
     fixture.net.stall_dials(learned);
     *fixture.client.candidates.lock().unwrap() =
@@ -1017,7 +1018,7 @@ async fn repeated_directory_gossip_does_not_erase_recent_local_route_failure() {
         .await
         .unwrap();
     let stalled_key = SigningKey::from_bytes(&[93; 32]);
-    let stalled = stalled_key.verifying_key().to_bytes();
+    let stalled = crate::identity::seeded_id(&stalled_key);
     let _stalled_harness = fixture.net.join(&stalled_key);
     fixture.net.stall_dials(stalled);
     // The directory still has old direct-liveness evidence, so its production
@@ -1074,7 +1075,7 @@ async fn background_publication_retries_past_a_stale_issued_batch() {
             SigningKey::from_bytes(&seed)
         })
         .filter(|signer| {
-            let peer = signer.verifying_key().to_bytes();
+            let peer = crate::identity::seeded_id(&signer);
             peer != fixture.client.my_id
                 && crate::routing::distance_cmp(key, peer, fixture.provider).is_lt()
         })
@@ -1083,7 +1084,7 @@ async fn background_publication_retries_past_a_stale_issued_batch() {
     assert_eq!(stale_keys.len(), ALPHA);
     let stale: Vec<_> = stale_keys
         .iter()
-        .map(|signer| signer.verifying_key().to_bytes())
+        .map(|signer| crate::identity::seeded_id(&signer))
         .collect();
     let _stale_harnesses: Vec<_> = stale_keys
         .iter()
@@ -1201,9 +1202,9 @@ async fn publication_resumes_over_a_live_connection_after_its_lookups_time_out()
         },
     );
     let directory_key = SigningKey::from_bytes(&[95; 32]);
-    let directory = directory_key.verifying_key().to_bytes();
+    let directory = crate::identity::seeded_id(&directory_key);
     let client_key = SigningKey::from_bytes(&[96; 32]);
-    let my_id = client_key.verifying_key().to_bytes();
+    let my_id = crate::identity::seeded_id(&client_key);
     let (gate, gated) = tokio::sync::watch::channel(true);
     let inner = SnapshotHandler::for_test(directory, RoutingTable::new(directory));
     let directory_providers = inner.providers.clone();
@@ -1293,7 +1294,7 @@ async fn a_second_fallback_inside_its_interval_does_not_requery_a_stalled_route(
         },
     );
     let client_key = SigningKey::from_bytes(&[97; 32]);
-    let my_id = client_key.verifying_key().to_bytes();
+    let my_id = crate::identity::seeded_id(&client_key);
     let stalled = ScriptedReplica::new(&net, &SigningKey::from_bytes(&[98; 32]), Vec::new(), None);
     let client = ProviderClient::<_, MemoryRepoSnapshot>::for_test(
         net.join(&client_key).transport,
@@ -1511,7 +1512,8 @@ async fn resident_descriptor_is_not_a_collection_participant_hint() {
         fixture.store.snapshot().unwrap(),
         &ActiveCollections::new(),
         &ActiveCollections::new(),
-        VerifyingKey::from_bytes(&fixture.provider).unwrap(),
+        fixture.provider,
+        SigningKey::from_bytes(&[91; 32]).verifying_key(),
         None,
         None,
         StoreChanges::ALL,
@@ -1558,7 +1560,7 @@ async fn known_resident_outside_selected_dht_replicas_is_not_directly_probed() {
             SigningKey::from_bytes(&seed)
         })
         .filter(|signer| {
-            let peer = signer.verifying_key().to_bytes();
+            let peer = crate::identity::seeded_id(&signer);
             peer != fixture.client.my_id
                 && crate::routing::distance_cmp(key, peer, fixture.provider).is_lt()
         })
@@ -1567,11 +1569,11 @@ async fn known_resident_outside_selected_dht_replicas_is_not_directly_probed() {
     assert_eq!(closer_keys.len(), K);
     let closer = closer_keys
         .iter()
-        .map(|signer| signer.verifying_key().to_bytes())
+        .map(|signer| crate::identity::seeded_id(&signer))
         .collect::<Vec<_>>();
     let mut servers = Vec::new();
     for signer in &closer_keys {
-        let peer = signer.verifying_key().to_bytes();
+        let peer = crate::identity::seeded_id(&signer);
         let mut harness = fixture.net.join(signer);
         let handler = SnapshotHandler::<MemoryRepoSnapshot> {
             snapshot: tokio::sync::watch::channel(None).1,
@@ -1637,11 +1639,12 @@ async fn zero_announcement_budget_still_answers_resident_self_hints() {
             );
             let server_key = SigningKey::from_bytes(&[91; 32]);
             let client_key = SigningKey::from_bytes(&[92; 32]);
-            let server_id = server_key.verifying_key().to_bytes();
-            let client_id = client_key.verifying_key().to_bytes();
+            let server_id = crate::identity::seeded_id(&server_key);
+            let client_id = crate::identity::seeded_id(&client_key);
             let server_harness = net.join(&server_key);
             let client_harness = net.join(&client_key);
-            let (sender, mut receiver, wiring) = wire(EndpointId::from_bytes(&server_id).unwrap());
+            let (sender, mut receiver, wiring) =
+                wire(EndpointId::from_raw(server_id), server_key.verifying_key());
             let mut store = MemoryRepo::default();
             let bytes = Bytes::from_source(b"zero-announcement resident self hint".to_vec());
             let hash = store.put::<UnknownBlob, _>(bytes.clone()).unwrap().raw;
@@ -1649,7 +1652,7 @@ async fn zero_announcement_budget_still_answers_resident_self_hints() {
                 store.snapshot().unwrap(),
                 &ActiveCollections::new(),
                 &ActiveCollections::new(),
-                server_key.verifying_key(),
+                crate::identity::seeded_id(&server_key), server_key.verifying_key(),
                 None,
                 None,
                 StoreChanges::ALL,
@@ -1660,7 +1663,7 @@ async fn zero_announcement_budget_still_answers_resident_self_hints() {
                 server_harness,
                 PeerConfig {
                     // The server's one route: the client.
-                    daemon: Some(ed25519_dalek::VerifyingKey::from_bytes(&client_id).unwrap()),
+                    daemon: Some(crate::host::SyncDaemon::endpoint(EndpointId::from_raw(client_id))),
                     provider_publication_budget: Some(0),
                     bind: None,
                 },

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use anybytes::Bytes;
 use ed25519_dalek::SigningKey;
-use iroh_base::EndpointId;
 use triblespace_core::blob::Blob;
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
@@ -125,9 +124,9 @@ fn bring_up_with_publication_budget(
     store: MemoryRepo,
     provider_publication_budget: Option<u64>,
 ) -> Peer<MemoryRepo> {
-    let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
+    let id = triblespace_net::identity::seeded_identity(key).endpoint_id();
     let harness = net.join(key);
-    let (sender, receiver, wiring) = host::wire(id);
+    let (sender, receiver, wiring) = host::wire(id, key.verifying_key());
     tokio::task::spawn_local(host::run_host(
         harness,
         PeerConfig {
@@ -253,8 +252,8 @@ fn a_host_peers_for_a_collection_only_while_its_pile_selects_it() {
         let collection = owner_pile.collection;
         select(&mut owner_pile);
         let (owner_id, reader_id) = (
-            owner_key.verifying_key().to_bytes(),
-            reader_key.verifying_key().to_bytes(),
+            triblespace_net::transport::sim::peer_id(&owner_key),
+            triblespace_net::transport::sim::peer_id(&reader_key),
         );
         let reader_config = reader_pile.config;
         let owned = commit(
@@ -346,7 +345,7 @@ fn a_local_append_reaches_the_peer_within_the_timer() {
         let collection = owner_pile.collection;
         select(&mut owner_pile);
         select(&mut reader_pile);
-        let reader_id = reader_key.verifying_key().to_bytes();
+        let reader_id = triblespace_net::transport::sim::peer_id(&reader_key);
         let mut owner = bring_up(&net, &owner_key, owner_pile.store);
         let mut reader = bring_up(&net, &reader_key, reader_pile.store);
         owner.activate_collection(collection);
@@ -405,8 +404,8 @@ fn pushes_alone_keep_a_peered_connection_open() {
         advance(&clock, &mut [&mut owner, &mut reader], 5).await;
         assert!(peered(&owner) && peered(&reader));
         let (owner_id, reader_id) = (
-            owner_key.verifying_key().to_bytes(),
-            reader_key.verifying_key().to_bytes(),
+            triblespace_net::transport::sim::peer_id(&owner_key),
+            triblespace_net::transport::sim::peer_id(&reader_key),
         );
         let dials = || {
             (
@@ -551,8 +550,8 @@ fn a_writer_that_cannot_read_delivers_and_receives_nothing() {
         select(&mut owner_pile);
         select(&mut writer_pile);
         let (owner_id, writer_id) = (
-            owner_key.verifying_key().to_bytes(),
-            writer_key.verifying_key().to_bytes(),
+            triblespace_net::transport::sim::peer_id(&owner_key),
+            triblespace_net::transport::sim::peer_id(&writer_key),
         );
         let mut owner = bring_up(&net, &owner_key, owner_pile.store);
         let mut writer = bring_up(&net, &writer_key, writer_pile.store);
@@ -674,7 +673,7 @@ fn two_neighbour_groups_merge_after_their_partition_heals() {
                 reader.store.insert(record).unwrap();
             }
         }
-        let id = |key: &SigningKey| key.verifying_key().to_bytes();
+        let id = |key: &SigningKey| triblespace_net::transport::sim::peer_id(&key);
         let groups = [0, 1].map(|group| {
             std::iter::once(id(&readers[group]))
                 .chain(servers[group].iter().map(id))
@@ -811,7 +810,7 @@ fn a_host_with_no_routes_finds_a_provider_through_the_signer_its_pile_names() {
     runtime.block_on(tokio::task::LocalSet::new().run_until(async {
         let net = SimNet::new(0x9EE7_1006, SimConfig::default());
         let [a_key, b_key, c_key] = [103, 104, 105].map(key);
-        let [a_id, b_id, c_id] = [&a_key, &b_key, &c_key].map(|key| key.verifying_key().to_bytes());
+        let [a_id, b_id, c_id] = [&a_key, &b_key, &c_key].map(|key| triblespace_net::transport::sim::peer_id(&key));
         let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
         let mut b_pile = Pile::new(b_key.clone(), policy.clone());
         let collection = b_pile.collection;

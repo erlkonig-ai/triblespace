@@ -384,6 +384,10 @@ impl Conn for TracedConn {
         self.inner.remote_id()
     }
 
+    fn remote_key(&self) -> Option<std::sync::Arc<[u8]>> {
+        self.inner.remote_key()
+    }
+
     async fn open_bi(&self) -> anyhow::Result<(Self::SendHalf, Self::RecvHalf)> {
         let (send, recv) = self.inner.open_bi().await?;
         let call = self.trace.open(self.remote_id());
@@ -473,7 +477,7 @@ impl Node {
         snapshot: Option<StoreSnapshot<ProviderReader>>,
         gate: Option<Arc<Gate>>,
     ) -> Self {
-        let peer = key.verifying_key().to_bytes();
+        let peer = crate::identity::seeded_id(&key);
         let mut harness = net.join(key);
         let trace = Trace::default();
         let candidates = Arc::new(Mutex::new(RoutingTable::new(peer)));
@@ -567,7 +571,7 @@ impl ThreeNodes {
             store.snapshot().unwrap(),
             &ActiveCollections::new(),
             &ActiveCollections::new(),
-            holder_key.verifying_key(),
+            crate::identity::seeded_id(&holder_key), holder_key.verifying_key(),
             None,
             None,
             StoreChanges::ALL,
@@ -586,7 +590,7 @@ impl ThreeNodes {
                 crate::clock::mono_now(),
             ));
         }
-        let my_id = client_key.verifying_key().to_bytes();
+        let my_id = crate::identity::seeded_id(&client_key);
         let transport = net.join(&client_key).transport;
         let client = ProviderClient::for_test(
             TracedTransport {
@@ -928,18 +932,18 @@ async fn exact_h_stale_early_hints_leave_room_for_fresh_routing_and_final_holder
                 fixture.other.peer,
                 relay.peer,
             ]
-            .contains(&signing.verifying_key().to_bytes())
+            .contains(&crate::identity::seeded_id(&signing))
         });
     let later = identities
         .by_ref()
         .find(|signing| {
-            let peer = signing.verifying_key().to_bytes();
+            let peer = crate::identity::seeded_id(&signing);
             crate::routing::distance_cmp(key, peer, fixture.holder.peer).is_gt()
         })
         .expect("bounded fixture must supply a farther replica");
     let later = Node::new(&fixture.net, &later, None, None);
     let stale: Vec<_> = identities
-        .filter(|signing| rank(signing.verifying_key().to_bytes()) > rank(fixture.holder.peer))
+        .filter(|signing| rank(crate::identity::seeded_id(&signing)) > rank(fixture.holder.peer))
         .take(3)
         .collect();
     let mut slow: Vec<_> = stale

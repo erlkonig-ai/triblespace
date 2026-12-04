@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anybytes::Bytes;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use iroh_base::EndpointId;
 use triblespace_core::blob::IntoBlob;
 use triblespace_core::blob::encodings::UnknownBlob;
@@ -108,14 +108,13 @@ fn bring_up_with_publication_budget(
     daemon: Option<[u8; 32]>,
     provider_publication_budget: Option<u64>,
 ) -> Peer<MemoryRepo> {
-    let id = endpoint.verifying_key().to_bytes();
+    let id = triblespace_net::transport::sim::peer_id(endpoint);
     let harness = net.join(endpoint);
-    let (sender, receiver, wiring) =
-        host::wire(EndpointId::from_bytes(&id).expect("valid endpoint id"));
+    let (sender, receiver, wiring) = host::wire(EndpointId::from_raw(id), endpoint.verifying_key());
     tokio::task::spawn_local(host::run_host(
         harness,
         PeerConfig {
-            daemon: daemon.map(|daemon| VerifyingKey::from_bytes(&daemon).unwrap()),
+            daemon: daemon.map(|daemon| host::SyncDaemon::endpoint(EndpointId::from_raw(daemon))),
             provider_publication_budget,
             bind: None,
         },
@@ -206,7 +205,7 @@ fn demand_pull_selection_warms_an_empty_collection_without_a_want() {
         let name = triblespace_core::collection::descriptor::name(&facts)
             .unwrap()
             .unwrap();
-        let source_id = source_key.verifying_key().to_bytes();
+        let source_id = triblespace_net::transport::sim::peer_id(&source_key);
         let mut source = bring_up(&net, &source_key, source_store, None);
         let mut receiver = bring_up(&net, &receiver_key, MemoryRepo::default(), Some(source_id));
         source.activate_collection(collection.handle());
@@ -275,7 +274,7 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
                 payload_handle,
             )))
             .unwrap();
-        let issuer_id = issuer_key.verifying_key().to_bytes();
+        let issuer_id = triblespace_net::transport::sim::peer_id(&issuer_key);
         let mut issuer = bring_up(&net, &issuer_key, issuer_store, None);
         let mut recipient = bring_up(&net, &recipient_key, MemoryRepo::default(), Some(issuer_id));
         issuer.activate_collection(collection.handle());
@@ -317,7 +316,7 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
         // the grant names.
         advance(&clock, &mut [&mut issuer, &mut recipient], 2).await;
         let before_selection = recipient.snapshot().unwrap();
-        let recipient_id = recipient_key.verifying_key().to_bytes();
+        let recipient_id = triblespace_net::transport::sim::peer_id(&recipient_key);
         // Discovery dials participants, at its own pace: at least once, and
         // the grant converged.
         assert!(net.dial_count(issuer_id, recipient_id) >= 1);
@@ -528,7 +527,7 @@ fn write_proof_later_activates_repaired_commit_without_reaching_publisher() {
         select(&mut server_store, &server_key, collection.handle());
         select(&mut reader_store, &reader_key, collection.handle());
 
-        let server_id = server_key.verifying_key().to_bytes();
+        let server_id = triblespace_net::transport::sim::peer_id(&server_key);
         let mut server = bring_up(&net, &server_key, server_store, None);
         let mut reader = bring_up(&net, &reader_key, reader_store, Some(server_id));
         server.activate_collection(collection.handle());
@@ -663,7 +662,7 @@ fn native_read_credential_admits_on_retry_and_rejects_writer_only_peer() {
             select(store, key, collection.handle());
         }
 
-        let server_id = server_key.verifying_key().to_bytes();
+        let server_id = triblespace_net::transport::sim::peer_id(&server_key);
         let mut server = bring_up(
             &net,
             &server_key,
@@ -831,8 +830,8 @@ fn a_healed_partition_recovers_without_dht_or_restart() {
         select(&mut server_store, &server_key, collection.handle());
         select(&mut reader_store, &reader_key, collection.handle());
 
-        let server_id = server_key.verifying_key().to_bytes();
-        let reader_id = reader_key.verifying_key().to_bytes();
+        let server_id = triblespace_net::transport::sim::peer_id(&server_key);
+        let reader_id = triblespace_net::transport::sim::peer_id(&reader_key);
         // Neither host has a DHT route or publishes a provider record: the
         // reader knows the server only as the root of C's WRITE policy,
         // which makes it the reader's peering candidate.
@@ -906,9 +905,9 @@ fn selected_inbound_reconnection_restores_provider_publication() {
         let local_key = key(61);
         let remote_key = key(62);
         let stranger_key = key(63);
-        let local_id = local_key.verifying_key().to_bytes();
-        let remote_id = remote_key.verifying_key().to_bytes();
-        let stranger_id = stranger_key.verifying_key().to_bytes();
+        let local_id = triblespace_net::transport::sim::peer_id(&local_key);
+        let remote_id = triblespace_net::transport::sim::peer_id(&remote_key);
+        let stranger_id = triblespace_net::transport::sim::peer_id(&stranger_key);
         // Both piles independently name the other through the selected
         // collection's policy; the stranger is absent from that evidence.
         let policy = CollectionPolicy::new(
@@ -1005,7 +1004,7 @@ fn durable_bearer_want_materializes_without_any_collection() {
         }
         reader_store.flush().unwrap();
 
-        let server_id = server_key.verifying_key().to_bytes();
+        let server_id = triblespace_net::transport::sim::peer_id(&server_key);
         let mut server = bring_up(&net, &server_key, server_store, None);
         let mut reader = bring_up(&net, &reader_key, reader_store, Some(server_id));
         advance(&clock, &mut [&mut server, &mut reader], 4).await;
@@ -1154,7 +1153,7 @@ fn demand_shallow_full_preserve_exact_wants_and_only_hydrate_selected_roots_with
                 &net,
                 &reader_key,
                 reader_store,
-                Some(server_key.verifying_key().to_bytes()),
+                Some(triblespace_net::transport::sim::peer_id(&server_key)),
                 Some(0),
             );
             // Neither endpoint activates C or obtains READ(C). Ordinary H
@@ -1250,10 +1249,10 @@ fn a_previous_generation_peer_is_refused() {
         let mut server = bring_up(&net, &server_key, MemoryRepo::default(), None);
         advance(&clock, &mut [&mut server], 1).await;
         let client = net.join(&key(96));
-        let server_id = server_key.verifying_key().to_bytes();
+        let server_id = triblespace_net::transport::sim::peer_id(&server_key);
         assert_eq!(
             triblespace_net::protocol::PILE_SYNC_ALPN,
-            b"/triblespace/pile-sync/36"
+            b"/triblespace/pile-sync/38"
         );
         let current = client
             .transport

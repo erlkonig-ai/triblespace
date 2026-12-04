@@ -9,8 +9,8 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use iroh_base::{EndpointId, SecretKey};
+use ed25519_dalek::SigningKey;
+use iroh_base::EndpointId;
 use tokio::time::timeout;
 use triblespace_core::repo::memoryrepo::MemoryRepo;
 use triblespace_core::repo::{SnapshotSource, StorageClose, WantRead};
@@ -24,11 +24,10 @@ async fn main() -> Result<()> {
     let (Some(contact), None) = (args.next(), args.next()) else {
         bail!("usage: blob_fetch_probe PEER_ID < handle-input");
     };
+    // An endpoint id is a key handle; it is never read as a key.
     let contact = contact
         .parse::<EndpointId>()
-        .ok()
-        .and_then(|id| VerifyingKey::from_bytes(id.as_bytes()).ok())
-        .ok_or_else(|| anyhow!("invalid endpoint ID"))?;
+        .map_err(|_| anyhow!("invalid endpoint ID"))?;
     let mut input = String::new();
     std::io::stdin().take(129).read_to_string(&mut input)?;
     let mut handle = [0; 32];
@@ -37,19 +36,23 @@ async fn main() -> Result<()> {
     drop(input);
     let mut entropy = [0; 32];
     getrandom::fill(&mut entropy).map_err(|_| anyhow!("ephemeral key entropy unavailable"))?;
-    let signing_key = SigningKey::from_bytes(&entropy);
-    let secret = SecretKey::from_bytes(&signing_key.to_bytes());
+    // An ephemeral ML-DSA-44 endpoint identity, and an unconfigured pile
+    // authority: nothing is selected for sync.
+    let identity = iroh::MlDsa44SecretKey::from_seed(&entropy)
+        .map_err(|_| anyhow!("ephemeral ML-DSA-44 key unavailable"))?;
+    getrandom::fill(&mut entropy).map_err(|_| anyhow!("ephemeral key entropy unavailable"))?;
+    let authority = SigningKey::from_bytes(&entropy).verifying_key();
     let config = PeerConfig {
-        daemon: Some(contact),
+        daemon: Some(host::SyncDaemon::endpoint(contact)),
         provider_publication_budget: Some(0),
         bind: None,
     };
     // Own the production host task so endpoint shutdown can be awaited. The
     // Peer acquisition path is unchanged; there is no direct-GET fallback.
-    let (sender, receiver, wiring) = host::wire(secret.public());
+    let (sender, receiver, wiring) = host::wire(identity.endpoint_id(), authority);
     let harness = timeout(
         Duration::from_secs(10),
-        triblespace_net::transport::iroh::bind(secret, &config),
+        triblespace_net::transport::iroh::bind(identity, &config),
     )
     .await
     .context("endpoint bind deadline")??;

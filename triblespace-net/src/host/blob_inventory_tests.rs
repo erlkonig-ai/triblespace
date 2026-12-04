@@ -95,7 +95,7 @@ fn observe(
         snapshot.clone(),
         active,
         active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         prior.map(|(store, _)| store),
         prior.map(|(_, host)| host),
         prior.map_or(StoreChanges::ALL, |(before, _)| {

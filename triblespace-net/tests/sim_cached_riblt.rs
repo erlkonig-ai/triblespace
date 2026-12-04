@@ -89,7 +89,7 @@ fn commit(
     collection: CollectionHandle,
     number: u64,
 ) -> [u8; 32] {
-    let mut bytes = signer.verifying_key().to_bytes().to_vec();
+    let mut bytes = triblespace_net::transport::sim::peer_id(&signer).to_vec();
     bytes.extend_from_slice(&number.to_be_bytes());
     let data = store
         .put::<UnknownBlob, _>(Bytes::from_source(bytes))
@@ -122,7 +122,7 @@ fn host<T: Transport>(
     store: MemoryRepo,
 ) -> Peer<MemoryRepo> {
     let (sender, receiver, wiring) =
-        host::wire(EndpointId::from_bytes(&signer.verifying_key().to_bytes()).unwrap());
+        host::wire(EndpointId::from_raw(triblespace_net::transport::sim::peer_id(signer)), signer.verifying_key());
     tokio::task::spawn_local(host::run_host(
         harness,
         PeerConfig {
@@ -277,8 +277,8 @@ fn cached_riblt_two_hosts_land_records_auth_and_held_blobs_then_reconnect() {
         let net = SimNet::new(0xCACE_0031, SimConfig::default());
         let (a_key, b_key) = (key(171), key(172));
         let (a_id, b_id) = (
-            a_key.verifying_key().to_bytes(),
-            b_key.verifying_key().to_bytes(),
+            triblespace_net::transport::sim::peer_id(&a_key),
+            triblespace_net::transport::sim::peer_id(&b_key),
         );
         let mut a_store = MemoryRepo::default();
         let mut b_store = MemoryRepo::default();
@@ -374,8 +374,8 @@ fn two_way_hosts_without_configuration_walk_data_only_as_cached_riblt() {
         let net = SimNet::new(0xCACE_0032, SimConfig::default());
         let (a_key, b_key) = (key(181), key(182));
         let (a_id, b_id) = (
-            a_key.verifying_key().to_bytes(),
-            b_key.verifying_key().to_bytes(),
+            triblespace_net::transport::sim::peer_id(&a_key),
+            triblespace_net::transport::sim::peer_id(&b_key),
         );
         let mut a_store = MemoryRepo::default();
         let mut b_store = MemoryRepo::default();

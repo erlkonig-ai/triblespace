@@ -66,7 +66,8 @@ impl RecvStream for Pipe {
 #[derive(Clone)]
 struct PipeConn {
     handler: SnapshotHandler<CountedBlobReader<MemoryRepoSnapshot>>,
-    requester: VerifyingKey,
+    /// The requester's peer id: its key handle.
+    requester: PeerId,
 }
 
 impl Conn for PipeConn {
@@ -77,6 +78,11 @@ impl Conn for PipeConn {
         self.handler.local_id
     }
 
+    /// A loopback to the handler itself authenticates no key.
+    fn remote_key(&self) -> Option<std::sync::Arc<[u8]>> {
+        None
+    }
+
     async fn open_bi(&self) -> anyhow::Result<(Pipe, Pipe)> {
         let (request, serve_recv) = duplex(1 << 16);
         let (serve_send, reply) = duplex(1 << 16);
@@ -85,7 +91,7 @@ impl Conn for PipeConn {
             let (mut serve_send, mut serve_recv) = (Pipe(serve_send), Pipe(serve_recv));
             let tag = recv_u8(&mut serve_recv).await.unwrap();
             handler
-                .serve(requester.to_bytes(), tag, &mut serve_send, &mut serve_recv)
+                .serve(requester, tag, &mut serve_send, &mut serve_recv)
                 .await
                 .unwrap();
             serve_send.shutdown().await.unwrap();
@@ -140,8 +146,8 @@ async fn find_value(
 async fn find_value_answers_routes_and_provider_hints_in_one_reply() {
     let provider_key = SigningKey::from_bytes(&[91; 32]);
     let requester_key = SigningKey::from_bytes(&[92; 32]);
-    let provider = provider_key.verifying_key().to_bytes();
-    let requester = requester_key.verifying_key().to_bytes();
+    let provider = crate::identity::seeded_id(&provider_key);
+    let requester = crate::identity::seeded_id(&requester_key);
 
     let mut store = MemoryRepo::default();
     let hash = store
@@ -153,7 +159,7 @@ async fn find_value_answers_routes_and_provider_hints_in_one_reply() {
         store.snapshot().unwrap(),
         &ActiveCollections::new(),
         &ActiveCollections::new(),
-        provider_key.verifying_key(),
+        crate::identity::seeded_id(&provider_key), provider_key.verifying_key(),
         None,
         None,
         StoreChanges::ALL,
@@ -169,13 +175,13 @@ async fn find_value_answers_routes_and_provider_hints_in_one_reply() {
     let connection = PipeConn {
         handler: SnapshotHandler {
             snapshot,
-            health: Health::new(EndpointId::from_bytes(&provider).unwrap()),
+            health: Health::new(EndpointId::from_raw(provider)),
             candidates: routes.clone(),
             providers: directory.clone(),
             local_id: provider,
             recon: None,
         },
-        requester: requester_key.verifying_key(),
+        requester,
     };
 
     // A key equal to the requester's id puts the requester nearest of all,

@@ -4,11 +4,12 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use anybytes::Bytes;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use iroh::Endpoint;
 use iroh::endpoint::presets;
 use iroh::test_utils::test_transport::{TestNetwork, TestTransport};
-use iroh_base::{EndpointId, SecretKey};
+use iroh::MlDsa44SecretKey;
+use iroh_base::EndpointId;
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
 use triblespace_core::collection::{
@@ -81,20 +82,27 @@ fn restart_health(phase: &str, peers: &[(&str, &Peer<MemoryRepo>)]) {
     }
 }
 
-async fn test_endpoint(network: &TestNetwork, secret: SecretKey) -> Endpoint {
+/// The ML-DSA-44 endpoint identity of the node whose pile key is `key`,
+/// derived from the same seed bytes (test-only).
+fn identity(key: &SigningKey) -> MlDsa44SecretKey {
+    MlDsa44SecretKey::from_seed(&key.to_bytes()).unwrap()
+}
+
+async fn test_endpoint(network: &TestNetwork, secret: MlDsa44SecretKey) -> Endpoint {
     let transport = network
-        .create_transport(secret.public())
+        .create_transport(secret.endpoint_id())
         .expect("create test transport");
     test_endpoint_on_transport(network, secret, transport).await
 }
 
 async fn test_endpoint_on_transport(
     network: &TestNetwork,
-    secret: SecretKey,
+    secret: MlDsa44SecretKey,
     transport: Arc<TestTransport>,
 ) -> Endpoint {
-    Endpoint::builder(presets::N0)
-        .secret_key(secret)
+    Endpoint::builder(presets::Minimal)
+        .crypto_provider(triblespace_net::transport::iroh::transport_crypto_provider())
+        .identity(secret)
         .relay_mode(iroh::RelayMode::Disabled)
         .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
         .add_custom_transport(transport)
@@ -107,27 +115,30 @@ async fn test_endpoint_on_transport(
 }
 
 /// A host whose first contact, when its pile names nobody, is `daemon`.
+/// `authority` is the key the pile's configuration is written under.
 async fn bring_up(
     endpoint: Endpoint,
+    authority: &SigningKey,
     store: MemoryRepo,
     daemon: Option<EndpointId>,
 ) -> Peer<MemoryRepo> {
-    bring_up_owned(endpoint, store, daemon).await.0
+    bring_up_owned(endpoint, authority, store, daemon).await.0
 }
 
 async fn bring_up_owned(
     endpoint: Endpoint,
+    authority: &SigningKey,
     store: MemoryRepo,
     daemon: Option<EndpointId>,
 ) -> (Peer<MemoryRepo>, tokio::task::JoinHandle<()>) {
     let id = endpoint.id();
     let config = PeerConfig {
-        daemon: daemon.map(|daemon| VerifyingKey::from_bytes(daemon.as_bytes()).unwrap()),
+        daemon: daemon.map(host::SyncDaemon::endpoint),
         provider_publication_budget: None,
         bind: None,
     };
     let harness = triblespace_net::transport::iroh::bind_with_endpoint(endpoint).await;
-    let (sender, receiver, wiring) = host::wire(id);
+    let (sender, receiver, wiring) = host::wire(id, authority.verifying_key());
     let owner = tokio::spawn(host::run_host(harness, config, wiring));
     (Peer::with_wiring(store, sender, receiver), owner)
 }
@@ -140,12 +151,12 @@ async fn an_appended_record_is_pushed_promptly() {
     let reader_key = key(0xB1);
     let server_endpoint = test_endpoint(
         &network,
-        triblespace_net::identity::iroh_secret(&server_key),
+        identity(&server_key),
     )
     .await;
     let reader_endpoint = test_endpoint(
         &network,
-        triblespace_net::identity::iroh_secret(&reader_key),
+        identity(&reader_key),
     )
     .await;
     let server_id = server_endpoint.id();
@@ -163,8 +174,8 @@ async fn an_appended_record_is_pushed_promptly() {
     select(&mut server_store, &server_key, collection.handle());
     select(&mut reader_store, &reader_key, collection.handle());
 
-    let mut server = bring_up(server_endpoint, server_store, None).await;
-    let mut reader = bring_up(reader_endpoint, reader_store, Some(server_id)).await;
+    let mut server = bring_up(server_endpoint, &server_key, server_store, None).await;
+    let mut reader = bring_up(reader_endpoint, &reader_key, reader_store, Some(server_id)).await;
     server.activate_collection(collection.handle());
     reader.activate_collection(collection.handle());
 
@@ -221,19 +232,19 @@ async fn three_root_current_state_scenario(restart: bool) {
     let source_key = key(0xA3);
     let reader_key = key(0xB3);
     let other_key = key(0xC3);
-    let source_secret = triblespace_net::identity::iroh_secret(&source_key);
+    let source_secret = identity(&source_key);
     // Retain the transport because TestNetwork registers an endpoint ID once.
     // A restarted endpoint uses the same address and key, not a fourth root.
-    let source_transport = network.create_transport(source_secret.public()).unwrap();
+    let source_transport = network.create_transport(source_secret.endpoint_id()).unwrap();
     let source_endpoint =
         test_endpoint_on_transport(&network, source_secret.clone(), source_transport.clone()).await;
     let reader_endpoint = test_endpoint(
         &network,
-        triblespace_net::identity::iroh_secret(&reader_key),
+        identity(&reader_key),
     )
     .await;
     let other_endpoint =
-        test_endpoint(&network, triblespace_net::identity::iroh_secret(&other_key)).await;
+        test_endpoint(&network, identity(&other_key)).await;
     let admission = AdmissionPolicy::quorum(
         [
             source_key.verifying_key(),
@@ -269,9 +280,9 @@ async fn three_root_current_state_scenario(restart: bool) {
         select(store, key, collection);
     }
     let (mut source, source_owner) =
-        bring_up_owned(source_endpoint.clone(), source_store, None).await;
-    let mut reader = bring_up(reader_endpoint, reader_store, None).await;
-    let mut other = bring_up(other_endpoint, other_store, None).await;
+        bring_up_owned(source_endpoint.clone(), &source_key, source_store, None).await;
+    let mut reader = bring_up(reader_endpoint, &reader_key, reader_store, None).await;
+    let mut other = bring_up(other_endpoint, &other_key, other_store, None).await;
     for peer in [&mut source, &mut reader, &mut other] {
         peer.activate_collection(collection);
     }
@@ -359,7 +370,7 @@ async fn three_root_current_state_scenario(restart: bool) {
     let restarted_endpoint =
         test_endpoint_on_transport(&network, source_secret, source_transport).await;
     let (mut source, restarted_owner) =
-        bring_up_owned(restarted_endpoint, source_store, None).await;
+        bring_up_owned(restarted_endpoint, &source_key, source_store, None).await;
     source.activate_collection(collection);
     let after_restart = CollectionRecord::Commit(CollectionCommit::sign(
         &source_key,
@@ -431,13 +442,13 @@ async fn three_root_current_state_scenario(restart: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exact_acquisition_finds_a_provider_through_a_directory_without_wants() {
     let network = TestNetwork::new();
-    let directory_endpoint =
-        test_endpoint(&network, triblespace_net::identity::iroh_secret(&key(0xA2))).await;
+    let (directory_key, server_key, reader_key) = (key(0xA2), key(0xB2), key(0xC2));
+    let directory_endpoint = test_endpoint(&network, identity(&directory_key)).await;
     let directory_id = directory_endpoint.id();
     let server_endpoint =
-        test_endpoint(&network, triblespace_net::identity::iroh_secret(&key(0xB2))).await;
+        test_endpoint(&network, identity(&server_key)).await;
     let reader_endpoint =
-        test_endpoint(&network, triblespace_net::identity::iroh_secret(&key(0xC2))).await;
+        test_endpoint(&network, identity(&reader_key)).await;
 
     let mut server_store = MemoryRepo::default();
     let payload = Bytes::from_source(b"selected foreground attachment".to_vec());
@@ -445,11 +456,11 @@ async fn exact_acquisition_finds_a_provider_through_a_directory_without_wants() 
     let unrelated = server_store
         .put::<UnknownBlob, _>(Bytes::from_source(b"unselected attachment".to_vec()))
         .unwrap();
-    let mut directory = bring_up(directory_endpoint, MemoryRepo::default(), None).await;
-    let mut server = bring_up(server_endpoint, server_store, Some(directory_id)).await;
+    let mut directory = bring_up(directory_endpoint, &directory_key, MemoryRepo::default(), None).await;
+    let mut server = bring_up(server_endpoint, &server_key, server_store, Some(directory_id)).await;
     // This process knows only the directory, not the provider. None of these
     // peers activates a collection: H acquisition is independent of repair.
-    let mut reader = bring_up(reader_endpoint, MemoryRepo::default(), Some(directory_id)).await;
+    let mut reader = bring_up(reader_endpoint, &reader_key, MemoryRepo::default(), Some(directory_id)).await;
     let before = reader.snapshot().unwrap();
     directory.refresh();
     server.refresh();
@@ -487,20 +498,20 @@ async fn exact_acquisition_finds_a_provider_through_a_directory_without_wants() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exact_fetch_completes_on_a_plain_thread_with_its_own_runtime() {
     let network = TestNetwork::new();
-    let directory_endpoint =
-        test_endpoint(&network, triblespace_net::identity::iroh_secret(&key(0xA3))).await;
+    let (directory_key, server_key, reader_key) = (key(0xA3), key(0xB3), key(0xC3));
+    let directory_endpoint = test_endpoint(&network, identity(&directory_key)).await;
     let directory_id = directory_endpoint.id();
     let server_endpoint =
-        test_endpoint(&network, triblespace_net::identity::iroh_secret(&key(0xB3))).await;
+        test_endpoint(&network, identity(&server_key)).await;
     let reader_endpoint =
-        test_endpoint(&network, triblespace_net::identity::iroh_secret(&key(0xC3))).await;
+        test_endpoint(&network, identity(&reader_key)).await;
 
     let mut server_store = MemoryRepo::default();
     let payload = Bytes::from_source(b"a payload fetched off the host runtime".to_vec());
     let handle = server_store.put::<UnknownBlob, _>(payload.clone()).unwrap();
-    let mut directory = bring_up(directory_endpoint, MemoryRepo::default(), None).await;
-    let mut server = bring_up(server_endpoint, server_store, Some(directory_id)).await;
-    let mut reader = bring_up(reader_endpoint, MemoryRepo::default(), Some(directory_id)).await;
+    let mut directory = bring_up(directory_endpoint, &directory_key, MemoryRepo::default(), None).await;
+    let mut server = bring_up(server_endpoint, &server_key, server_store, Some(directory_id)).await;
+    let mut reader = bring_up(reader_endpoint, &reader_key, MemoryRepo::default(), Some(directory_id)).await;
     directory.refresh();
     server.refresh();
     reader.refresh();

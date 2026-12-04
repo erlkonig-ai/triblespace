@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use iroh::Endpoint;
 use iroh::endpoint::presets;
 use iroh::test_utils::test_transport::TestNetwork;
@@ -37,11 +37,14 @@ fn select(store: &mut MemoryRepo, key: &SigningKey, collection: CollectionHandle
     write_sync_selection(store, config, key, collection, true).unwrap();
 }
 
+/// An endpoint authenticating with the ML-DSA-44 key derived from the same
+/// seed bytes as `key`, the node's pile key (test-only).
 async fn endpoint(network: &TestNetwork, key: &SigningKey) -> Endpoint {
-    let secret = triblespace_net::identity::iroh_secret(key);
-    let transport = network.create_transport(secret.public()).unwrap();
-    Endpoint::builder(presets::N0)
-        .secret_key(secret)
+    let identity = iroh::MlDsa44SecretKey::from_seed(&key.to_bytes()).unwrap();
+    let transport = network.create_transport(identity.endpoint_id()).unwrap();
+    Endpoint::builder(presets::Minimal)
+        .crypto_provider(triblespace_net::transport::iroh::transport_crypto_provider())
+        .identity(identity)
         .relay_mode(iroh::RelayMode::Disabled)
         .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
         .add_custom_transport(transport)
@@ -54,20 +57,22 @@ async fn endpoint(network: &TestNetwork, key: &SigningKey) -> Endpoint {
 }
 
 /// A host whose first contact, when its pile names nobody, is `daemon`.
+/// `authority` is the key the pile's configuration is written under.
 async fn bring_up(
     endpoint: Endpoint,
+    authority: &SigningKey,
     store: MemoryRepo,
     daemon: Option<EndpointId>,
     provider_publication_budget: Option<u64>,
 ) -> (Peer<MemoryRepo>, JoinHandle<()>) {
     let id = endpoint.id();
     let config = PeerConfig {
-        daemon: daemon.map(|daemon| VerifyingKey::from_bytes(daemon.as_bytes()).unwrap()),
+        daemon: daemon.map(host::SyncDaemon::endpoint),
         provider_publication_budget,
         bind: None,
     };
     let harness = triblespace_net::transport::iroh::bind_with_endpoint(endpoint).await;
-    let (sender, receiver, wiring) = host::wire(id);
+    let (sender, receiver, wiring) = host::wire(id, authority.verifying_key());
     let owner = tokio::spawn(host::run_host(harness, config, wiring));
     (Peer::with_wiring(store, sender, receiver), owner)
 }
@@ -149,9 +154,9 @@ async fn descriptor_provider_bootstraps_open_collection_through_directory_only()
     ));
     source_store.insert(record).unwrap();
     let (mut directory, directory_owner) =
-        bring_up(directory_endpoint, MemoryRepo::default(), None, Some(0)).await;
+        bring_up(directory_endpoint, &key(0xE1), MemoryRepo::default(), None, Some(0)).await;
     let (mut source, source_owner) =
-        bring_up(source_endpoint, source_store, Some(directory_id), None).await;
+        bring_up(source_endpoint, &source_key, source_store, Some(directory_id), None).await;
     source.activate_collection(collection);
     drive_until(&mut [&mut directory, &mut source], |peers| {
         let health = peers[1].health();
@@ -163,7 +168,7 @@ async fn descriptor_provider_bootstraps_open_collection_through_directory_only()
     // Reader knows only the directory. The directory neither activates C nor
     // holds its descriptor, and the source does not know the reader endpoint.
     let (mut reader, reader_owner) =
-        bring_up(reader_endpoint, reader_store, Some(directory_id), Some(0)).await;
+        bring_up(reader_endpoint, &key(0xE3), reader_store, Some(directory_id), Some(0)).await;
     reader.activate_collection(collection);
     drive_until(&mut [&mut directory, &mut source, &mut reader], |peers| {
         contains(peers[2], record)
@@ -217,9 +222,9 @@ async fn inactive_descriptor_cache_is_discoverable_but_never_a_repair_participan
         .unwrap()
         .handle();
     let (mut directory, directory_owner) =
-        bring_up(directory_endpoint, MemoryRepo::default(), None, Some(0)).await;
+        bring_up(directory_endpoint, &key(0xF1), MemoryRepo::default(), None, Some(0)).await;
     let (mut cache, cache_owner) =
-        bring_up(cache_endpoint, cache_store, Some(directory_id), None).await;
+        bring_up(cache_endpoint, &key(0xF2), cache_store, Some(directory_id), None).await;
     // Resident blobs advertise normally without any active collection.
     cache.refresh();
     drive_until(&mut [&mut directory, &mut cache], |peers| {
@@ -233,7 +238,7 @@ async fn inactive_descriptor_cache_is_discoverable_but_never_a_repair_participan
     // C to peer; the cache does not select C.
     select(&mut reader_store, &key(0xF3), collection);
     let (mut reader, reader_owner) =
-        bring_up(reader_endpoint, reader_store, Some(directory_id), Some(0)).await;
+        bring_up(reader_endpoint, &key(0xF3), reader_store, Some(directory_id), Some(0)).await;
     assert!(
         !reader
             .snapshot()

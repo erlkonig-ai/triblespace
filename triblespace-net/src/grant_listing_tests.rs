@@ -30,7 +30,7 @@ impl Node {
     fn new(byte: u8) -> Self {
         let key = key(byte);
         Self {
-            grants: Grants::new(key.verifying_key().to_bytes()),
+            grants: Grants::new(crate::identity::seeded_id(&key)),
             key,
             store: MemoryRepo::default(),
             active: ActiveCollections::new(),
@@ -46,7 +46,7 @@ impl Node {
             self.store.snapshot().unwrap(),
             &self.active,
             &self.active,
-            self.key.verifying_key(),
+            crate::identity::seeded_id(&self.key), self.key.verifying_key(),
             None,
             None,
             StoreChanges::ALL,
@@ -837,7 +837,7 @@ fn health_reports_the_grant_index_root_and_the_peer_s_listing() {
         .summary();
     assert_eq!((index.leaf_count(), evidence.leaf_count()), (1, 3));
 
-    let health = Health::new(iroh_base::EndpointId::from_bytes(&id(&host.key)).unwrap());
+    let health = Health::new(iroh_base::EndpointId::from_raw(crate::identity::seeded_id(&host.key)));
     let (linked, _) = open_to(&mut host, id(&owner), 1);
     hear(&mut host, &linked, vec![(c, index)]);
     assert!(host.grants.publish(&health));
@@ -916,7 +916,7 @@ fn agreement(health: &crate::health::Health, resource: CollectionHandle, peer: P
 }
 
 fn health_of(node: &Node) -> crate::health::Health {
-    crate::health::Health::new(iroh_base::EndpointId::from_bytes(&id(&node.key)).unwrap())
+    crate::health::Health::new(iroh_base::EndpointId::from_raw(crate::identity::seeded_id(&node.key)))
 }
 
 /// While the peer's grants over R differ, its listing and the agreement

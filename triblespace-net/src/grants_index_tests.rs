@@ -57,8 +57,10 @@ pub(crate) fn key(byte: u8) -> SigningKey {
     SigningKey::from_bytes(&[byte; 32])
 }
 
+/// The peer a v5 key is: its key handle, as the grant index names
+/// participants and a transport would name the peer. Never the key bytes.
 pub(crate) fn id(key: &SigningKey) -> [u8; 32] {
-    key.verifying_key().to_bytes()
+    crate::peer_keys::ed25519_handle(&key.verifying_key())
 }
 
 /// A definition that invokes the test action and, when `delegable`, may
@@ -520,7 +522,7 @@ fn collection_evidence_is_a_superset_of_its_indexed_grants() {
         store.snapshot().unwrap(),
         &active,
         &active,
-        owner.verifying_key(),
+        crate::identity::seeded_id(&owner), owner.verifying_key(),
         None,
         None,
         StoreChanges::ALL,

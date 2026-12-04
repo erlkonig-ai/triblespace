@@ -322,8 +322,8 @@ async fn find_value_is_served_under_the_dht_tag() {
     let client = Node::join(&net, &key(1));
     let server = Node::join(&net, &key(2));
     let locator = [7; 32];
-    let lease = (key(3).verifying_key().to_bytes(), [3; 32]);
-    let route = key(4).verifying_key().to_bytes();
+    let lease = (crate::identity::seeded_id(&key(3)), [3; 32]);
+    let route = crate::identity::seeded_id(&key(4));
     assert!(server.client.providers.lock().unwrap().put(
         locator,
         lease.0,

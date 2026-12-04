@@ -20,6 +20,10 @@ impl Conn for AcceptedConn {
         self.inner.remote_id()
     }
 
+    fn remote_key(&self) -> Option<std::sync::Arc<[u8]>> {
+        self.inner.remote_key()
+    }
+
     async fn open_bi(&self) -> anyhow::Result<(Self::SendHalf, Self::RecvHalf)> {
         self.inner.open_bi().await
     }
@@ -70,7 +74,7 @@ async fn saturated_requests_complete_without_closing_connection(connection_count
     );
     let provider_key = SigningKey::from_bytes(&[111; 32]);
     let client_key = SigningKey::from_bytes(&[112; 32]);
-    let provider = provider_key.verifying_key().to_bytes();
+    let provider = crate::identity::seeded_id(&provider_key);
     let mut provider_harness = net.join(&provider_key);
     let client_harness = net.join(&client_key);
     let (snapshot_tx, snapshot) = tokio::sync::watch::channel(None);

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use anybytes::Bytes;
 use ed25519_dalek::SigningKey;
-use iroh_base::EndpointId;
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::clock::{self, VirtualClock};
 use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
@@ -29,8 +28,8 @@ use triblespace_net::transport::sim::{SimConfig, SimNet};
 
 /// A host whose peers are the quorum roots its pile names.
 fn bring_up(net: &SimNet, key: &SigningKey, store: MemoryRepo) -> Peer<MemoryRepo> {
-    let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
-    let (sender, receiver, wiring) = host::wire(id);
+    let id = triblespace_net::identity::seeded_identity(key).endpoint_id();
+    let (sender, receiver, wiring) = host::wire(id, key.verifying_key());
     tokio::task::spawn_local(host::run_host(
         net.join(key),
         PeerConfig {
@@ -116,9 +115,9 @@ fn periodic_pushes_recover_a_healed_partition_beside_a_healthy_replica() {
         let a_key = SigningKey::from_bytes(&[121; 32]);
         let b_key = SigningKey::from_bytes(&[122; 32]);
         let c_key = SigningKey::from_bytes(&[123; 32]);
-        let a_id = a_key.verifying_key().to_bytes();
-        let b_id = b_key.verifying_key().to_bytes();
-        let c_id = c_key.verifying_key().to_bytes();
+        let a_id = triblespace_net::transport::sim::peer_id(&a_key);
+        let b_id = triblespace_net::transport::sim::peer_id(&b_key);
+        let c_id = triblespace_net::transport::sim::peer_id(&c_key);
         let roots = [
             a_key.verifying_key(),
             b_key.verifying_key(),

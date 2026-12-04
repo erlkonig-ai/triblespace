@@ -339,7 +339,10 @@ fn serving_handoff_keeps_only_the_latest_coherent_observation() {
     let unavailable = CollectionHandle::new([0xFE; 32]);
     selected.insert(&PatchEntry::new(&unavailable.raw));
     let (sender, _evidence, mut wiring) =
-        super::wire(iroh_base::EndpointId::from_bytes(local.as_bytes()).unwrap());
+        super::wire(
+            iroh_base::EndpointId::from_raw(crate::peer_keys::ed25519_handle(&local)),
+            local,
+        );
     assert!(!wiring.snapshot.has_changed().unwrap());
     let mut retired = Vec::new();
     let mut newest_blob = None;
@@ -357,7 +360,7 @@ fn serving_handoff_keeps_only_the_latest_coherent_observation() {
             fixture.snapshot(),
             &selected,
             &selected,
-            local,
+            crate::peer_keys::ed25519_handle(&local), local,
             None,
             None,
             StoreChanges::ALL,
@@ -393,13 +396,16 @@ fn serving_handoff_withdrawal_recovery_and_last_owner_drop_are_observable() {
     let collection = fixture.collection.handle();
     let selected = active(collection);
     let (sender, _evidence, mut wiring) =
-        super::wire(iroh_base::EndpointId::from_bytes(local.as_bytes()).unwrap());
+        super::wire(
+            iroh_base::EndpointId::from_raw(crate::peer_keys::ed25519_handle(&local)),
+            local,
+        );
     let mut install = |selected: &ActiveCollections| {
         let serving = StoreSnapshot::from_store_changes(
             fixture.snapshot(),
             selected,
             selected,
-            local,
+            crate::peer_keys::ed25519_handle(&local), local,
             None,
             None,
             StoreChanges::ALL,
@@ -459,9 +465,11 @@ async fn landing_publishes_one_observation_that_the_connection_table_serves() {
 
     let mut fixture = Fixture::new();
     let collection = fixture.collection.handle();
-    let local = fixture.root.verifying_key().to_bytes();
-    let (sender, receiver, wiring) =
-        super::wire(iroh_base::EndpointId::from_bytes(&local).unwrap());
+    let local = crate::identity::seeded_id(&fixture.root);
+    let (sender, receiver, wiring) = super::wire(
+        iroh_base::EndpointId::from_raw(local),
+        fixture.root.verifying_key(),
+    );
     let store = std::mem::take(&mut fixture.store);
     let mut peer = crate::peer::Peer::with_wiring(store, sender, receiver);
     peer.activate_collection(collection);
@@ -578,7 +586,7 @@ fn record_only_observations_reuse_a_list_only_locator_inventory() {
         before.clone(),
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         None,
         None,
         StoreChanges::ALL,
@@ -597,7 +605,7 @@ fn record_only_observations_reuse_a_list_only_locator_inventory() {
         after.clone(),
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         Some(&before),
         Some(&first),
         changes,
@@ -606,7 +614,7 @@ fn record_only_observations_reuse_a_list_only_locator_inventory() {
     assert_eq!(before.locator_enumerations.load(Ordering::Relaxed), 1);
     assert_eq!(second.bearer_locators(), first.bearer_locators());
     // Without a known prior store observation, equality cannot justify reuse.
-    StoreSnapshot::from_store_changes(after, &active, &active, local, None, Some(&second), changes)
+    StoreSnapshot::from_store_changes(after, &active, &active, crate::peer_keys::ed25519_handle(&local), local, None, Some(&second), changes)
         .unwrap();
     assert_eq!(before.locator_enumerations.load(Ordering::Relaxed), 2);
 }
@@ -621,7 +629,7 @@ fn unrelated_blob_arrivals_reuse_records_without_enumeration() {
         before.clone(),
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         None,
         None,
         StoreChanges::ALL,
@@ -641,7 +649,7 @@ fn unrelated_blob_arrivals_reuse_records_without_enumeration() {
             after.clone(),
             &active,
             &active,
-            local,
+            crate::peer_keys::ed25519_handle(&local), local,
             Some(&before),
             Some(&serving_before),
             changes,
@@ -671,7 +679,7 @@ fn proof_arrival_refreshes_authorization_without_record_enumeration() {
         before.clone(),
         &active,
         &active,
-        reader,
+        crate::peer_keys::ed25519_handle(&reader), reader,
         None,
         None,
         StoreChanges::ALL,
@@ -696,7 +704,7 @@ fn proof_arrival_refreshes_authorization_without_record_enumeration() {
         after,
         &active,
         &active,
-        reader,
+        crate::peer_keys::ed25519_handle(&reader), reader,
         Some(&before),
         Some(&serving_before),
         changes,
@@ -729,7 +737,7 @@ fn new_commit_updates_the_record_summary_without_reenumeration() {
         before.clone(),
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         None,
         None,
         StoreChanges::ALL,
@@ -749,7 +757,7 @@ fn new_commit_updates_the_record_summary_without_reenumeration() {
         after.clone(),
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         Some(&before),
         Some(&serving_before),
         changes,
@@ -777,7 +785,7 @@ fn new_commit_updates_the_record_summary_without_reenumeration() {
         before.clone(),
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         Some(&after),
         Some(&serving_after),
         before.changes_since(&after),
@@ -825,7 +833,7 @@ fn cold_collection_activation_enumerates_even_with_a_blob_only_change_mask() {
         before.clone(),
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         None,
         None,
         StoreChanges::ALL,
@@ -853,7 +861,7 @@ fn cold_collection_activation_enumerates_even_with_a_blob_only_change_mask() {
         after,
         &active,
         &active,
-        local,
+        crate::peer_keys::ed25519_handle(&local), local,
         Some(&before),
         Some(&serving_before),
         changes,
@@ -923,7 +931,7 @@ fn arriving_read_definition_refreshes_admission_with_same_wake_root_and_record_l
         before.clone(),
         &active,
         &active,
-        reader,
+        crate::peer_keys::ed25519_handle(&reader), reader,
         None,
         None,
         StoreChanges::ALL,
@@ -952,7 +960,7 @@ fn arriving_read_definition_refreshes_admission_with_same_wake_root_and_record_l
         after,
         &active,
         &active,
-        reader,
+        crate::peer_keys::ed25519_handle(&reader), reader,
         Some(&before),
         Some(&serving_before),
         changes,
@@ -1088,7 +1096,7 @@ impl ScopedFixture {
             snapshot.clone(),
             selected,
             selected,
-            self.local,
+            crate::peer_keys::ed25519_handle(&self.local), self.local,
             previous.map(|previous| &previous.0),
             previous.map(|previous| &previous.1),
             changes,

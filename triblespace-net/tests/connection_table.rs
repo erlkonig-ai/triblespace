@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use iroh::endpoint::{ReadError, VarInt, WriteError, presets};
 use iroh::{Endpoint, test_utils::test_transport::TestNetwork};
-use iroh_base::SecretKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use triblespace_net::connection::{Connection, ConnectionTable, RESET_UNKNOWN, Service};
 use triblespace_net::protocol::TAG_DHT;
@@ -16,10 +15,11 @@ use triblespace_net::transport::iroh::{IrohConn, IrohTransport, bind_with_endpoi
 use triblespace_net::transport::{Conn, Harness, PeerId, RecvStream, SendStream, Transport};
 
 async fn endpoint(network: &TestNetwork) -> Endpoint {
-    let key = SecretKey::generate();
-    let transport = network.create_transport(key.public()).unwrap();
-    Endpoint::builder(presets::N0)
-        .secret_key(key)
+    let identity = iroh::MlDsa44SecretKey::generate().unwrap();
+    let transport = network.create_transport(identity.endpoint_id()).unwrap();
+    Endpoint::builder(presets::Minimal)
+        .crypto_provider(triblespace_net::transport::iroh::transport_crypto_provider())
+        .identity(identity)
         .relay_mode(iroh::RelayMode::Disabled)
         .add_custom_transport(transport)
         .clear_ip_transports()

@@ -54,7 +54,7 @@ fn key(byte: u8) -> SigningKey {
 }
 
 fn id(key: &SigningKey) -> PeerId {
-    key.verifying_key().to_bytes()
+    triblespace_net::transport::sim::peer_id(key)
 }
 
 fn virtual_clock() -> Arc<VirtualClock> {
@@ -92,7 +92,7 @@ fn bring_up<T: Transport>(
     key: &SigningKey,
     store: MemoryRepo,
 ) -> Peer<MemoryRepo> {
-    let (sender, receiver, wiring) = host::wire(EndpointId::from_bytes(&id(key)).unwrap());
+    let (sender, receiver, wiring) = host::wire(EndpointId::from_raw(id(key)), key.verifying_key());
     tokio::task::spawn_local(host::run_host(
         harness,
         PeerConfig {
@@ -135,11 +135,12 @@ async fn until<T>(
     panic!("no {what} within {seconds} s");
 }
 
-/// Hold the collection `name` names, which anyone may read and `writers` may
-/// write.
-fn hold(store: &mut MemoryRepo, name: &str, writers: &[&SigningKey]) -> CollectionHandle {
-    let writers = AdmissionPolicy::quorum(writers.iter().map(|key| key.verifying_key()), 1, None);
-    let policy = CollectionPolicy::new(AdmissionPolicy::Open, writers.unwrap());
+/// Hold the collection `name` names, which anyone may read and write: an
+/// explicit Open policy for each action, which core admission honours for an
+/// authenticated ML-DSA-44 peer. These tests are about reconciliation, not
+/// who may take part; a v5 Ed25519 writer quorum admits no `/38` peer.
+fn hold(store: &mut MemoryRepo, name: &str) -> CollectionHandle {
+    let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
     store.collection(name, policy).unwrap().handle()
 }
 
@@ -333,9 +334,9 @@ fn one_hundred_thirty_collections_converge_both_ways_within_the_push_estimate() 
         let mut collections = Vec::new();
         for index in 0..COLLECTIONS {
             let name = format!("collection {index}");
-            let collection = hold(&mut owner_store, &name, &[&owner_key, &reader_key]);
+            let collection = hold(&mut owner_store, &name);
             assert_eq!(
-                hold(&mut reader_store, &name, &[&owner_key, &reader_key]),
+                hold(&mut reader_store, &name),
                 collection
             );
             commit(&mut owner_store, &owner_key, collection, name.as_bytes());
@@ -433,8 +434,8 @@ fn a_partition_ends_the_peering_and_the_walk_after_the_heal_carries_only_what_wa
         let (owner_id, reader_id) = (id(&owner_key), id(&reader_key));
         let mut owner_store = MemoryRepo::default();
         let mut reader_store = MemoryRepo::default();
-        let collection = hold(&mut owner_store, "cut", &[&owner_key]);
-        assert_eq!(hold(&mut reader_store, "cut", &[&owner_key]), collection);
+        let collection = hold(&mut owner_store, "cut");
+        assert_eq!(hold(&mut reader_store, "cut"), collection);
         for index in 0..BEFORE {
             commit(
                 &mut owner_store,
@@ -519,7 +520,7 @@ fn a_partition_ends_the_peering_and_the_walk_after_the_heal_carries_only_what_wa
     });
 }
 
-/// Three roots of one collection. Y holds three hundred records and X those
+/// Three peers of one Open collection. Y holds three hundred records and X those
 /// and three hundred more; Z holds nothing and reaches Y first, which
 /// pushes it Y's three hundred. When Z then peers with X, their cached RIBLT
 /// walk decodes only the difference: exactly X's own three hundred cross.
@@ -529,13 +530,12 @@ fn a_receiver_holding_records_from_a_third_peer_receives_only_the_difference() {
         let net = SimNet::new(0x5EC0_0009, SimConfig::default());
         let [x_key, y_key, z_key] = [70, 71, 72].map(key);
         let [x_id, y_id, z_id] = [&x_key, &y_key, &z_key].map(id);
-        let roots = [&x_key, &y_key, &z_key];
         let mut x_store = MemoryRepo::default();
         let mut y_store = MemoryRepo::default();
         let mut z_store = MemoryRepo::default();
-        let collection = hold(&mut x_store, "shared", &roots);
-        assert_eq!(hold(&mut y_store, "shared", &roots), collection);
-        assert_eq!(hold(&mut z_store, "shared", &roots), collection);
+        let collection = hold(&mut x_store, "shared");
+        assert_eq!(hold(&mut y_store, "shared"), collection);
+        assert_eq!(hold(&mut z_store, "shared"), collection);
         let shared = (0..300_u64)
             .map(|index| commit(&mut y_store, &y_key, collection, &index.to_be_bytes()))
             .collect::<Vec<_>>();
@@ -624,7 +624,7 @@ fn seventeen_neighbours_hold_recon_while_blob_streams_run() {
         let hub_key = key(30);
         let names = ["odd", "even"];
         let mut store = MemoryRepo::default();
-        let collections = names.map(|name| hold(&mut store, name, &[&hub_key]));
+        let collections = names.map(|name| hold(&mut store, name));
         for collection in collections {
             select(&mut store, &hub_key, collection);
         }
@@ -636,7 +636,7 @@ fn seventeen_neighbours_hold_recon_while_blob_streams_run() {
             .map(|index| {
                 let key = key(40 + index);
                 let mut store = MemoryRepo::default();
-                let collection = hold(&mut store, names[usize::from(index % 2)], &[&hub_key]);
+                let collection = hold(&mut store, names[usize::from(index % 2)]);
                 select(&mut store, &key, collection);
                 let mut leaf = bring_up(net.join(&key), &key, store);
                 leaf.activate_collection(collection);
@@ -693,7 +693,7 @@ fn a_peer_that_stops_reading_recon_loses_its_connection() {
         let host_key = key(10);
         let host_id = id(&host_key);
         let mut store = MemoryRepo::default();
-        let collection = hold(&mut store, "stalled", &[&host_key]);
+        let collection = hold(&mut store, "stalled");
         select(&mut store, &host_key, collection);
         let mut host = bring_up(net.join(&host_key), &host_key, store);
         host.activate_collection(collection);
@@ -828,7 +828,7 @@ fn a_neighbour_whose_recon_ends_comes_back_through_a_fresh_dial() {
         let (host_id, peer_id) = (id(&host_key), id(&peer_key));
         let mut store = MemoryRepo::default();
         let collections = ["first", "second"].map(|name| {
-            let collection = hold(&mut store, name, &[&host_key, &peer_key]);
+            let collection = hold(&mut store, name);
             select(&mut store, &host_key, collection);
             collection
         });
@@ -915,7 +915,7 @@ fn a_key_that_ends_every_recon_is_dialled_once_per_reshuffle_interval() {
         let peer_key = key(13);
         let (host_id, peer_id) = (id(&host_key), id(&peer_key));
         let mut store = MemoryRepo::default();
-        let collection = hold(&mut store, "ended", &[&host_key, &peer_key]);
+        let collection = hold(&mut store, "ended");
         select(&mut store, &host_key, collection);
         let mut host = bring_up(net.join(&host_key), &host_key, store);
         let (mut opened, _closed) = driven(&net, &peer_key);

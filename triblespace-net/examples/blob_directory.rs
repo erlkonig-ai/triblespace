@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use iroh_base::{EndpointId, SecretKey};
+use iroh_base::EndpointId;
 use tokio::time::timeout;
 use triblespace_core::repo::pile::Pile;
 use triblespace_core::repo::{BlobStoreList, SnapshotSource};
@@ -102,7 +102,10 @@ async fn main() -> Result<()> {
     };
     let harness = timeout(
         DEADLINE,
-        triblespace_net::transport::iroh::bind(SecretKey::generate(), &config),
+        triblespace_net::transport::iroh::bind(
+            iroh::MlDsa44SecretKey::generate().map_err(|_| anyhow!("ML-DSA-44 key unavailable"))?,
+            &config,
+        ),
     )
     .await
     .context("endpoint bind deadline")??;

@@ -8,7 +8,6 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ed25519_dalek::SigningKey;
-use iroh_base::EndpointId;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::blob::encodings::utf8string::UTF8String;
 use triblespace_core::blob::{Blob, IntoBlob};
@@ -75,9 +74,9 @@ fn grant(
 /// route, so the warmup of its active collections finds no holder of a
 /// definition it lacks, and what it holds came by the exchange.
 fn bring_up(net: &SimNet, key: &SigningKey, store: MemoryRepo) -> Peer<MemoryRepo> {
-    let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
+    let id = triblespace_net::identity::seeded_identity(key).endpoint_id();
     let harness = net.join(key);
-    let (sender, receiver, wiring) = host::wire(id);
+    let (sender, receiver, wiring) = host::wire(id, key.verifying_key());
     tokio::task::spawn_local(host::run_host(
         harness,
         PeerConfig {
@@ -154,8 +153,8 @@ fn discovery_brings_a_read_grantee_its_grant_and_descriptor() {
         subject.refresh();
         advance(&clock, &mut [&mut owner, &mut subject], 5).await;
         let (owner_id, subject_id) = (
-            owner_key.verifying_key().to_bytes(),
-            subject_key.verifying_key().to_bytes(),
+            triblespace_net::transport::sim::peer_id(&owner_key),
+            triblespace_net::transport::sim::peer_id(&subject_key),
         );
         assert_eq!(net.dial_count(owner_id, subject_id), 0);
 
@@ -333,9 +332,9 @@ fn a_custom_definition_credential_is_admitted_after_its_definition_is_fetched() 
                 peer.activate_collection(collection);
             }
             let (owner_id, acceptor_id, reader_id) = (
-                owner_key.verifying_key().to_bytes(),
-                acceptor_key.verifying_key().to_bytes(),
-                reader_key.verifying_key().to_bytes(),
+                triblespace_net::transport::sim::peer_id(&owner_key),
+                triblespace_net::transport::sim::peer_id(&acceptor_key),
+                triblespace_net::transport::sim::peer_id(&reader_key),
             );
             // The acceptor's discovery dials C's root, so the acceptor is
             // connected to the owner before the reader asks.

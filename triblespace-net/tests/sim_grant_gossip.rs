@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anybytes::Bytes;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use iroh_base::EndpointId;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use triblespace_core::blob::encodings::UnknownBlob;
@@ -107,7 +107,7 @@ fn key(byte: u8) -> SigningKey {
 }
 
 fn id(key: &SigningKey) -> PeerId {
-    key.verifying_key().to_bytes()
+    triblespace_net::transport::sim::peer_id(key)
 }
 
 fn virtual_clock() -> Arc<VirtualClock> {
@@ -144,7 +144,7 @@ fn bring_up<T: Transport>(
     key: &SigningKey,
     store: MemoryRepo,
 ) -> Peer<MemoryRepo> {
-    let (sender, receiver, wiring) = host::wire(EndpointId::from_bytes(&id(key)).unwrap());
+    let (sender, receiver, wiring) = host::wire(EndpointId::from_raw(id(key)), key.verifying_key());
     tokio::task::spawn_local(host::run_host(
         harness,
         PeerConfig {
@@ -2049,8 +2049,12 @@ type Wired = (
 );
 
 /// A host on `harness` that accepts connections and has observed no store.
-fn bring_up_cold<T: Transport>(harness: Harness<T>, key: &SigningKey, daemon: Option<VerifyingKey>) -> Wired {
-    let (sender, receiver, wiring) = host::wire(EndpointId::from_bytes(&id(key)).unwrap());
+fn bring_up_cold<T: Transport>(
+    harness: Harness<T>,
+    key: &SigningKey,
+    daemon: Option<host::SyncDaemon>,
+) -> Wired {
+    let (sender, receiver, wiring) = host::wire(EndpointId::from_raw(id(key)), key.verifying_key());
     tokio::task::spawn_local(host::run_host(
         harness,
         PeerConfig {
@@ -2485,7 +2489,11 @@ fn a_host_that_never_observes_keeps_its_connection() {
             let (s_harness, taps) = net.tap(&shared.s);
             let mut wh =
                 bring_up(net.join(&shared.w), &shared.w, std::mem::take(&mut shared.wp.store));
-            let (sender, _receiver) = bring_up_cold(s_harness, &shared.s, Some(shared.w.verifying_key()));
+            let (sender, _receiver) = bring_up_cold(
+                s_harness,
+                &shared.s,
+                Some(host::SyncDaemon::endpoint(EndpointId::from_raw(id(&shared.w)))),
+            );
             wh.refresh();
             let fetch = async |wh: &mut Peer<MemoryRepo>, handle: CollectionHandle| {
                 let mut fetch =
@@ -2978,7 +2986,7 @@ impl Contacts {
             .collect();
         let mut wh =
             bring_up(net.join(&granted.w), &granted.w, std::mem::take(&mut granted.wp.store));
-        let daemon = Some(granted.w.verifying_key());
+        let daemon = Some(host::SyncDaemon::endpoint(EndpointId::from_raw(id(&granted.w))));
         let (sender, receiver) = bring_up_cold(s_harness, &granted.s, daemon);
         let store = std::mem::take(&mut granted.sp.store);
         let mut sh = Peer::with_wiring(store, sender, receiver);

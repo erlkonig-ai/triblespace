@@ -36,13 +36,13 @@ fn object_store_s3_client_builds() {
 /// with the transport's explicit provider. Binding does not wait for relays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_sync_endpoint_binds() {
-    let secret = iroh_base::SecretKey::from_bytes(&[21; 32]);
+    let identity = iroh_base::MlDsa44SecretKey::from_seed(&[21; 32]).unwrap();
     let config = triblespace_net::host::PeerConfig {
         daemon: None,
         provider_publication_budget: Some(0),
         bind: Some("127.0.0.1:0".parse::<SocketAddr>().unwrap()),
     };
-    let harness = triblespace_net::transport::iroh::bind(secret, &config)
+    let harness = triblespace_net::transport::iroh::bind(identity, &config)
         .await
         .expect("production endpoint binds");
     use triblespace_net::transport::Transport as _;
