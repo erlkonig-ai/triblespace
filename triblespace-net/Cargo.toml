@@ -55,6 +55,10 @@ iroh = { version = "1.0", features = ["test-utils", "unstable-custom-transports"
 # The key-exchange tests read the negotiated group from noq's rustls
 # handshake data.
 noq-proto = { version = "1.4", default-features = false }
+# The cold-directory fixture (tests/pq_cold_directory.rs) runs an in-process
+# HTTP directory over the fork's statement store.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+iroh-dns = { version = "1.0", features = ["address-statement"] }
 
 [features]
 matched-probe-meter = []
