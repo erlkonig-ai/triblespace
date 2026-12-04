@@ -6,6 +6,8 @@
 //! it heals.
 #![cfg(feature = "sim")]
 
+mod roots;
+
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -58,7 +60,8 @@ fn test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A pile holding the collection `policy` names and its configuration.
+/// A pile holding the collection `policy` names, with `readers` and
+/// `writers` as its ML-DSA-44 roots ([`roots::hold`]), and its configuration.
 struct Pile {
     key: SigningKey,
     store: MemoryRepo,
@@ -67,12 +70,17 @@ struct Pile {
 }
 
 impl Pile {
-    fn new(key: SigningKey, policy: CollectionPolicy) -> Self {
+    fn new(
+        key: SigningKey,
+        policy: CollectionPolicy,
+        readers: &[&SigningKey],
+        writers: &[&SigningKey],
+    ) -> Self {
         let mut store = MemoryRepo::default();
         let config = store
             .collection(CONFIG_COLLECTION_NAME, private_policy(key.verifying_key()))
             .unwrap();
-        let collection = store.collection("peered", policy).unwrap().handle();
+        let collection = roots::hold(&mut store, "peered", policy, readers, writers);
         Self {
             key,
             store,
@@ -82,24 +90,18 @@ impl Pile {
     }
 }
 
-/// An owner's and a reader's piles of one collection, both holding the
-/// reader's READ grant, so each finds the other a candidate.
+/// An owner's and a reader's piles of one collection whose descriptor makes
+/// both READ roots, so each finds the other a candidate and admits it to
+/// read. The owner's v5 key admits its records.
 fn granted_pair(owner_key: &SigningKey, reader_key: &SigningKey) -> (Pile, Pile) {
     let policy = CollectionPolicy::new(
         AdmissionPolicy::direct(owner_key.verifying_key()),
         AdmissionPolicy::direct(owner_key.verifying_key()),
     );
-    let mut owner = Pile::new(owner_key.clone(), policy.clone());
-    let mut reader = Pile::new(reader_key.clone(), policy);
+    let readers = [owner_key, reader_key];
+    let owner = Pile::new(owner_key.clone(), policy.clone(), &readers, &[]);
+    let reader = Pile::new(reader_key.clone(), policy, &readers, &[]);
     assert_eq!(reader.collection, owner.collection);
-    let grant = CapabilityProof::new(
-        CapabilityResource::from(owner.collection),
-        owner_key,
-        read_capability(),
-        reader_key.verifying_key(),
-    );
-    owner.store.insert_proof(grant.clone()).unwrap();
-    reader.store.insert_proof(grant).unwrap();
     (owner, reader)
 }
 
@@ -530,8 +532,11 @@ fn a_writer_that_cannot_read_delivers_and_receives_nothing() {
             AdmissionPolicy::direct(owner_key.verifying_key()),
             AdmissionPolicy::direct(owner_key.verifying_key()),
         );
-        let mut owner_pile = Pile::new(owner_key.clone(), policy.clone());
-        let mut writer_pile = Pile::new(writer_key.clone(), policy);
+        // The owner is the READ root, the writer the WRITE root. The writer's
+        // v5 WRITE grant admits its record into the collection.
+        let (readers, writers) = ([&owner_key], [&writer_key]);
+        let mut owner_pile = Pile::new(owner_key.clone(), policy.clone(), &readers, &writers);
+        let mut writer_pile = Pile::new(writer_key.clone(), policy, &readers, &writers);
         let collection = owner_pile.collection;
         let write = grant(&owner_key, write_capability(), &writer_key, collection);
         writer_pile.store.insert_proof(write.clone()).unwrap();
@@ -614,17 +619,17 @@ fn a_writer_that_cannot_read_delivers_and_receives_nothing() {
 /// walked to its end and drawn again.
 ///
 /// Each of two readers asks for five of ten servers. Servers write but
-/// cannot read; they take part in C through their WRITE grants, so every
-/// grant over C reaches them, the readers' among them, and a server's
-/// candidates are the policy root, which is never on the network, and the
-/// readers it learned of. The partition puts each reader with five servers
+/// cannot read: C's descriptor makes the readers its ML-DSA-44 READ roots
+/// and the servers its WRITE roots, so every host is a candidate of every
+/// other, and the v5 policy root, whose key handle is never on the network,
+/// is a candidate through the grants it issued. The partition puts each reader with five servers
 /// from the start, and its neighbours, asked for or asking, are healthy
 /// servers of its own group. Its swaps walk its order to the end and
 /// draw it again, dialling every server of the other group at least twice.
 /// Once the partition heals, a reader's walk or its next swap brings in a
 /// server of the other group, and with it that group's new record.
-/// Credentials the readers present make them candidates of each other once
-/// they reach a common server, so the groups may also join reader to reader.
+/// The readers are candidates of each other as roots, so once the partition
+/// heals the groups may also join reader to reader.
 #[test]
 fn two_neighbour_groups_merge_after_their_partition_heals() {
     // SWAP_INTERVAL, which the peering task counts from its first tick with
@@ -647,16 +652,18 @@ fn two_neighbour_groups_merge_after_their_partition_heals() {
         );
         let readers = [key(101), key(102)];
         let servers = [110..115, 120..125].map(|keys| keys.map(key).collect::<Vec<_>>());
-        let mut server_piles = servers
-            .iter()
-            .flatten()
-            .map(|server| Pile::new(server.clone(), policy.clone()))
-            .collect::<Vec<_>>();
+        // The readers are the READ roots and the servers the WRITE roots, so
+        // every host is a candidate of every other.
+        let read_roots = readers.iter().collect::<Vec<_>>();
+        let write_roots = servers.iter().flatten().collect::<Vec<_>>();
+        let pile =
+            |key: &SigningKey| Pile::new(key.clone(), policy.clone(), &read_roots, &write_roots);
+        let mut server_piles = servers.iter().flatten().map(pile).collect::<Vec<_>>();
         let collection = server_piles[0].collection;
         let mut reader_piles = readers
             .iter()
             .map(|reader| {
-                let mut pile = Pile::new(reader.clone(), policy.clone());
+                let mut pile = pile(reader);
                 let read = grant(&root, read_capability(), reader, collection);
                 pile.store.insert_proof(read).unwrap();
                 pile
@@ -791,14 +798,16 @@ fn two_neighbour_groups_merge_after_their_partition_heals() {
 }
 
 /// JP's two-phase content bootstrap (2026-10-06) through whole hosts. A has
-/// no route at all; its pile holds a record of an Open collection that B
-/// signed, which makes B its one candidate (phase 1). The connection to B
+/// no route at all; its pile holds an Open collection whose descriptor names
+/// B as its one ML-DSA-44 root, which makes B its one candidate (phase 1).
+/// (B also signed a record A holds, but a v5 record names B's Ed25519 key,
+/// which is no host's id.) The connection to B
 /// puts B in A's routing table (phase 2), so the provider lookup of A's next
 /// draw has a contact, and through B it finds C: a provider of the
 /// collection that nothing in A's pile names. C reached B the same way,
-/// through B's record in its own pile, and published to B.
+/// through the root its own pile names, and published to B.
 #[test]
-fn a_host_with_no_routes_finds_a_provider_through_the_signer_its_pile_names() {
+fn a_host_with_no_routes_finds_a_provider_through_the_root_its_pile_names() {
     let _guard = test_guard();
     let clock = virtual_clock();
     clock.reset();
@@ -810,13 +819,17 @@ fn a_host_with_no_routes_finds_a_provider_through_the_signer_its_pile_names() {
     runtime.block_on(tokio::task::LocalSet::new().run_until(async {
         let net = SimNet::new(0x9EE7_1006, SimConfig::default());
         let [a_key, b_key, c_key] = [103, 104, 105].map(key);
-        let [a_id, b_id, c_id] = [&a_key, &b_key, &c_key].map(|key| triblespace_net::transport::sim::peer_id(&key));
+        let [a_id, b_id, c_id] =
+            [&a_key, &b_key, &c_key].map(|key| triblespace_net::transport::sim::peer_id(&key));
+        // B is the one root the descriptor names: a v5 record B signed
+        // names B's Ed25519 key, which is no host's id.
         let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
-        let mut b_pile = Pile::new(b_key.clone(), policy.clone());
+        let writers = [&b_key];
+        let mut b_pile = Pile::new(b_key.clone(), policy.clone(), &[], &writers);
         let collection = b_pile.collection;
         let record = commit(&mut b_pile.store, &b_key, collection, b"B's");
-        let mut a_pile = Pile::new(a_key.clone(), policy.clone());
-        let mut c_pile = Pile::new(c_key.clone(), policy);
+        let mut a_pile = Pile::new(a_key.clone(), policy.clone(), &[], &writers);
+        let mut c_pile = Pile::new(c_key.clone(), policy, &[], &writers);
         for pile in [&mut a_pile, &mut c_pile] {
             pile.store.insert(record).unwrap();
         }
