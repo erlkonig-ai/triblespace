@@ -848,3 +848,190 @@ fn a_host_with_no_routes_finds_a_provider_through_the_signer_its_pile_names() {
         assert!(net.dial_count(a_id, c_id) >= 1);
     }));
 }
+
+/// Resource control on the pull path (goal a5fcb3bb), after the push-gate lane's
+/// measurement: what a source this side chose can make it fetch. The owner,
+/// a READ root of C like the reader, keeps adding COMMITs signed by a key C's
+/// WRITE policy does not admit, each over its own 4 KiB data blob, beside a
+/// few of its own. The reader selects C, peers with the owner on its own and
+/// hydrates C in Shallow. Between rounds the link is cut and healed, so every
+/// round runs on a new connection with no agreed tree.
+///
+/// Shallow fetches a record's blobs only once that record is admitted: the
+/// owner's own blobs arrive, the inert ones do not, however many records
+/// there are (the records themselves are still kept; bounding them is a
+/// separate step). When the owner then grants the inert key WRITE, the same
+/// hydration fetches every one of them.
+#[test]
+fn shallow_hydration_fetches_the_blobs_of_admitted_records_only() {
+    const ROUNDS: usize = 2;
+    const PER_ROUND: usize = 150;
+    const OWN_PER_ROUND: usize = 3;
+    const BLOB: usize = 4096;
+    let _guard = test_guard();
+    let clock = virtual_clock();
+    clock.reset();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let net = SimNet::new(0x9EE7_B0D7, SimConfig::default());
+        let owner_key = key(121);
+        let reader_key = key(122);
+        let inert = key(123);
+        let (mut owner_pile, mut reader_pile) = granted_pair(&owner_key, &reader_key);
+        let collection = owner_pile.collection;
+        select(&mut owner_pile);
+        select(&mut reader_pile);
+        let (owner_id, reader_id) = (
+            owner_key.verifying_key().to_bytes(),
+            reader_key.verifying_key().to_bytes(),
+        );
+        let mut owner = bring_up(&net, &owner_key, owner_pile.store);
+        let mut reader = bring_up(&net, &reader_key, reader_pile.store);
+        owner.activate_collection(collection);
+        reader.activate_collection(collection);
+        reader.set_replication(ReplicationMode::Shallow, [collection]);
+        let mut reconciler = triblespace_net::reconcile::Reconciler::with_backoff(
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        )
+        .with_replication(ReplicationMode::Shallow, [collection])
+        .with_fetch_budget(Duration::from_secs(2));
+
+        // (records kept, data blobs kept) of what `minted` names.
+        let kept = |reader: &mut Peer<MemoryRepo>, minted: &[(CollectionRecord, [u8; 32])]| {
+            let snapshot = reader.snapshot().unwrap();
+            let records = minted
+                .iter()
+                .filter(|(record, _)| {
+                    snapshot
+                        .records()
+                        .unwrap()
+                        .any(|held| held.unwrap() == *record)
+                })
+                .count();
+            let blobs = minted
+                .iter()
+                .filter(|(_, data)| {
+                    BlobStoreGet::get::<Bytes, UnknownBlob>(
+                        &snapshot,
+                        triblespace_core::inline::Inline::new(*data),
+                    )
+                    .is_ok()
+                })
+                .count();
+            (records, blobs)
+        };
+        // Step the hosts and hydrate until `done`, at most 240 rounds.
+        async fn hydrate(
+            clock: &Arc<VirtualClock>,
+            owner: &mut Peer<MemoryRepo>,
+            reader: &mut Peer<MemoryRepo>,
+            reconciler: &mut triblespace_net::reconcile::Reconciler,
+            mut done: impl FnMut(&mut Peer<MemoryRepo>) -> bool,
+        ) {
+            for _ in 0..240 {
+                advance(clock, &mut [&mut *owner, &mut *reader], 1).await;
+                {
+                    let mut tick = Box::pin(reconciler.tick(reader));
+                    loop {
+                        tokio::select! {
+                            _ = &mut tick => break,
+                            () = SimNet::step(clock, Duration::from_millis(100)) => owner.refresh(),
+                        }
+                    }
+                }
+                if done(reader) {
+                    return;
+                }
+            }
+        }
+        let mint = |owner: &mut Peer<MemoryRepo>, signer: &SigningKey, ordinal: usize| {
+            let mut body = vec![0u8; BLOB];
+            body[..8].copy_from_slice(&(ordinal as u64).to_le_bytes());
+            let mut store = owner.store();
+            let data = store
+                .put::<UnknownBlob, _>(Bytes::from_source(body))
+                .unwrap();
+            let record = CollectionRecord::Commit(CollectionCommit::sign(
+                signer,
+                collection,
+                CollectionData::new(data.raw),
+                empty_metadata_handle(),
+            ));
+            store.insert(record).unwrap();
+            (record, data.raw)
+        };
+
+        let mut minted = Vec::new();
+        let mut own = Vec::new();
+        for round in 0..ROUNDS {
+            for i in 0..PER_ROUND {
+                minted.push(mint(&mut owner, &inert, round * PER_ROUND + i));
+            }
+            for i in 0..OWN_PER_ROUND {
+                own.push(mint(&mut owner, &owner_key, 1_000_000 + round * OWN_PER_ROUND + i));
+            }
+            owner.refresh();
+            if round > 0 {
+                // A new connection: the agreed trees of the old one are gone.
+                net.partition(owner_id, reader_id);
+                advance(&clock, &mut [&mut owner, &mut reader], 2).await;
+                net.heal(owner_id, reader_id);
+            }
+            let expected = minted.len();
+            let own_expected = own.len();
+            hydrate(&clock, &mut owner, &mut reader, &mut reconciler, |reader| {
+                kept(reader, &minted).0 == expected && kept(reader, &own) == (own_expected, own_expected)
+            })
+            .await;
+            // A few more ticks, so a late inert fetch would have had its turn.
+            hydrate(&clock, &mut owner, &mut reader, &mut reconciler, |_| false).await;
+            let snapshot = reader.snapshot().unwrap();
+            let admitted = Collection::<SimpleArchive>::open(&snapshot, collection)
+                .unwrap()
+                .writer_is_admitted(&snapshot, inert.verifying_key())
+                .unwrap();
+            let (records, blobs) = kept(&mut reader, &minted);
+            let own_kept = kept(&mut reader, &own);
+            eprintln!(
+                "round {round}: owner minted {expected} inert COMMITs and {own_expected} of its own; reader keeps {records} inert records and {blobs} of their data blobs ({} blob bytes), and {own_kept:?} of the owner's; inert writer admitted: {admitted}",
+                blobs * BLOB,
+            );
+            assert_eq!(
+                (records, blobs, admitted),
+                (expected, 0, false),
+                "round {round}: (inert records kept, their data blobs kept, writer admitted); no blob of an unadmitted record may be fetched",
+            );
+            assert_eq!(
+                own_kept,
+                (own_expected, own_expected),
+                "round {round}: the admitted writer's records and blobs still hydrate",
+            );
+        }
+
+        // The owner admits the inert key: the same hydration fetches every
+        // blob it held back.
+        let proof = grant(&owner_key, write_capability(), &inert, collection);
+        owner.store().insert_proof(proof).unwrap();
+        owner.refresh();
+        let total = minted.len();
+        hydrate(&clock, &mut owner, &mut reader, &mut reconciler, |reader| {
+            kept(reader, &minted) == (total, total)
+        })
+        .await;
+        let snapshot = reader.snapshot().unwrap();
+        let admitted = Collection::<SimpleArchive>::open(&snapshot, collection)
+            .unwrap()
+            .writer_is_admitted(&snapshot, inert.verifying_key())
+            .unwrap();
+        assert_eq!(
+            (kept(&mut reader, &minted), admitted),
+            ((total, total), true),
+            "after the WRITE grant reaches the reader, every held-back blob is fetched",
+        );
+    }));
+}
