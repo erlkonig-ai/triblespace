@@ -282,6 +282,119 @@ fn an_authenticated_peer_needs_its_own_collection_action_and_quorum() {
 }
 
 #[test]
+fn explicit_open_read_and_protected_write_are_independent_peer_alternatives() {
+    use crate::capability::policy::AdmissionPolicy;
+    use crate::collection::read_capability;
+    let (writer, peer, historical) = (pq(1), pq(2), ed(3));
+    let mut store = MemoryRepo::default();
+    let mut open = AdmissionPolicy::Open.binding(read_capability());
+    open.put::<SimpleArchive, _>(read_definition().facts().clone());
+    let restricted = quorum_binding(write_definition(), [writer.public_key()], 1).unwrap();
+    let also_read = quorum_binding(read_definition(), [writer.public_key()], 1).unwrap();
+    let combined = register(
+        &mut store,
+        "open read, protected write",
+        open + restricted.clone() + also_read,
+    );
+    let other = register(&mut store, "no read policy", restricted);
+    let subject = peer.public_key().get_handle();
+    assert_eq!(
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            combined,
+            subject,
+            ACTION_READ,
+            &[]
+        ),
+        Decision::Undefined(vec![AdmissionDependency::Key(subject)])
+    );
+    let ungranted = commit(&mut store, &peer, combined);
+    assert_eq!(
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            combined,
+            subject,
+            ACTION_READ,
+            &[]
+        ),
+        Decision::Met
+    );
+    assert_eq!(
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            combined,
+            subject,
+            ACTION_WRITE,
+            &[]
+        ),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide_authenticated_peer(&store.snapshot().unwrap(), other, subject, ACTION_READ, &[]),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide(&mut store, combined, &ungranted, &[]),
+        Decision::Unmet
+    );
+    let signed = commit(&mut store, &writer, combined);
+    assert_eq!(decide(&mut store, combined, &signed, &[]), Decision::Met);
+    let old = store
+        .put::<SigningPublicKey, _>(historical.public_key())
+        .unwrap();
+    assert_eq!(
+        decide_authenticated_peer(&store.snapshot().unwrap(), combined, old, ACTION_READ, &[]),
+        Decision::Unmet
+    );
+}
+
+#[test]
+fn open_checks_its_own_definition_and_never_licenses_a_keyed_commit() {
+    use crate::capability::policy::AdmissionPolicy;
+    let peer = pq(6);
+    let subject = peer.public_key().get_handle();
+    let mut store = MemoryRepo::default();
+    let def =
+        entity! {capability_action: ACTION_WRITE, metadata::name: "explicit network addition"};
+    let handle = IntoBlob::<SimpleArchive>::to_blob(def.facts().clone()).get_handle();
+    let open = register(
+        &mut store,
+        "open binding",
+        AdmissionPolicy::Open.binding(handle),
+    );
+    let unknown = register(
+        &mut store,
+        "unknown binding",
+        entity! {capability_handle:handle, metadata::tag:SCHEME_ML_DSA_44},
+    );
+    let no_binding = register(&mut store, "no binding", Fragment::empty());
+    let record = commit(&mut store, &peer, open);
+    let decide_peer = |store: &mut MemoryRepo, collection, action| {
+        decide_authenticated_peer(&store.snapshot().unwrap(), collection, subject, action, &[])
+    };
+    assert_eq!(
+        decide_peer(&mut store, open, ACTION_WRITE),
+        Decision::Undefined(vec![AdmissionDependency::Definition(handle)])
+    );
+    assert_eq!(
+        decide_peer(&mut store, unknown, ACTION_WRITE),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide_peer(&mut store, no_binding, ACTION_WRITE),
+        Decision::Unmet
+    );
+    store.put::<SimpleArchive, _>(def.facts().clone()).unwrap();
+    assert_eq!(decide_peer(&mut store, open, ACTION_WRITE), Decision::Met);
+    assert_eq!(decide_peer(&mut store, open, ACTION_READ), Decision::Unmet);
+    assert_eq!(
+        decide_peer(&mut store, unknown, ACTION_WRITE),
+        Decision::Unmet
+    );
+    assert_eq!(decide(&mut store, open, &record, &[]), Decision::Unmet);
+}
+
+#[test]
 fn unavailable_evidence_is_identified_and_never_grants_write() {
     let (root, leaf) = (pq(1), pq(2));
     let mut store = MemoryRepo::default();

@@ -112,6 +112,12 @@ local key blob and applies the same descriptor and quorum walk used for a
 verified COMMIT. READ and WRITE are decided independently. A verified TLS
 identity alone confers neither action.
 
+An authenticated ML-DSA-44 peer may also use an explicitly Open binding on
+the requested collection. Its bound definition must be locally readable and
+invoke the requested action. Thus Open READ can coexist with quorum WRITE.
+An absent binding, an unknown policy kind or an unreadable definition never
+implies Open. Successor keyed COMMIT admission requires a typed WRITE quorum.
+
 ## Invocation and delegation are independent action sets
 
 A capability definition is an immutable SimpleArchive. Its ordinary facts

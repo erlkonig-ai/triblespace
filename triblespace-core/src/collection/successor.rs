@@ -10,7 +10,7 @@ use crate::capability::keyed::{
 };
 use crate::capability::policy::{
     admission_invoke_threshold, capability_handle, resource_policy, validate_threshold,
-    AdmissionPolicyError,
+    AdmissionPolicyError, KIND_ADMISSION_POLICY_OPEN,
 };
 use crate::capability::{
     capability_action, CapabilityHandle, CapabilityProofError, CapabilityRequest, QuorumOutcome,
@@ -136,7 +136,14 @@ pub fn decide_write<R: BlobStoreGet>(
         }
         _ => return Decision::Unmet,
     }
-    decide_action(blobs, collection, commit.public_key(), ACTION_WRITE, proofs)
+    decide_action(
+        blobs,
+        collection,
+        commit.public_key(),
+        ACTION_WRITE,
+        proofs,
+        AdmissionKind::KeyedCommit,
+    )
 }
 
 /// Decide one action for a peer whose identity the transport has already
@@ -152,12 +159,37 @@ pub fn decide_authenticated_peer<R: BlobStoreGet>(
 ) -> QuorumOutcome<AdmissionDependency> {
     match crate::capability::keyed::key(blobs, subject) {
         Ok(key) if key.scheme() == SCHEME_ML_DSA_44.raw() && key.validate().is_ok() => {
-            decide_action(blobs, collection, subject, action, proofs)
+            decide_action(
+                blobs,
+                collection,
+                subject,
+                action,
+                proofs,
+                AdmissionKind::AuthenticatedPeer,
+            )
         }
         Err(KeyedProofError::UnavailableKey(k)) => {
             Decision::Undefined(vec![AdmissionDependency::Key(k)])
         }
         _ => Decision::Unmet,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    AuthenticatedPeer,
+    KeyedCommit,
+}
+
+fn binding_invokes<R: BlobStoreGet>(
+    blobs: &R,
+    definition: CapabilityHandle,
+    action: Id,
+) -> Decision {
+    match checked_definition(blobs, definition, 0) {
+        Ok(def) if exists!(pattern!(&def, [{ capability_action: action }])) => Decision::Met,
+        Ok(_) => Decision::Unmet,
+        Err(error) => proof_decision(Err(error)),
     }
 }
 
@@ -167,6 +199,7 @@ fn decide_action<R: BlobStoreGet>(
     subject: Principal,
     action: Id,
     proofs: &[KeyedCapabilityProof],
+    kind: AdmissionKind,
 ) -> Decision {
     let Ok(blob): Result<Blob<SimpleArchive>, _> = blobs.get(collection) else {
         return Decision::Undefined(vec![AdmissionDependency::Descriptor(collection)]);
@@ -180,6 +213,13 @@ fn decide_action<R: BlobStoreGet>(
     let Some(resource) = descriptor::sole_descriptor_entity(&facts) else {
         return Decision::Unmet;
     };
+    let open = matches!(kind, AdmissionKind::AuthenticatedPeer).then(|| {
+        find!(definition:CapabilityHandle, pattern!(&facts, [
+            { resource @ resource_policy: _?binding },
+            { _?binding @ metadata::tag:KIND_ADMISSION_POLICY_OPEN, capability_handle:?definition },
+        ]))
+        .map(|definition| binding_invokes(blobs, definition, action))
+    });
     let alternatives = find!(
         (binding: Id, definition: CapabilityHandle, threshold: u32),
         pattern!(&facts, [
@@ -188,17 +228,16 @@ fn decide_action<R: BlobStoreGet>(
                 capability_handle: ?definition, admission_invoke_threshold: ?threshold },
         ])
     );
-    Decision::alternatives(alternatives.map(|(binding, definition, threshold)| {
+    let quorums = alternatives.map(|(binding, definition, threshold)| {
         let mut roots: BTreeSet<_> =
             find!(root: Principal, pattern!(&facts, [{ binding @ admission_key_root: ?root }]))
                 .collect();
         if validate_threshold("invoke", threshold, roots.len()).is_err() {
             return Decision::Unmet;
         }
-        match checked_definition(blobs, definition, 0) {
-            Ok(def) if exists!(pattern!(&def, [{ capability_action: action }])) => {}
-            Ok(_) => return Decision::Unmet,
-            Err(error) => return proof_decision(Err(error)),
+        match binding_invokes(blobs, definition, action) {
+            Decision::Met => {}
+            other => return other,
         }
         let mut supported = u32::from(roots.remove(&subject));
         if supported == threshold {
@@ -238,7 +277,8 @@ fn decide_action<R: BlobStoreGet>(
                 .filter(|(root, _)| roots.contains(root))
                 .map(|(_, outcome)| outcome),
         )
-    }))
+    });
+    Decision::alternatives(open.into_iter().flatten().chain(quorums))
 }
 
 #[cfg(test)]
