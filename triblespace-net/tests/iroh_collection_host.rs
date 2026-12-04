@@ -138,6 +138,7 @@ async fn bring_up_owned(
         daemon: daemon.map(host::SyncDaemon::endpoint),
         provider_publication_budget: None,
         bind: None,
+        handle_directory: None,
     };
     let harness = triblespace_net::transport::iroh::bind_with_endpoint(endpoint).await;
     let (sender, receiver, wiring) = host::wire(id, authority.verifying_key());

@@ -682,6 +682,7 @@ fn run_sync(
             daemon: None,
             provider_publication_budget,
             bind,
+            handle_directory: None,
         },
     )?;
     peer.activate_collections(selected.iter().copied());
@@ -1229,6 +1230,7 @@ mod tests {
                 provider_publication_budget: Some(0),
                 // One loopback socket on a port the system picks.
                 bind: Some("127.0.0.1:0".parse().unwrap()),
+                handle_directory: None,
             },
         )
         .unwrap();
@@ -1259,6 +1261,7 @@ mod tests {
                 }),
                 provider_publication_budget: Some(0),
                 bind: None,
+                handle_directory: None,
             },
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1328,6 +1331,7 @@ mod tests {
             daemon: None,
             provider_publication_budget: Some(0),
             bind: Some("127.0.0.1:0".parse().unwrap()),
+            handle_directory: None,
         };
 
         // The neighbour: the valid bytes, a commit naming them, and where it

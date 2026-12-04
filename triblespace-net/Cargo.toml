@@ -8,7 +8,9 @@ repository = "https://github.com/triblespace/triblespace-net"
 
 [dependencies]
 triblespace-core = { version = "0.47.1", path = "../triblespace-core", default-features = false }
-iroh = { version = "1.0", features = ["platform-verifier"] }
+# `handle-directory`: address lookup by key handle through a directory of
+# signed address statements (fork feature; attached only when configured).
+iroh = { version = "1.0", features = ["platform-verifier", "handle-directory"] }
 iroh-base = "1.0"
 hex-literal = "1.0.0"
 # Source builds apply the tested 10ab7b32 root patch to this exact version.

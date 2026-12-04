@@ -97,6 +97,24 @@ pub struct PeerConfig {
     /// port, and IPv6 where available). `Some` binds this address and no
     /// other, so a peer's route can be written down before it starts.
     pub bind: Option<SocketAddr>,
+    /// A directory of signed address statements, for finding peers by key
+    /// handle alone. `None` (the default everywhere today) attaches none.
+    ///
+    /// A statement only says where an endpoint may be reached. It authorizes
+    /// nothing: a peer found this way is still authenticated by TLS against
+    /// its handle and admitted per collection like any other.
+    pub handle_directory: Option<HandleDirectoryConfig>,
+}
+
+/// Where the endpoint looks peers up by handle, and whether it puts its own
+/// signed address statement there too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleDirectoryConfig {
+    /// The directory's base URL: statements live at `<url>/<handle hex>`.
+    pub url: url::Url,
+    /// Whether this endpoint signs and puts its own statement, so that others
+    /// can find it. A reader that only dials leaves this off.
+    pub publish: bool,
 }
 
 /// A pile's sync daemon, as a process of that pile first dials it.

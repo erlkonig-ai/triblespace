@@ -135,6 +135,7 @@ fn bring_up_with_publication_budget(
             daemon: None,
             provider_publication_budget,
             bind: None,
+            handle_directory: None,
         },
         wiring,
     ));

@@ -46,6 +46,7 @@ async fn main() -> Result<()> {
         daemon: Some(host::SyncDaemon::endpoint(contact)),
         provider_publication_budget: Some(0),
         bind: None,
+        handle_directory: None,
     };
     // Own the production host task so endpoint shutdown can be awaited. The
     // Peer acquisition path is unchanged; there is no direct-GET fallback.
