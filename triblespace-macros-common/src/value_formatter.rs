@@ -445,6 +445,21 @@ fn cache_wasm_formatter(
     let src_path = build.0.join(format!("{stem}.rs"));
     let built_wasm = build.0.join(format!("{stem}.wasm"));
     compile(&src_path, &built_wasm)?;
+    // The published file is an include_bytes! input of the crate being
+    // compiled right now, and Cargo rebuilds a crate whose input is newer than
+    // its compile's start. A file written during that compile always is, so
+    // every first build would be followed by one needless rebuild of this
+    // crate and everything above it. Give the artifact a fixed old mtime
+    // before publishing; the hard link shares it. This is safe because the
+    // name is content-addressed and a published name is never rewritten: no
+    // change to the file can hide behind the old time.
+    std::fs::File::options()
+        .write(true)
+        .open(&built_wasm)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        })
+        .map_err(io_error)?;
     match std::fs::hard_link(&built_wasm, &wasm_path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
