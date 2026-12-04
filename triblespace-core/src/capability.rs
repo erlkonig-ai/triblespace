@@ -38,6 +38,8 @@ use crate::prelude::{attributes, entity, exists, find, pattern};
 use crate::repo::BlobStoreGet;
 use crate::trible::{Fragment, TribleSet};
 
+/// Offline proof paths whose principals and signatures are content-addressed blobs.
+pub mod keyed;
 /// Immutable resource-local capability policies, independent of collections.
 pub mod policy;
 
@@ -511,6 +513,22 @@ fn invokes(definition: &TribleSet, action: Id) -> bool {
     exists!(pattern!(definition, [{ capability_action: action }]))
 }
 
+/// Common action attenuation for both proof grammars.
+fn check_child(
+    parent: &TribleSet,
+    child: &TribleSet,
+    step: usize,
+) -> Result<(), CapabilityProofError> {
+    let invoked = find!(action: Id, pattern!(child, [{ capability_action: ?action }]));
+    let delegated = find!(action: Id, pattern!(child, [{ capability_delegate_action: ?action }]));
+    for action in invoked.chain(delegated) {
+        if !exists!(pattern!(parent, [{ capability_delegate_action: action }])) {
+            return Err(CapabilityProofError::UndelegatedAction { step, action });
+        }
+    }
+    Ok(())
+}
+
 /// Read only the definitions this operation actually visits. PATCH-backed
 /// facts clone cheaply, and repeated grants share each immutable decode.
 fn definition<R: BlobStoreGet>(
@@ -544,16 +562,7 @@ where
             .map_err(|_| CapabilityProofError::InvalidSignature { step })?;
         let child = definition(reader, definitions, edge.capability, step)?;
         if let Some(parent) = &parent {
-            let invoked = find!(action: Id, pattern!(&child, [{ capability_action: ?action }]));
-            let delegated = find!(
-                action: Id,
-                pattern!(&child, [{ capability_delegate_action: ?action }])
-            );
-            for action in invoked.chain(delegated) {
-                if !exists!(pattern!(parent, [{ capability_delegate_action: action }])) {
-                    return Err(CapabilityProofError::UndelegatedAction { step, action });
-                }
-            }
+            check_child(parent, &child, step)?;
         }
         let prefix = CapabilityProofPrefix {
             proof,
