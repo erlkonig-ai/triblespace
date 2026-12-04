@@ -171,6 +171,7 @@ pub struct Harness<T: Transport> {
 }
 
 pub mod iroh;
+pub mod peer_auth;
 
 #[cfg(feature = "sim")]
 pub mod sim;
