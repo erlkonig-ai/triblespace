@@ -562,7 +562,7 @@ where
     /// operations without disabling resident store access. No operation here
     /// implicitly creates a durable WANT.
     pub fn lazy(store: S, key: SigningKey, config: PeerConfig) -> Self {
-        let id = crate::identity::iroh_secret(&key).public().into();
+        let id = crate::identity::iroh_secret(&key).endpoint_id();
         let (sender, receiver, wiring) = host::wire(id);
         let store = Arc::new(Mutex::new(Some(store)));
         let pile = Arc::downgrade(&store);
@@ -598,7 +598,7 @@ where
     /// network identity to choose.
     pub fn local(store: S) -> Self {
         let key = SigningKey::from_bytes(&rand::random());
-        let id = crate::identity::iroh_secret(&key).public().into();
+        let id = crate::identity::iroh_secret(&key).endpoint_id();
         let (sender, receiver, _wiring) = host::wire(id);
         Self::assemble(store, sender, receiver, None, HostState::LocalOnly)
     }
@@ -1518,7 +1518,7 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(AtomicUsize::new(0));
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let start_count = starts.clone();
         let capability = Arc::new(ExactBlob {
             hash: handle.raw,
@@ -1566,7 +1566,7 @@ mod tests {
     async fn values_a_walk_lands_are_events() {
         let key = SigningKey::from_bytes(&[84; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let before = peer.last_event_at();
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1593,7 +1593,7 @@ mod tests {
             .unwrap()
             .handle();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         let external = peer.store().drive_held().expect("the first driver");
         peer.set_replication(ReplicationMode::Full, [collection]);
@@ -1643,7 +1643,7 @@ mod tests {
             )))
             .unwrap();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         peer.set_replication(ReplicationMode::Full, [collection]);
         let lander = Lander(Arc::downgrade(&peer.serving));
@@ -1696,7 +1696,7 @@ mod tests {
             )))
             .unwrap();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         peer.activate_collection(collection);
         let served = |peer: &mut Peer<MemoryRepo>| {
@@ -1776,7 +1776,7 @@ mod tests {
             )))
             .unwrap();
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(store, sender, receiver);
         peer.activate_collection(collection);
 
@@ -1814,7 +1814,7 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(AtomicUsize::new(0));
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let start_count = starts.clone();
         let capability = Arc::new(ExactBlob {
             hash: handle.raw,
@@ -1869,7 +1869,7 @@ mod tests {
         let handle = source.put::<UnknownBlob, _>(bytes.clone()).unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let capability = Arc::new(ExactBlob {
             hash: handle.raw,
             bytes: bytes.clone(),
@@ -1969,7 +1969,7 @@ mod tests {
         }
         let key = SigningKey::from_bytes(&[73; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let bytes = Bytes::from_source(b"in flight during close".to_vec());
         let mut source = MemoryRepo::default();
         let handle = source.put::<UnknownBlob, _>(bytes.clone()).unwrap();
@@ -2024,7 +2024,7 @@ mod tests {
     async fn snapshot_never_caches_network_bytes_for_a_different_handle() {
         let key = SigningKey::from_bytes(&[74; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let requested = Inline::<Handle<UnknownBlob>>::new([0x5e; 32]);
         wiring.install_test_capability(Arc::new(ExactBlob {
             hash: requested.raw,
@@ -2060,7 +2060,7 @@ mod tests {
         }
         let key = SigningKey::from_bytes(&[75; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let bytes = Bytes::from_source(b"a payload for some other handle".to_vec());
         let own = Inline::<Handle<UnknownBlob>>::new(*blake3::hash(&bytes[..]).as_bytes());
         wiring.install_test_capability(Arc::new(AnyBlob { bytes }));
@@ -2117,7 +2117,7 @@ mod tests {
         assert_eq!(credit(), 3, "one unit per received body");
         let key = SigningKey::from_bytes(&[80; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         wiring.install_test_capability(Arc::new(ReceivedOnce(Mutex::new(received))));
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut peer = Peer::with_wiring(Pile::open(file.path()).unwrap(), sender, receiver);
@@ -2146,7 +2146,7 @@ mod tests {
     fn a_read_the_latest_snapshot_answers_does_not_wait_for_the_store() {
         let key = SigningKey::from_bytes(&[76; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let frozen = peer.snapshot().unwrap();
         let bytes = Bytes::from_source(b"published by a later refresh".to_vec());
@@ -2189,7 +2189,7 @@ mod tests {
         const ROUNDS: usize = 200;
         let key = SigningKey::from_bytes(&[77; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         // Answers every fetch at once, with nothing.
         wiring.install_test_capability(Arc::new(ExactBlob {
             hash: [0; 32],
@@ -2268,7 +2268,7 @@ mod tests {
     fn close_clears_the_latest_snapshot() {
         let key = SigningKey::from_bytes(&[78; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let frozen = peer.snapshot().unwrap();
         let handle = peer
@@ -2293,7 +2293,7 @@ mod tests {
     fn shutdown_closes_the_latest_snapshot_to_every_producer() {
         let key = SigningKey::from_bytes(&[79; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let frozen = peer.snapshot().unwrap();
         peer.refresh();
@@ -2336,7 +2336,7 @@ mod tests {
     fn lazy_startup_failure_is_reported_once_and_keeps_local_store_usable() {
         let key = SigningKey::from_bytes(&[83; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let starts = Arc::new(AtomicUsize::new(0));
         let start_count = starts.clone();
         let startup = Box::new(move || {
@@ -2416,7 +2416,7 @@ mod tests {
             .unwrap()
             .handle();
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let starts = Arc::new(AtomicUsize::new(0));
         let start_count = starts.clone();
         let startup = Box::new(move || {
@@ -2624,7 +2624,7 @@ mod tests {
         let path = tempfile::NamedTempFile::new().unwrap();
         let key = SigningKey::from_bytes(&[85; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let observer = sender.clone();
         let mut peer = Peer::with_wiring(Pile::open(path.path()).unwrap(), sender, receiver);
         let bytes = Bytes::from_source(vec![13_u8, 14, 15]);
@@ -2661,7 +2661,7 @@ mod tests {
         let path = tempfile::NamedTempFile::new().unwrap();
         let key = SigningKey::from_bytes(&[85; 32]);
         let (sender, receiver, _wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let observer = sender.clone();
         let mut peer = Peer::with_wiring(Pile::open(path.path()).unwrap(), sender, receiver);
         let previous = peer.snapshot().unwrap();

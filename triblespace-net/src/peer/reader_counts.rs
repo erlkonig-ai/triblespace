@@ -417,7 +417,7 @@ impl Fixture {
         let remote = Self::remote();
         let key = SigningKey::from_bytes(&[86; 32]);
         let (sender, receiver, wiring) =
-            host::wire(crate::identity::iroh_secret(&key).public().into());
+            host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let capability = Arc::new(ExactBlob {
             blob: remote.clone(),
             counts: counts.clone(),
@@ -729,7 +729,7 @@ fn a_serving_snapshot_builds_the_grant_index() {
         ))
         .unwrap();
     let (sender, receiver, wiring) =
-        host::wire(crate::identity::iroh_secret(&key).public().into());
+        host::wire(crate::identity::iroh_secret(&key).endpoint_id());
     let startup = Box::new(move || {
         let _wiring = wiring;
         Ok(None)

@@ -1414,7 +1414,7 @@ mod tests {
     ) {
         let key = SigningKey::from_bytes(&[7; 32]);
         let (sender, receiver, wiring) =
-            crate::host::wire(crate::identity::iroh_secret(&key).public().into());
+            crate::host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let fetches = Arc::new(ControlledFetches {
             answers,
             blocked,
@@ -1949,7 +1949,7 @@ mod tests {
             .unwrap()
             .handle();
         let (sender, receiver, wiring) =
-            crate::host::wire(crate::identity::iroh_secret(&key).public().into());
+            crate::host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let observer = sender.clone();
         let trace = Arc::new(Mutex::new(LandingTrace {
             fail_flush: true,
@@ -2177,7 +2177,7 @@ mod tests {
             }
             let key = SigningKey::from_bytes(&[7; 32]);
             let (sender, receiver, wiring) =
-                crate::host::wire(crate::identity::iroh_secret(&key).public().into());
+                crate::host::wire(crate::identity::iroh_secret(&key).endpoint_id());
             let fetches = Arc::new(ControlledFetches {
                 answers: BTreeMap::from([(handle.raw, bytes.clone())]),
                 blocked: BTreeSet::new(),
@@ -2513,7 +2513,7 @@ mod tests {
 
         let key = SigningKey::from_bytes(&[7; 32]);
         let (sender, receiver, _wiring) =
-            crate::host::wire(crate::identity::iroh_secret(&key).public().into());
+            crate::host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(Pile::open(path.path()).unwrap(), sender, receiver);
         let selection = [Inline::new(descriptor)];
         let mut reconciler = Reconciler::new()
@@ -2978,7 +2978,7 @@ mod tests {
 
         let key = SigningKey::from_bytes(&[7; 32]);
         let (sender, receiver, _wiring) =
-            crate::host::wire(crate::identity::iroh_secret(&key).public().into());
+            crate::host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         let mut peer = Peer::with_wiring(Pile::open(path.path()).unwrap(), sender, receiver);
         let mut reconciler = Reconciler::new().with_replication(
             ReplicationMode::Shallow,
@@ -3183,7 +3183,7 @@ mod tests {
         assert_eq!((&climbed.roots, &climbed.missing), (&roots, &missing));
         let key = SigningKey::from_bytes(&[7; 32]);
         let (sender, receiver, wiring) =
-            crate::host::wire(crate::identity::iroh_secret(&key).public().into());
+            crate::host::wire(crate::identity::iroh_secret(&key).endpoint_id());
         // No host serves the wiring, so the absent root's fetch fails at once.
         drop(wiring);
         let mut peer = Peer::with_wiring(pile, sender, receiver);

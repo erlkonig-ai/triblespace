@@ -545,7 +545,7 @@ mod tests {
 
     fn observed(at: crate::clock::Mono) -> crate::health::HealthSnapshot {
         crate::health::HealthSnapshot {
-            node: iroh_base::SecretKey::from_bytes(&[5; 32]).public().into(),
+            node: iroh_base::SecretKey::from_bytes(&[5; 32]).endpoint_id(),
             started_at: Some(at),
             observed_at: Some(at),
             store: crate::health::StoreHealth {

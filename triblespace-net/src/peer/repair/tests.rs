@@ -173,7 +173,7 @@ type Wiring = host::HostWiring<<Store as triblespace_core::repo::SnapshotSource>
 fn peer(path: &std::path::Path, neighbour: Arc<Neighbour>) -> (Peer<Store>, Wiring) {
     let store = Covered::new(Repairing::new(PileFile::open(path).unwrap()));
     let key = SigningKey::from_bytes(&[91; 32]);
-    let (sender, receiver, wiring) = host::wire(crate::identity::iroh_secret(&key).public().into());
+    let (sender, receiver, wiring) = host::wire(crate::identity::iroh_secret(&key).endpoint_id());
     wiring.install_test_capability(neighbour);
     (Peer::with_wiring(store, sender, receiver), wiring)
 }
