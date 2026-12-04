@@ -192,10 +192,10 @@ async fn a_replacement_connection_does_not_reuse_the_old_prefix_agreement() {
     let mut source = Node::new(121);
     let mut before = Node::new(122);
     let policy = one_way(&source, &before);
-    let collection = source.hold("connection scoped prefix", policy.clone());
+    let collection = source.hold_bound("connection scoped prefix", policy.clone());
     source.commit(collection, 1);
     source.observe();
-    before.hold("connection scoped prefix", policy.clone());
+    before.hold_bound("connection scoped prefix", policy.clone());
     let source = Hosted::new(source, &net);
     let before = Hosted::new(before, &net);
     let _old = before.table.connect(source.peer).await.unwrap();
@@ -208,7 +208,7 @@ async fn a_replacement_connection_does_not_reuse_the_old_prefix_agreement() {
     assert_eq!(before.records(collection), source.records(collection));
 
     let mut after = Node::new(122);
-    after.hold("connection scoped prefix", policy);
+    after.hold_bound("connection scoped prefix", policy);
     let after = Hosted::new(after, &net);
     let _new = after.table.connect(source.peer).await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;

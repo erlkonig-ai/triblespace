@@ -2608,6 +2608,28 @@ pub(crate) mod tests {
                 policy: CollectionPolicy,
             ) -> CollectionHandle {
                 let collection = self.store.collection(name, policy).unwrap().handle();
+                self.activate(collection)
+            }
+
+            /// [`Self::hold`] the collection whose descriptor links exactly
+            /// `bindings`, such as ML-DSA-44 quorum bindings.
+            pub(crate) fn hold_bound(
+                &mut self,
+                name: &str,
+                bindings: triblespace_core::trible::Fragment,
+            ) -> CollectionHandle {
+                let descriptor = triblespace_core::collection::descriptor::named_with_policies::<
+                    SimpleArchive,
+                >(name, bindings);
+                let collection = self
+                    .store
+                    .register_collection::<SimpleArchive>(descriptor)
+                    .unwrap()
+                    .handle();
+                self.activate(collection)
+            }
+
+            fn activate(&mut self, collection: CollectionHandle) -> CollectionHandle {
                 self.active.insert(&PatchEntry::new(&collection.raw));
                 self.select(collection, true);
                 self.health.update(|health| {
@@ -3552,7 +3574,7 @@ pub(crate) mod tests {
             let mut sender = Node::new(bytes.0);
             let mut receiver = Node::new(bytes.1);
             let policy = one_way(&sender, &receiver);
-            let collection = sender.hold("held", policy.clone());
+            let collection = sender.hold_bound("held", policy.clone());
             sender.store.track_held([collection]);
             let handles = blobs
                 .iter()
@@ -3582,7 +3604,7 @@ pub(crate) mod tests {
                 at_once: Arc::new(tokio::sync::Semaphore::new(1)),
                 asked: Arc::default(),
             });
-            receiver.hold("held", policy);
+            receiver.hold_bound("held", policy);
             receiver.store.track_held([collection]);
             receiver.observe();
             (sender, collection, root, handles, receiver)
@@ -3631,13 +3653,23 @@ pub(crate) mod tests {
             None
         }
 
-        /// The policy of a collection `writer` sends one way to `reader`:
-        /// only the reader reads, only the writer writes.
-        fn one_way(writer: &Node, reader: &Node) -> CollectionPolicy {
-            CollectionPolicy::new(
-                AdmissionPolicy::direct(reader.key.verifying_key()),
-                AdmissionPolicy::direct(writer.key.verifying_key()),
-            )
+        /// The bindings of a collection `writer` sends one way to `reader`:
+        /// only the reader reads, only the writer writes, each as the one
+        /// ML-DSA-44 root of its binding (`/38` admits no v5 policy root).
+        fn one_way(writer: &Node, reader: &Node) -> triblespace_core::trible::Fragment {
+            use triblespace_core::capability::capability_action;
+            use triblespace_core::collection::successor::quorum_binding;
+            use triblespace_core::collection::{ACTION_READ, ACTION_WRITE};
+            use triblespace_core::prelude::entity;
+            let key = |node: &Node| {
+                triblespace_core::signing::Signer::ml_dsa_44_from_seed(&node.key.to_bytes())
+                    .unwrap()
+                    .public_key()
+            };
+            let read = entity! { capability_action: ACTION_READ };
+            let write = entity! { capability_action: ACTION_WRITE };
+            quorum_binding(read, [key(reader)], 1).unwrap()
+                + quorum_binding(write, [key(writer)], 1).unwrap()
         }
 
         /// A scripted one-way sender: offer `sender`'s whole records tree of
@@ -3719,8 +3751,8 @@ pub(crate) mod tests {
             let mut sender = Node::new(50);
             let mut receiver = Node::new(51);
             let policy = one_way(&sender, &receiver);
-            let collection = sender.hold("stream", policy.clone());
-            receiver.hold("stream", policy);
+            let collection = sender.hold_bound("stream", policy.clone());
+            receiver.hold_bound("stream", policy);
             let owner = Node::new(52);
             let private = CollectionPolicy::new(
                 AdmissionPolicy::direct(owner.key.verifying_key()),
@@ -3795,8 +3827,8 @@ pub(crate) mod tests {
             let mut sender = Node::new(53);
             let mut receiver = Node::new(54);
             let policy = one_way(&sender, &receiver);
-            let collection = sender.hold("replaced", policy.clone());
-            receiver.hold("replaced", policy);
+            let collection = sender.hold_bound("replaced", policy.clone());
+            receiver.hold_bound("replaced", policy);
             let records = (0..20)
                 .map(|data| sender.commit(collection, data))
                 .collect::<Vec<_>>();
@@ -3928,15 +3960,15 @@ pub(crate) mod tests {
             let policy = if one_way {
                 self::one_way(&full, &empty)
             } else {
-                open()
+                open().fragment()
             };
-            let collection = full.hold("pair", policy.clone());
+            let collection = full.hold_bound("pair", policy.clone());
             let records = (0..records)
                 .map(|data| full.commit(collection, data))
                 .collect::<Vec<_>>();
             full.observe();
             let full = Hosted::new(full, &net);
-            empty.hold("pair", policy);
+            empty.hold_bound("pair", policy);
             empty.observe();
             let empty = Hosted::new(empty, &net);
             (net, full, empty, collection, records)
@@ -4121,12 +4153,9 @@ pub(crate) mod tests {
                 let net = SimNet::new(0x3A32, SimConfig::default());
                 let mut writer = Node::new(225);
                 let mut reader = Node::new(226);
-                let policy = CollectionPolicy::new(
-                    AdmissionPolicy::direct(reader.key.verifying_key()),
-                    AdmissionPolicy::direct(writer.key.verifying_key()),
-                );
-                let collection = writer.hold("one-way offer transport", policy.clone());
-                assert_eq!(reader.hold("one-way offer transport", policy), collection);
+                let policy = one_way(&writer, &reader);
+                let collection = writer.hold_bound("one-way offer transport", policy.clone());
+                assert_eq!(reader.hold_bound("one-way offer transport", policy), collection);
                 for n in 0..131 {
                     writer.commit(collection, n);
                 }
@@ -4366,8 +4395,8 @@ pub(crate) mod tests {
             let kind = WalkKind::References;
             let (mut sender, mut receiver) = (Node::new(88), Node::new(89));
             let policy = one_way(&sender, &receiver);
-            let collection = sender.hold("slow landing", policy.clone());
-            assert_eq!(receiver.hold("slow landing", policy), collection);
+            let collection = sender.hold_bound("slow landing", policy.clone());
+            assert_eq!(receiver.hold_bound("slow landing", policy), collection);
             for node in [&mut sender, &mut receiver] {
                 node.store.track_held([collection]);
             }
@@ -5053,13 +5082,13 @@ pub(crate) mod tests {
             let mut sender = Node::new(68);
             let mut receiver = Node::new(69);
             let policy = one_way(&sender, &receiver);
-            let collection = sender.hold("cut", policy.clone());
+            let collection = sender.hold_bound("cut", policy.clone());
             let records = (0..300)
                 .map(|data| sender.commit(collection, data))
                 .collect::<BTreeSet<_>>();
             sender.observe();
             let root = summary(kind, sender.pinned(collection).repair());
-            receiver.hold("cut", policy);
+            receiver.hold_bound("cut", policy);
             receiver.observe();
             let receiver = Hosted::new(receiver, &net);
 
@@ -5251,17 +5280,17 @@ pub(crate) mod tests {
         }
 
         /// Beside `holding`, which is the busy collection: one more that the
-        /// sender holds one blob of, of `policy`.
+        /// sender holds one blob of, whose descriptor links `policy`.
         fn holding_another(
             sender: &Hosted<PacedBlobs>,
             receiver: &mut Node,
-            policy: CollectionPolicy,
+            policy: triblespace_core::trible::Fragment,
         ) -> CollectionHandle {
-            let collection = receiver.hold("another", policy.clone());
+            let collection = receiver.hold_bound("another", policy.clone());
             receiver.store.track_held([collection]);
             receiver.observe();
             let mut node = sender.lander.node.lock().unwrap();
-            assert_eq!(node.hold("another", policy), collection);
+            assert_eq!(node.hold_bound("another", policy), collection);
             node.store.track_held([collection]);
             let blob = Blob::<UnknownBlob>::new(Bytes::from_source(vec![200; 1 << 10]));
             let handle = blob.get_handle().raw;
@@ -5286,7 +5315,7 @@ pub(crate) mod tests {
                 let kind = WalkKind::References;
                 let (sender, busy, busy_root, busy_handles, mut receiver) =
                     holding(&net, (76, 77), &[11], Duration::from_secs(15), 1 << 16);
-                let policy = if two_way { open() } else { one_way(&Node::new(76), &receiver) };
+                let policy = if two_way { open().fragment() } else { one_way(&Node::new(76), &receiver) };
                 let stalled = holding_another(&sender, &mut receiver, policy);
                 let receiver = Hosted::new(receiver, &net);
                 let _connection = sender.table.connect(receiver.peer).await.unwrap();
@@ -5382,7 +5411,7 @@ pub(crate) mod tests {
                 let (sender, busy, _, _, mut receiver) =
                     holding(&net, (84, 85), &fills, Duration::from_secs(3), 1 << 18);
                 sender.table.service().at_once.add_permits(63);
-                let policy = if two_way { open() } else { one_way(&Node::new(84), &receiver) };
+                let policy = if two_way { open().fragment() } else { one_way(&Node::new(84), &receiver) };
                 let small = holding_another(&sender, &mut receiver, policy);
                 let receiver = Hosted::new(receiver, &net);
                 let _connection = sender.table.connect(receiver.peer).await.unwrap();
@@ -5672,6 +5701,24 @@ pub(crate) mod tests {
             let mut node = Node::new(0x44);
             let mut other = Node::new(0x45);
             let resources = rooted_resources(&mut node, &mut other, 20);
+            // A `/38` id is no v5 grant participant: each side takes part in
+            // every R through its peering for R with the other, sending R.
+            for resource in &resources {
+                for (side, peer) in [(&node, other.id()), (&other, node.id())] {
+                    side.health.update(|health| {
+                        health.peerings.push(crate::health::PeeringHealth {
+                            collection: *resource,
+                            peer,
+                            asked: false,
+                            peered: true,
+                            sends: true,
+                            receives: true,
+                            refused_by_me: false,
+                            refused_by_them: false,
+                        })
+                    });
+                }
+            }
             let snapshot = node.snapshot();
             let hosted = Hosted::new(node, &net);
             let other = Hosted::new(other, &net);

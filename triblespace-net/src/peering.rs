@@ -1664,6 +1664,24 @@ mod tests {
             let descriptor = triblespace_core::collection::descriptor::named_with_policies::<
                 SimpleArchive,
             >(name, policy.fragment() + bindings);
+            self.register(descriptor)
+        }
+
+        /// Hold and activate the collection whose descriptor links only
+        /// `bindings` ([`root_bindings`]): no v5 policy names a root, so no
+        /// Ed25519 key handle is a candidate of C.
+        fn hold_bound(
+            &mut self,
+            name: &str,
+            bindings: triblespace_core::trible::Fragment,
+        ) -> CollectionHandle {
+            let descriptor = triblespace_core::collection::descriptor::named_with_policies::<
+                SimpleArchive,
+            >(name, bindings);
+            self.register(descriptor)
+        }
+
+        fn register(&mut self, descriptor: triblespace_core::trible::Fragment) -> CollectionHandle {
             let collection = self
                 .store
                 .register_collection::<SimpleArchive>(descriptor)
@@ -1730,6 +1748,10 @@ mod tests {
 
         fn hold(&mut self, policy: CollectionPolicy) -> CollectionHandle {
             self.pile.hold(policy)
+        }
+
+        fn hold_bound(&mut self, bindings: triblespace_core::trible::Fragment) -> CollectionHandle {
+            self.pile.hold_bound("peering", bindings)
         }
 
         fn select(&mut self, collection: CollectionHandle, selected: bool) {
@@ -1819,15 +1841,10 @@ mod tests {
     fn a_node_that_does_not_select_c_refuses_and_invites_once_it_does() {
         let mut owner = Node::new(1);
         let mut reader = Node::new(2);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-        );
-        let collection = owner.hold(policy.clone());
-        assert_eq!(reader.hold(policy), collection);
-        let read = grant(&owner.key, &reader.key, read_capability(), collection);
-        owner.learn(read.clone());
-        reader.learn(read);
+        // Each may READ C as an ML-DSA-44 root of its READ binding.
+        let bindings = root_bindings(&[&owner.key, &reader.key], &[]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(reader.hold_bound(bindings), collection);
         owner.select(collection, true);
         reader.observe();
         let mut wire = connect(&mut owner, &mut reader, 1);
@@ -1876,27 +1893,19 @@ mod tests {
     fn a_send_only_request_needs_write() {
         let reader_root = key(10);
         let writer_root = key(11);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(reader_root.verifying_key()),
-            AdmissionPolicy::direct(writer_root.verifying_key()),
-        );
         for writes in [false, true] {
             let mut acceptor = Node::new(3);
             let mut asker = Node::new(4);
-            let collection = acceptor.hold(policy.clone());
-            asker.hold(policy.clone());
-            // Both know the acceptor reads, so the asker sends to it.
-            let read = grant(&reader_root, &acceptor.key, read_capability(), collection);
-            acceptor.learn(read.clone());
-            asker.learn(read);
+            // Both know the acceptor reads, so the asker sends to it: it is a
+            // root of the READ binding. The asker writes only as a root of
+            // the WRITE binding.
+            let mut writers = vec![&writer_root];
             if writes {
-                asker.learn(grant(
-                    &writer_root,
-                    &asker.key,
-                    write_capability(),
-                    collection,
-                ));
+                writers.push(&asker.key);
             }
+            let bindings = root_bindings(&[&reader_root, &acceptor.key], &writers);
+            let collection = acceptor.hold_bound(bindings.clone());
+            assert_eq!(asker.hold_bound(bindings), collection);
             acceptor.select(collection, true);
             asker.select(collection, true);
             let mut wire = connect(&mut asker, &mut acceptor, 1);
@@ -2052,9 +2061,12 @@ mod tests {
         .clone()
         .to_blob();
         let custom = definition.get_handle();
+        // No v5 grant admits anybody on `/38`: C's READ is an explicit Open
+        // binding of the custom definition, which the owner lacks. With no
+        // root to list, the asker finds the owner as C's provider.
         let descriptor = entity! {
             metadata::tag: KIND_COLLECTION_DESCRIPTOR,
-            resource_policy*: AdmissionPolicy::direct(owner.key.verifying_key()).binding(custom),
+            resource_policy*: AdmissionPolicy::Open.binding(custom),
         }
         .facts()
         .clone();
@@ -2065,10 +2077,9 @@ mod tests {
             .store
             .put::<SimpleArchive, _>(definition.clone())
             .unwrap();
-        let read = grant(&owner.key, &asker.key, custom, collection);
-        asker.learn(read);
         owner.select(collection, true);
         asker.select(collection, true);
+        asker.peerings.providers(collection, vec![owner.id()]);
         let mut wire = connect(&mut asker, &mut owner, 1);
         assert!(asker.peerings.fill(crate::clock::mono_now()).is_empty());
         let carried = carry(&mut asker, &mut owner, &mut wire);
@@ -2078,9 +2089,11 @@ mod tests {
         );
         assert_eq!(
             owner.peerings.take_wanted(),
+            // The asker presents no v5 credentials on `/38`, so it is the
+            // only source.
             [Fetch {
                 blobs: vec![custom.raw],
-                sources: vec![asker.id(), owner.id()],
+                sources: vec![asker.id()],
             }]
         );
         assert!(asker.peerings.take_wanted().is_empty());
@@ -2111,15 +2124,9 @@ mod tests {
     fn unselecting_sends_unpeer_and_drops_the_peering() {
         let mut owner = Node::new(12);
         let mut reader = Node::new(13);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-        );
-        let collection = owner.hold(policy.clone());
-        reader.hold(policy);
-        let read = grant(&owner.key, &reader.key, read_capability(), collection);
-        owner.learn(read.clone());
-        reader.learn(read);
+        let bindings = root_bindings(&[&owner.key, &reader.key], &[]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(reader.hold_bound(bindings), collection);
         owner.select(collection, true);
         reader.select(collection, true);
         let mut wire = connect(&mut owner, &mut reader, 1);
@@ -2141,15 +2148,9 @@ mod tests {
     fn the_full_flag_follows_the_replication_mode() {
         let mut owner = Node::new(14);
         let mut reader = Node::new(15);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-        );
-        let collection = owner.hold(policy.clone());
-        reader.hold(policy);
-        let read = grant(&owner.key, &reader.key, read_capability(), collection);
-        owner.learn(read.clone());
-        reader.learn(read);
+        let bindings = root_bindings(&[&owner.key, &reader.key], &[]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(reader.hold_bound(bindings), collection);
         owner.select(collection, true);
         reader.select(collection, true);
         let set_full = |node: &mut Node, full: bool| {
@@ -2192,12 +2193,10 @@ mod tests {
     fn a_full_peer_that_may_neither_read_nor_write_is_no_full_neighbour() {
         let mut node = Node::new(16);
         let mut provider = Node::new(17);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(node.key.verifying_key()),
-            AdmissionPolicy::direct(node.key.verifying_key()),
-        );
-        let collection = node.hold(policy.clone());
-        assert_eq!(provider.hold(policy), collection);
+        // Only the node reads and writes C, as the one root of each binding.
+        let bindings = root_bindings(&[&node.key], &[&node.key]);
+        let collection = node.hold_bound(bindings.clone());
+        assert_eq!(provider.hold_bound(bindings), collection);
         for side in [&mut node, &mut provider] {
             side.pile.full.insert(&PatchEntry::new(&collection.raw));
             side.select(collection, true);
@@ -2226,14 +2225,12 @@ mod tests {
         let reader = key(22);
         let writer = key(23);
         let provider = [24; 32];
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(root.verifying_key()),
-            AdmissionPolicy::direct(root.verifying_key()),
-        );
-        let collection = node.hold(policy);
-        node.learn(grant(&root, &reader, read_capability(), collection));
-        node.learn(grant(&root, &writer, write_capability(), collection));
+        // The root reads and writes, the reader reads, the writer writes: as
+        // roots of C's ML-DSA-44 READ and WRITE bindings, whose keys are
+        // authenticated (the READ tier needs the key to meet READ).
+        let collection = node.hold_bound(root_bindings(&[&root, &reader], &[&root, &writer]));
         node.select(collection, true);
+        let [root, reader, writer] = [&root, &reader, &writer].map(pq_id);
         let local = node
             .peerings
             .snapshot
@@ -2241,10 +2238,7 @@ mod tests {
             .unwrap()
             .selected(collection)
             .unwrap();
-        let read_tier = BTreeSet::from([
-            handle(&root),
-            handle(&reader),
-        ]);
+        let read_tier = BTreeSet::from([root, reader]);
         for salt in [[0; 32], [1; 32], [2; 32]] {
             let snapshot = node.peerings.snapshot.clone().unwrap();
             let order = candidate_order(
@@ -2261,7 +2255,7 @@ mod tests {
                 order[..2].iter().copied().collect::<BTreeSet<_>>(),
                 read_tier
             );
-            assert_eq!(order[2..], [handle(&writer), provider]);
+            assert_eq!(order[2..], [writer, provider]);
         }
 
         let now = crate::clock::mono_now();
@@ -2269,7 +2263,7 @@ mod tests {
         let mut dialled = node.peerings.fill(now);
         dialled.sort_unstable();
         let mut every = read_tier.iter().copied().collect::<Vec<_>>();
-        every.extend([handle(&writer), provider]);
+        every.extend([writer, provider]);
         every.sort_unstable();
         assert_eq!(dialled, every);
         node.peerings.dialled(provider, false);
@@ -2525,17 +2519,64 @@ mod tests {
     /// these were READ grants; `/38` admission reads no v5 proof, and the v6
     /// proof forest is not stored yet.) No grantees, no binding.
     fn owner(grantees: std::ops::Range<u8>) -> (Node, CollectionHandle) {
-        let mut node = Node::new(80);
-        let owner = AdmissionPolicy::direct(node.key.verifying_key());
         let readers = grantees.map(key).collect::<Vec<_>>();
         let readers = readers.iter().collect::<Vec<_>>();
+        owner_bound(root_bindings(&readers, &[]))
+    }
+
+    /// An owner that selects C, whose descriptor also carries `bindings`.
+    fn owner_bound(bindings: triblespace_core::trible::Fragment) -> (Node, CollectionHandle) {
+        let mut node = Node::new(80);
+        let owner = AdmissionPolicy::direct(node.key.verifying_key());
         let collection = node.pile.hold_rooted(
             "peering",
             CollectionPolicy::new(owner.clone(), owner),
-            root_bindings(&readers, &[]),
+            bindings,
         );
         node.select(collection, true);
         (node, collection)
+    }
+
+    /// A one-share READ binding of `definition` whose roots are `readers`'
+    /// ML-DSA-44 keys.
+    fn read_binding(
+        definition: triblespace_core::trible::Fragment,
+        readers: &[&SigningKey],
+    ) -> triblespace_core::trible::Fragment {
+        use triblespace_core::collection::successor::quorum_binding;
+        quorum_binding(definition, readers.iter().map(|k| pq_key(k)), 1).unwrap()
+    }
+
+    /// `binding` without the blobs it carries (its definition, its root
+    /// keys): a store holding the descriptor alone cannot resolve it.
+    fn stripped(binding: triblespace_core::trible::Fragment) -> triblespace_core::trible::Fragment {
+        let exports = binding.exports().collect::<Vec<_>>();
+        triblespace_core::trible::Fragment::new(exports, binding.facts().clone())
+    }
+
+    /// A READ definition of `key(200)`'s own, and C's READ binding of it
+    /// rooted at `key(200)`, without that definition: the node refuses it as
+    /// not admitted until the definition arrives ([`arrives`]). Under `/38`
+    /// no v5 proof learned later admits a key; a definition arriving does.
+    fn late_read() -> (
+        triblespace_core::trible::Fragment,
+        triblespace_core::trible::Fragment,
+    ) {
+        let definition = entity! {
+            capability_action: ACTION_READ,
+            metadata::name: "late read",
+        };
+        let binding = stripped(read_binding(definition.clone(), &[&key(200)]));
+        (definition, binding)
+    }
+
+    /// `definition` arrives in the node's store, and the node observes it.
+    fn arrives(node: &mut Node, definition: triblespace_core::trible::Fragment) {
+        node.pile
+            .store
+            .put::<SimpleArchive, _>(definition.facts().clone())
+            .unwrap();
+        node.observe();
     }
 
     /// The `/38` peer id of a seeded node: the handle of its ML-DSA-44 key,
@@ -3341,8 +3382,16 @@ mod tests {
     /// inbound places are taken by `ends[2..]`, and that refused two further
     /// readers, `ends[..2]`, for want of room; with every frame read.
     fn crowded() -> (Node, CollectionHandle, Vec<(Link, Receiver<Frame>)>) {
+        crowded_bound(|readers| root_bindings(readers, &[]))
+    }
+
+    /// [`crowded`], C's descriptor carrying the `bindings` of its readers.
+    fn crowded_bound(
+        bindings: impl FnOnce(&[&SigningKey]) -> triblespace_core::trible::Fragment,
+    ) -> (Node, CollectionHandle, Vec<(Link, Receiver<Frame>)>) {
         let readers = (MAX_ASKED + MAX_INBOUND_PEERINGS + 2) as u8;
-        let (mut node, collection) = owner(100..100 + readers);
+        let keys = (100..100 + readers).map(key).collect::<Vec<_>>();
+        let (mut node, collection) = owner_bound(bindings(&keys.iter().collect::<Vec<_>>()));
         let mut ends = (100..100 + readers)
             .map(|byte| open(&mut node, byte.into(), byte))
             .collect::<Vec<_>>();
@@ -3451,14 +3500,27 @@ mod tests {
     /// refused as not admitted, nor one whose key has lost its admission.
     #[test]
     fn a_freed_place_invites_only_who_is_admitted_by_then() {
-        let (mut node, collection, mut ends) = crowded();
+        // The readers' READ binding names a definition of C's own, so a
+        // store without it admits none of them.
+        let crowd_read = entity! {
+            capability_action: ACTION_READ,
+            metadata::name: "crowd read",
+        };
+        let (mut node, collection, mut ends) =
+            crowded_bound(|readers| read_binding(crowd_read, readers));
         let mut stranger = open(&mut node, 200, 200);
         request(&mut node, collection, &stranger.0);
         assert_eq!(sent(&mut stranger), [FRAME_PEER_REFUSE]);
-        // A store that holds no grants, observed with the collection selected.
+        // A store that holds C's descriptor but not that definition, observed
+        // with the collection selected.
         let current = node.pile.snapshot();
-        let (mut bare, same) = owner(100..100);
-        assert_eq!(same, collection);
+        let descriptor = current
+            .store()
+            .get::<TribleSet, SimpleArchive>(collection)
+            .unwrap();
+        let mut bare = Node::new(80);
+        assert_eq!(bare.pile.hold_descriptor(descriptor), collection);
+        bare.select(collection, true);
         let bare = bare.pile.snapshot();
         node.peerings.observe(bare);
         unpeer(&mut node, collection, &ends[2].0);
@@ -3478,12 +3540,13 @@ mod tests {
     /// waits for a place like one refused for room.
     #[test]
     fn a_request_admitted_without_room_waits_for_a_place() {
-        let (mut node, collection, mut ends) = crowded();
+        let (definition, binding) = late_read();
+        let (mut node, collection, mut ends) =
+            crowded_bound(|readers| root_bindings(readers, &[]) + binding);
         let mut late = open(&mut node, 200, 200);
         request(&mut node, collection, &late.0);
         assert_eq!(sent(&mut late), [FRAME_PEER_REFUSE]);
-        let proof = grant(&node.key, &key(200), read_capability(), collection);
-        node.learn(proof);
+        arrives(&mut node, definition);
         ends.push(late);
         assert_eq!(
             invited(&mut node, &mut ends).iter().sum::<usize>(),
@@ -3521,7 +3584,9 @@ mod tests {
     /// So is one whose request is admitted while the answer is owed.
     #[test]
     fn a_request_admitted_before_the_answer_it_owes_is_invited_after_it() {
-        let (mut node, collection, ends) = crowded();
+        let (definition, binding) = late_read();
+        let (mut node, collection, ends) =
+            crowded_bound(|readers| root_bindings(readers, &[]) + binding);
         unpeer(&mut node, collection, &ends[2].0);
         let mut late = open(&mut node, 200, 200);
         request(&mut node, collection, &late.0);
@@ -3530,8 +3595,7 @@ mod tests {
         for place in 3..6 {
             unpeer(&mut node, collection, &ends[place].0);
         }
-        let proof = grant(&node.key, &key(200), read_capability(), collection);
-        node.learn(proof);
+        arrives(&mut node, definition);
         let late = std::slice::from_mut(&mut late);
         assert_eq!(invited(&mut node, late), [0]);
         accept(&mut node, collection, &late[0].0);
@@ -3923,21 +3987,15 @@ mod tests {
         }
 
         /// An owner and a reader of every collection named in `names`, each
-        /// holding the reader's READ grant.
+        /// an ML-DSA-44 root of its READ binding.
         fn pair(net: &SimNet, names: &[&str]) -> (Host, Host, Vec<CollectionHandle>) {
             let mut owner = Pile::new(30);
             let mut reader = Pile::new(31);
-            let policy = CollectionPolicy::new(
-                AdmissionPolicy::direct(owner.key.verifying_key()),
-                AdmissionPolicy::direct(owner.key.verifying_key()),
-            );
+            let bindings = root_bindings(&[&owner.key, &reader.key], &[]);
             let mut collections = Vec::new();
             for name in names {
-                let collection = owner.hold_named(name, policy.clone());
-                assert_eq!(reader.hold_named(name, policy.clone()), collection);
-                let read = grant(&owner.key, &reader.key, read_capability(), collection);
-                owner.store.insert_proof(read.clone()).unwrap();
-                reader.store.insert_proof(read).unwrap();
+                let collection = owner.hold_bound(name, bindings.clone());
+                assert_eq!(reader.hold_bound(name, bindings.clone()), collection);
                 collections.push(collection);
             }
             (Host::join(net, owner), Host::join(net, reader), collections)
