@@ -45,6 +45,7 @@ use crate::blob::encodings::simplearchive::{SimpleArchive, UnarchiveError};
 use crate::blob::encodings::utf8string::UTF8String;
 use crate::blob::encodings::UnknownBlob;
 use crate::blob::Blob;
+use crate::blob::TryFromBlob as _;
 use crate::id::Id;
 use crate::id_hex;
 use crate::inline::encodings::ed25519::{ED25519PublicKey, ED25519RComponent, ED25519SComponent};
@@ -56,6 +57,11 @@ use crate::inline::Inline;
 #[cfg(test)]
 use crate::inline::InlineEncoding;
 use crate::prelude::attributes;
+use crate::repo::BlobStoreGet;
+use crate::signing::{
+    MalformedPublicKey, PublicKey, SignatureCheckError, SigningFailed, SigningPublicKey,
+    SigningSignature,
+};
 use crate::trible::TribleSet;
 
 pub use crate::capability::policy::{
@@ -91,6 +97,20 @@ pub const KIND_COLLECTION_DERIVE: [u8; 32] =
 /// Anchor minted with `trible genid` on 2026-10-17: 3D52F26EC0A2852BF2ED998A3A8A56F5.
 pub const KIND_COLLECTION_ATTACH: [u8; 32] =
     hex_literal::hex!("4C8850C0D6E70FB67AA6DB87122824E068D8F1526F663870463ABD5290DFF3D9");
+/// KEYED COMMIT kind: a COMMIT whose signer is named by key handle.
+///
+/// An opaque marker, not a description handle. It is two `trible genid`
+/// calls minted on 2026-12-04, `F3E4B31B6F4A54A2C126E779505E0097` and
+/// `BADB856A3328EC46E37F1C7EA5E83FF6`, concatenated, as the pile framing
+/// magic is. No description blob is published for it, so it sits outside
+/// `record_kinds!`, and a reader that does not know it skips the record as
+/// opaque.
+///
+/// It is also the signature's domain separator: it opens the signed
+/// transcript of every [`KeyedCommit`], and no other record, proof or
+/// protocol message signs under it. See [`KeyedCommit::signing_transcript`].
+pub const KIND_COLLECTION_KEYED_COMMIT: [u8; 32] =
+    hex_literal::hex!("F3E4B31B6F4A54A2C126E779505E0097BADB856A3328EC46E37F1C7EA5E83FF6");
 /// RETIRED tombstone: the witness-bound MERGE (pile kind v6, dense tag 6).
 ///
 /// Minted with `trible genid` on 2026-09-14 and retired without ever being
@@ -158,6 +178,8 @@ pub const KIND_COLLECTION_GOSSIP_V1: Id = id_hex!("9BB5B1F4D6FD8FB850B494C2CF51B
 
 /// Complete canonical fixed-record sizes, including kind and signature.
 pub const COLLECTION_COMMIT_BYTES_LEN: usize = 7 * 32;
+/// Complete canonical [`KeyedCommit`] size: six 32-byte fields.
+pub const KEYED_COMMIT_BYTES_LEN: usize = 6 * 32;
 pub const COLLECTION_DERIVE_BYTES_LEN: usize = 7 * 32;
 pub const COLLECTION_ATTACH_BYTES_LEN: usize = 7 * 32;
 /// Every MERGE has exactly eight distinct, ordered payload inputs.
@@ -597,6 +619,206 @@ impl CollectionCommit {
             self.signature_r,
             self.signature_s,
         )
+    }
+}
+
+/// Why a [`KeyedCommit`] did not verify.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyedCommitVerificationError {
+    /// The signer's key blob could not be read by its handle.
+    KeyUnavailable,
+    /// The signature blob could not be read by its handle.
+    SignatureUnavailable,
+    /// The key blob offered does not hash to the record's key handle.
+    KeyHandleMismatch,
+    /// The signature blob offered does not hash to the record's signature
+    /// handle.
+    SignatureHandleMismatch,
+    /// The key blob is too short to name a scheme.
+    MalformedKey(MalformedPublicKey),
+    /// The scheme refused, or does not support, the signature.
+    Signature(SignatureCheckError),
+}
+
+impl fmt::Display for KeyedCommitVerificationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeyUnavailable => write!(f, "keyed commit's key blob is unavailable"),
+            Self::SignatureUnavailable => {
+                write!(f, "keyed commit's signature blob is unavailable")
+            }
+            Self::KeyHandleMismatch => write!(f, "key blob does not match the record's key handle"),
+            Self::SignatureHandleMismatch => {
+                write!(
+                    f,
+                    "signature blob does not match the record's signature handle"
+                )
+            }
+            Self::MalformedKey(error) => error.fmt(f),
+            Self::Signature(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for KeyedCommitVerificationError {}
+
+/// Signed exogenous membership assertion whose signer is named by the handle
+/// of a [`SigningPublicKey`] blob and whose signature is a
+/// [`SigningSignature`] blob named by handle.
+///
+/// Layout, 192 bytes, one pile block with its frame:
+/// `kind | collection | data | metadata | key handle | signature handle`.
+/// The first 160 bytes are signed; the fingerprint is BLAKE3 of all 192.
+/// The scheme is whatever the key blob names, so the layout is the same for
+/// every scheme.
+///
+/// Format and verification only: no writer appends these to a pile, and
+/// admission does not accept them.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct KeyedCommit {
+    collection: CollectionHandle,
+    data: CollectionData,
+    metadata: Inline<Handle<SimpleArchive>>,
+    public_key: Inline<Handle<SigningPublicKey>>,
+    signature: Inline<Handle<SigningSignature>>,
+}
+
+impl KeyedCommit {
+    /// Sign a canonical keyed `COMMIT(collection, data, metadata)` statement.
+    ///
+    /// Returns the record with the key and signature blobs it names; a reader
+    /// needs both blobs to verify it.
+    pub fn sign(
+        signer: &crate::signing::Signer,
+        collection: CollectionHandle,
+        data: CollectionData,
+        metadata: Inline<Handle<SimpleArchive>>,
+    ) -> Result<(Self, Blob<SigningPublicKey>, Blob<SigningSignature>), SigningFailed> {
+        let key = signer.public_key();
+        let mut record = Self {
+            collection,
+            data,
+            metadata,
+            public_key: key.get_handle(),
+            signature: Inline::new([0; 32]),
+        };
+        let signature = signer.sign(&record.signing_transcript())?;
+        record.signature = signature.get_handle();
+        Ok((record, key, signature))
+    }
+
+    /// Structural decoding. Verification needs the blobs; see [`Self::verify`].
+    pub fn from_bytes_trusted(
+        bytes: &[u8; KEYED_COMMIT_BYTES_LEN],
+    ) -> Result<Self, RecordDecodeError> {
+        require_kind(bytes, KIND_COLLECTION_KEYED_COMMIT)?;
+        Ok(Self {
+            collection: Inline::new(field(bytes, 1)),
+            data: Inline::new(field(bytes, 2)),
+            metadata: Inline::new(field(bytes, 3)),
+            public_key: Inline::new(field(bytes, 4)),
+            signature: Inline::new(field(bytes, 5)),
+        })
+    }
+
+    /// Encode this record into its exact canonical 192-byte layout.
+    pub fn to_bytes(&self) -> [u8; KEYED_COMMIT_BYTES_LEN] {
+        concat_fields([
+            KIND_COLLECTION_KEYED_COMMIT,
+            self.collection.raw,
+            self.data.raw,
+            self.metadata.raw,
+            self.public_key.raw,
+            self.signature.raw,
+        ])
+    }
+
+    /// Exact bytes the signature attests: the first 160 bytes,
+    /// `kind | collection | data | metadata | key handle`.
+    ///
+    /// Domain separation is the kind: the transcript opens with
+    /// [`KIND_COLLECTION_KEYED_COMMIT`], a fresh marker nothing else signs
+    /// under, so a signature over it cannot stand for any other statement and
+    /// no other signature can stand for it. The key handle binds the signer,
+    /// and through the key blob the scheme. ML-DSA's FIPS 204 context string
+    /// stays empty because aws-lc-rs 1.19 does not expose it; Ed25519 has none.
+    pub fn signing_transcript(&self) -> Vec<u8> {
+        self.to_bytes()[..KEYED_COMMIT_BYTES_LEN - 32].to_vec()
+    }
+
+    /// Canonical persisted record identity: BLAKE3 of all 192 bytes.
+    pub fn fingerprint(&self) -> CollectionRecordFingerprint {
+        collection_record_fingerprint(&self.to_bytes())
+    }
+
+    /// Verify by resolving the key and signature blobs by their handles.
+    ///
+    /// This proves only that the named key signed the record. Whether that
+    /// key may write the collection is a separate policy.
+    pub fn verify<B: BlobStoreGet>(&self, blobs: &B) -> Result<(), KeyedCommitVerificationError> {
+        let key: Blob<SigningPublicKey> = blobs
+            .get(self.public_key)
+            .map_err(|_| KeyedCommitVerificationError::KeyUnavailable)?;
+        let signature: Blob<SigningSignature> = blobs
+            .get(self.signature)
+            .map_err(|_| KeyedCommitVerificationError::SignatureUnavailable)?;
+        self.verify_blobs(&key, &signature)
+    }
+
+    /// Verify against blobs already in hand. Each must hash to the handle the
+    /// record names.
+    pub fn verify_blobs(
+        &self,
+        key: &Blob<SigningPublicKey>,
+        signature: &Blob<SigningSignature>,
+    ) -> Result<(), KeyedCommitVerificationError> {
+        if key.get_handle() != self.public_key {
+            return Err(KeyedCommitVerificationError::KeyHandleMismatch);
+        }
+        if signature.get_handle() != self.signature {
+            return Err(KeyedCommitVerificationError::SignatureHandleMismatch);
+        }
+        let key = PublicKey::try_from_blob(key.clone())
+            .map_err(KeyedCommitVerificationError::MalformedKey)?;
+        crate::signing::verify(&key, &self.signing_transcript(), signature.bytes.as_ref())
+            .map_err(KeyedCommitVerificationError::Signature)
+    }
+
+    /// Collection receiving the asserted member.
+    pub fn collection(&self) -> CollectionHandle {
+        self.collection
+    }
+
+    /// Asserted member's content hash.
+    pub fn data(&self) -> CollectionData {
+        self.data
+    }
+
+    /// Mandatory metadata archive handle.
+    pub fn metadata(&self) -> Inline<Handle<SimpleArchive>> {
+        self.metadata
+    }
+
+    /// Handle of the signer's key blob. Trusted only after verification.
+    pub fn public_key(&self) -> Inline<Handle<SigningPublicKey>> {
+        self.public_key
+    }
+
+    /// Handle of the signature blob.
+    pub fn signature(&self) -> Inline<Handle<SigningSignature>> {
+        self.signature
+    }
+
+    /// Blob handles named directly by this record, including the key and the
+    /// signature. Structural ownership only, as for [`CollectionCommit`].
+    pub fn blob_references(&self) -> [Inline<Handle<UnknownBlob>>; 5] {
+        [
+            self.collection.transmute(),
+            Handle::<UnknownBlob>::from_hash(self.data),
+            self.metadata.transmute(),
+            self.public_key.transmute(),
+            self.signature.transmute(),
+        ]
     }
 }
 
@@ -2692,6 +2914,347 @@ mod tests {
             assert_eq!(record.fingerprint().raw(), *blake3::hash(&bytes).as_bytes());
             record.verify_strict().unwrap();
         }
+    }
+    /// The 224-byte COMMIT as written before key-handle records existed:
+    /// fixture key `[7; 32]`, collection `[1; 32]`, data `[2; 32]`, empty
+    /// metadata. Computed independently with PyNaCl (libsodium) Ed25519 over
+    /// the first 160 bytes, not by this crate.
+    const LEGACY_ED25519_COMMIT: [u8; COLLECTION_COMMIT_BYTES_LEN] = hex!(
+        "630454328DD62B0254179781E3413DC58397255ACC22152778ABFC9679211A3D"
+        "0101010101010101010101010101010101010101010101010101010101010101"
+        "0202020202020202020202020202020202020202020202020202020202020202"
+        "AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADC112B7CC9A93CAE41F3262"
+        "EA4A6C63E29C520ABEF5507B132EC5F9954776AEBEBE7B92421EEA691446D22C"
+        "8BB825614C830D82205C4BB7AACAE141577660681FCC1DC2C6AEEF84143D03CE"
+        "EBEF49EC4162D1DCDBD5F2DBB14664BDA67149A6E305B7A294313A867E1C1007"
+    );
+
+    /// BLAKE3 of [`LEGACY_ED25519_COMMIT`]: its identity in the pile.
+    const LEGACY_ED25519_COMMIT_FINGERPRINT: [u8; 32] =
+        hex!("2136A7D58B4A5BC81FDAC495C1BDE01FE6F38E204F4A9DA75ED56C955FF374FE");
+
+    #[test]
+    fn existing_ed25519_commit_reads_and_verifies_exactly_as_before() {
+        let decoded = CollectionCommit::from_bytes(LEGACY_ED25519_COMMIT).unwrap();
+        decoded.verify_strict().unwrap();
+        assert_eq!(decoded.to_bytes(), LEGACY_ED25519_COMMIT);
+        assert_eq!(
+            decoded.signing_transcript(),
+            LEGACY_ED25519_COMMIT[..160].to_vec()
+        );
+        let signed = CollectionCommit::sign(
+            &fixture_key(),
+            collection(1),
+            hash(2),
+            empty_metadata_handle(),
+        );
+        assert_eq!(signed.to_bytes(), LEGACY_ED25519_COMMIT);
+        assert_eq!(
+            CollectionRecord::from_bytes_trusted(&LEGACY_ED25519_COMMIT).unwrap(),
+            CollectionRecord::Commit(decoded)
+        );
+        assert_eq!(
+            decoded.fingerprint().raw(),
+            LEGACY_ED25519_COMMIT_FINGERPRINT
+        );
+    }
+
+    fn keyed_signers() -> [crate::signing::Signer; 2] {
+        [
+            crate::signing::Signer::Ed25519(fixture_key()),
+            crate::signing::Signer::ml_dsa_44_from_seed(&[9; 32]).unwrap(),
+        ]
+    }
+
+    fn keyed_store(
+        keys: &[&Blob<SigningPublicKey>],
+        signatures: &[&Blob<SigningSignature>],
+    ) -> crate::blob::MemoryBlobStoreSnapshot {
+        use crate::repo::{BlobStorePut as _, SnapshotSource as _};
+        let mut store = crate::blob::MemoryBlobStore::new();
+        for key in keys {
+            store.put::<SigningPublicKey, _>((*key).clone()).unwrap();
+        }
+        for signature in signatures {
+            store
+                .put::<SigningSignature, _>((*signature).clone())
+                .unwrap();
+        }
+        store.snapshot().unwrap()
+    }
+
+    fn with_field(record: &KeyedCommit, index: usize, value: [u8; 32]) -> KeyedCommit {
+        let mut bytes = record.to_bytes();
+        bytes[index * 32..(index + 1) * 32].copy_from_slice(&value);
+        KeyedCommit::from_bytes_trusted(&bytes).unwrap()
+    }
+
+    fn rejected(error: SignatureCheckError) -> Result<(), KeyedCommitVerificationError> {
+        Err(KeyedCommitVerificationError::Signature(error))
+    }
+
+    #[test]
+    fn keyed_commit_signs_then_verifies_for_every_scheme() {
+        for signer in keyed_signers() {
+            let (record, key, signature) =
+                KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle())
+                    .unwrap();
+            let store = keyed_store(&[&key], &[&signature]);
+            assert_eq!(record.verify(&store), Ok(()));
+            assert_eq!(record.verify_blobs(&key, &signature), Ok(()));
+            assert_eq!(
+                KeyedCommit::from_bytes_trusted(&record.to_bytes()),
+                Ok(record)
+            );
+            assert_eq!(record.public_key(), key.get_handle());
+            assert_eq!(record.signature(), signature.get_handle());
+            assert_eq!(
+                record.signing_transcript(),
+                record.to_bytes()[..160].to_vec()
+            );
+            assert_eq!(&record.to_bytes()[..32], &KIND_COLLECTION_KEYED_COMMIT);
+            assert!(record
+                .blob_references()
+                .contains(&key.get_handle().transmute()));
+            assert!(record
+                .blob_references()
+                .contains(&signature.get_handle().transmute()));
+        }
+    }
+
+    #[test]
+    fn keyed_commit_rejects_a_wrong_key() {
+        for signer in keyed_signers() {
+            let (record, key, signature) =
+                KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle())
+                    .unwrap();
+            let other = match signer {
+                crate::signing::Signer::Ed25519(_) => {
+                    crate::signing::Signer::Ed25519(SigningKey::from_bytes(&[8; 32]))
+                }
+                crate::signing::Signer::MlDsa44(_) => {
+                    crate::signing::Signer::ml_dsa_44_from_seed(&[10; 32]).unwrap()
+                }
+            };
+            let other_key = other.public_key();
+            let claimed = with_field(&record, 4, other_key.get_handle().raw);
+            let store = keyed_store(&[&key, &other_key], &[&signature]);
+            assert_eq!(
+                claimed.verify(&store),
+                rejected(SignatureCheckError::InvalidSignature)
+            );
+            assert_eq!(
+                record.verify_blobs(&other_key, &signature),
+                Err(KeyedCommitVerificationError::KeyHandleMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_commit_rejects_a_tampered_message() {
+        for signer in keyed_signers() {
+            let (record, key, signature) =
+                KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle())
+                    .unwrap();
+            let store = keyed_store(&[&key], &[&signature]);
+            for index in 1..=3 {
+                let mut value = record.to_bytes()[index * 32..(index + 1) * 32]
+                    .try_into()
+                    .unwrap();
+                let value: &mut [u8; 32] = &mut value;
+                value[0] ^= 1;
+                let tampered = with_field(&record, index, *value);
+                assert_eq!(
+                    tampered.verify(&store),
+                    rejected(SignatureCheckError::InvalidSignature)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_commit_rejects_a_tampered_signature() {
+        for signer in keyed_signers() {
+            let (record, key, signature) =
+                KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle())
+                    .unwrap();
+            let mut bytes = signature.bytes.to_vec();
+            bytes[5] ^= 1;
+            let forged: Blob<SigningSignature> = Blob::new(anybytes::Bytes::from_source(bytes));
+            assert_eq!(
+                record.verify_blobs(&key, &forged),
+                Err(KeyedCommitVerificationError::SignatureHandleMismatch)
+            );
+            let pointed = with_field(&record, 5, forged.get_handle().raw);
+            let store = keyed_store(&[&key], &[&forged]);
+            assert_eq!(
+                pointed.verify(&store),
+                rejected(SignatureCheckError::InvalidSignature)
+            );
+            let truncated: Blob<SigningSignature> =
+                Blob::new(signature.bytes.slice(..signature.bytes.len() - 1));
+            let pointed = with_field(&record, 5, truncated.get_handle().raw);
+            let store = keyed_store(&[&key], &[&truncated]);
+            assert_eq!(
+                pointed.verify(&store),
+                rejected(SignatureCheckError::InvalidSignature)
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_commit_rejects_a_swapped_signature_handle() {
+        for signer in keyed_signers() {
+            let (first, key, first_signature) =
+                KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle())
+                    .unwrap();
+            let (second, _, second_signature) =
+                KeyedCommit::sign(&signer, collection(1), hash(3), empty_metadata_handle())
+                    .unwrap();
+            let store = keyed_store(&[&key], &[&first_signature, &second_signature]);
+            assert_eq!(second.verify(&store), Ok(()));
+            let swapped = with_field(&first, 5, second.signature().raw);
+            assert_eq!(
+                swapped.verify(&store),
+                rejected(SignatureCheckError::InvalidSignature)
+            );
+            assert_ne!(swapped.fingerprint(), first.fingerprint());
+        }
+    }
+
+    #[test]
+    fn keyed_commit_names_its_missing_blobs_and_unsupported_schemes() {
+        let [signer, _] = keyed_signers();
+        let (record, key, signature) =
+            KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle()).unwrap();
+        assert_eq!(
+            record.verify(&keyed_store(&[], &[&signature])),
+            Err(KeyedCommitVerificationError::KeyUnavailable)
+        );
+        assert_eq!(
+            record.verify(&keyed_store(&[&key], &[])),
+            Err(KeyedCommitVerificationError::SignatureUnavailable)
+        );
+
+        let mut mayo = crate::signing::SCHEME_MAYO_TWO_ROUND3.raw().to_vec();
+        mayo.extend_from_slice(&[0; 2928]);
+        let mayo: Blob<SigningPublicKey> = Blob::new(anybytes::Bytes::from_source(mayo));
+        let placeholder = with_field(&record, 4, mayo.get_handle().raw);
+        assert_eq!(
+            placeholder.verify(&keyed_store(&[&mayo], &[&signature])),
+            rejected(SignatureCheckError::UnsupportedScheme(
+                crate::signing::SCHEME_MAYO_TWO_ROUND3.raw()
+            ))
+        );
+
+        let short: Blob<SigningPublicKey> = Blob::new(anybytes::Bytes::from_source(vec![1u8; 3]));
+        let malformed = with_field(&record, 4, short.get_handle().raw);
+        assert_eq!(
+            malformed.verify(&keyed_store(&[&short], &[&signature])),
+            Err(KeyedCommitVerificationError::MalformedKey(
+                crate::signing::MalformedPublicKey { len: 3 }
+            ))
+        );
+    }
+
+    #[test]
+    fn keyed_commit_kind_is_fresh_and_not_a_collection_record() {
+        for kind in [
+            KIND_COLLECTION_COMMIT,
+            KIND_COLLECTION_MERGE,
+            KIND_COLLECTION_DERIVE,
+            KIND_COLLECTION_ATTACH,
+            crate::capability::CAPABILITY_PROOF_MAGIC,
+        ] {
+            assert_ne!(kind, KIND_COLLECTION_KEYED_COMMIT);
+        }
+        let [signer, _] = keyed_signers();
+        let (record, _, _) =
+            KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle()).unwrap();
+        assert_eq!(
+            CollectionRecord::from_bytes_trusted(&record.to_bytes()),
+            Err(RecordDecodeError::InvalidKind(KIND_COLLECTION_KEYED_COMMIT))
+        );
+        let mut legacy = [0; KEYED_COMMIT_BYTES_LEN];
+        legacy.copy_from_slice(&LEGACY_ED25519_COMMIT[..KEYED_COMMIT_BYTES_LEN]);
+        assert_eq!(
+            KeyedCommit::from_bytes_trusted(&legacy),
+            Err(RecordDecodeError::InvalidKind(KIND_COLLECTION_COMMIT))
+        );
+    }
+
+    /// KEYED COMMIT by the same Ed25519 key as [`LEGACY_ED25519_COMMIT`],
+    /// over the same statement. The signature was checked independently with
+    /// PyNaCl over the first 160 bytes; the handles and fingerprint are BLAKE3
+    /// as computed by this crate on 2026-12-04.
+    const ED25519_KEYED_COMMIT: [u8; KEYED_COMMIT_BYTES_LEN] = hex!(
+        "F3E4B31B6F4A54A2C126E779505E0097BADB856A3328EC46E37F1C7EA5E83FF6"
+        "0101010101010101010101010101010101010101010101010101010101010101"
+        "0202020202020202020202020202020202020202020202020202020202020202"
+        "AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADC112B7CC9A93CAE41F3262"
+        "DEC4DF7D5D392280EC46DB6F1C637F3608C8A70DA7176CDAE5DF3C80E450FC78"
+        "785992937C847F1A628D3059B3036A117A983AD6FD79035191F702A8F129F9B2"
+    );
+    const ED25519_KEYED_SIGNATURE: [u8; 64] = hex!(
+        "276836057B9397936530186CBAC31823B9B2F4480192BA051FADBD47CAE96934"
+        "D74E74C72D180D96380D79B4A28DB5D2FD5576106D7858BCE1A441C3B6D2AB0B"
+    );
+    const ED25519_KEYED_FINGERPRINT: [u8; 32] =
+        hex!("6E3DBFA16E8994F4DB4267AACB2B2781D668108C4B3B75BF46F4852CF638955B");
+
+    #[test]
+    fn ed25519_keyed_commit_bytes_are_pinned() {
+        let signer = crate::signing::Signer::Ed25519(fixture_key());
+        let (record, key, signature) =
+            KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle()).unwrap();
+        let mut key_blob = crate::signing::SCHEME_ED25519.raw().to_vec();
+        key_blob.extend_from_slice(&LEGACY_ED25519_COMMIT[128..160]);
+        assert_eq!(key.bytes.as_ref(), key_blob.as_slice());
+        assert_eq!(signature.bytes.as_ref(), &ED25519_KEYED_SIGNATURE);
+        assert_eq!(record.to_bytes(), ED25519_KEYED_COMMIT);
+        assert_eq!(
+            record.signing_transcript(),
+            ED25519_KEYED_COMMIT[..160].to_vec()
+        );
+        assert_eq!(record.fingerprint().raw(), ED25519_KEYED_FINGERPRINT);
+        let decoded = KeyedCommit::from_bytes_trusted(&ED25519_KEYED_COMMIT).unwrap();
+        assert_eq!(decoded.verify(&keyed_store(&[&key], &[&signature])), Ok(()));
+    }
+
+    const ML_DSA_44_KEYED_FIXTURE: &str = include_str!("../signing/keyed_commit_ml_dsa_44.txt");
+
+    fn fixture_field(name: &str) -> Vec<u8> {
+        let line = ML_DSA_44_KEYED_FIXTURE
+            .lines()
+            .find(|line| line.split(' ').next() == Some(name))
+            .expect("fixture field");
+        hex::decode(line.split(' ').nth(1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ml_dsa_44_keyed_commit_fixture_is_pinned_and_verifies() {
+        let signer = crate::signing::Signer::ml_dsa_44_from_seed(&[9; 32]).unwrap();
+        let key = signer.public_key();
+        assert_eq!(key.bytes.as_ref(), fixture_field("key_blob").as_slice());
+        assert_eq!(key.get_handle().raw.to_vec(), fixture_field("key_handle"));
+
+        let signature: Blob<SigningSignature> = Blob::new(anybytes::Bytes::from_source(
+            fixture_field("signature_blob"),
+        ));
+        let bytes: [u8; KEYED_COMMIT_BYTES_LEN] = fixture_field("record").try_into().unwrap();
+        let record = KeyedCommit::from_bytes_trusted(&bytes).unwrap();
+        assert_eq!(
+            record.fingerprint().raw().to_vec(),
+            fixture_field("fingerprint")
+        );
+        assert_eq!(record.signature(), signature.get_handle());
+        assert_eq!(record.verify(&keyed_store(&[&key], &[&signature])), Ok(()));
+
+        let (fresh, _, fresh_signature) =
+            KeyedCommit::sign(&signer, collection(1), hash(2), empty_metadata_handle()).unwrap();
+        assert_eq!(fresh.signing_transcript(), record.signing_transcript());
+        assert_ne!(fresh_signature.bytes.as_ref(), signature.bytes.as_ref());
+        assert_ne!(fresh.fingerprint(), record.fingerprint());
     }
 }
 

@@ -10086,6 +10086,69 @@ mod tests {
         source.close().unwrap();
     }
 
+    /// A KEYED COMMIT framed as a current record (recovery prefix, the
+    /// complete 192-byte record, zero padding to one block). Nothing writes
+    /// these yet; this reader does not know the kind and must cross it.
+    #[test]
+    fn keyed_commit_records_are_opaque_to_this_reader() {
+        use crate::collection::records::{KeyedCommit, KIND_COLLECTION_KEYED_COMMIT};
+        let signer =
+            crate::signing::Signer::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+        let (record, _, _) = KeyedCommit::sign(
+            &signer,
+            Inline::new([1; 32]),
+            Inline::new([2; 32]),
+            crate::collection::records::empty_metadata_handle(),
+        )
+        .unwrap();
+        let mut frame = Vec::with_capacity(ENVELOPE_BLOCK_LEN);
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&record.to_bytes());
+        frame.resize(ENVELOPE_BLOCK_LEN, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh_empty_pile_path(&dir, "keyed-commit-opaque.pile");
+        let mut pile = Pile::open(&path).unwrap();
+        let before = pile
+            .put::<UnknownBlob, _>(Bytes::from_source(b"before keyed commit".to_vec()))
+            .unwrap();
+        pile.close().unwrap();
+        append_test_bytes(&path, &frame);
+        let mut pile = Pile::open(&path).unwrap();
+        pile.refresh().unwrap();
+        let after = pile
+            .put::<UnknownBlob, _>(Bytes::from_source(b"after keyed commit".to_vec()))
+            .unwrap();
+        pile.close().unwrap();
+
+        let mut records = PileRecords::open(&path).unwrap();
+        let decoded = (&mut records).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert!(matches!(decoded[0].content, PileRecordContent::Blob { .. }));
+        assert!(matches!(
+            decoded[1],
+            PileRecord {
+                len: ENVELOPE_BLOCK_LEN,
+                content: PileRecordContent::Opaque {
+                    kind: OpaqueKind::Described(KIND_COLLECTION_KEYED_COMMIT)
+                },
+                ..
+            }
+        ));
+        assert!(matches!(decoded[2].content, PileRecordContent::Blob { .. }));
+
+        let mut reopened = Pile::open(&path).unwrap();
+        reopened.refresh().unwrap();
+        assert_eq!(reopened.opaque_records, 1);
+        let snapshot = reopened.snapshot().unwrap();
+        let fetched: Blob<UnknownBlob> = snapshot.get(before).unwrap();
+        assert_eq!(fetched.bytes.as_ref(), b"before keyed commit");
+        let fetched: Blob<UnknownBlob> = snapshot.get(after).unwrap();
+        assert_eq!(fetched.bytes.as_ref(), b"after keyed commit");
+        reopened.close().unwrap();
+    }
+
     #[test]
     fn opaque_envelopes_are_raw_visible_and_writers_cross_them() {
         let dir = tempfile::tempdir().unwrap();

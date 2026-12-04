@@ -48,6 +48,8 @@ pub mod query;
 pub mod reactive;
 /// Blob and record stores, WANTs, and explicit legacy-pile inspection.
 pub mod repo;
+/// Signature schemes for records that name their signer by key handle.
+pub mod signing;
 /// Durable Ed25519 signing-key file resolution, loading, and initialization.
 pub mod signing_key_file;
 /// Trible representation, sets, fragments, and spread helpers.
