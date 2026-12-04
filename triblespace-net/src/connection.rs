@@ -293,6 +293,8 @@ struct Table<C> {
 struct Entry<C> {
     conn: C,
     state: Arc<State>,
+    /// The key the transport authenticated, readable while the entry is held.
+    key: Option<Arc<crate::peer_keys::KeyPin>>,
 }
 
 struct Dial<C> {
@@ -998,13 +1000,16 @@ impl<T: Transport, S: Service> Shared<T, S> {
     }
 
     /// Hold a connection and start its accept loop. The key the transport
-    /// authenticated is kept by its handle for admission decisions.
+    /// authenticated is kept by its handle for admission decisions, pinned
+    /// for as long as the table holds the connection.
     fn register(self: &Arc<Self>, conn: T::Conn, state: Arc<State>) -> tokio::task::JoinHandle<()> {
-        if let Some(key) = conn.remote_key()
-            && !crate::peer_keys::note(conn.remote_id(), &key)
-        {
-            tracing::warn!("transport key is not the handle it authenticated; ignored");
-        }
+        let key = conn.remote_key().and_then(|key| {
+            let pin = crate::peer_keys::pin(conn.remote_id(), &key);
+            if pin.is_none() {
+                tracing::warn!("transport key is not the handle it authenticated; ignored");
+            }
+            pin.map(Arc::new)
+        });
         let evicted = {
             let mut table = self.table.lock().unwrap();
             table.connections.insert(
@@ -1012,6 +1017,7 @@ impl<T: Transport, S: Service> Shared<T, S> {
                 Entry {
                     conn: conn.clone(),
                     state: state.clone(),
+                    key,
                 },
             );
             if state.sequence.get().is_some() {

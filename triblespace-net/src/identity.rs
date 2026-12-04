@@ -89,7 +89,9 @@ pub fn authenticate_seeded(key: &SigningKey) -> [u8; 32] {
         .expect("an ML-DSA-44 key derives from any 32-byte seed")
         .public_key();
     let id = blob.get_handle().raw;
-    assert!(crate::peer_keys::note(id, &blob.bytes));
+    // Pinned for the life of the process, as a connection lasting the whole
+    // fixture would pin it: no other test filling the cache drops it.
+    std::mem::forget(crate::peer_keys::pin(id, &blob.bytes).expect("a key is its own handle's"));
     debug_assert_eq!(id, seeded_id(key));
     id
 }

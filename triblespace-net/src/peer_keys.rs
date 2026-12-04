@@ -8,6 +8,9 @@
 //!
 //! The cache is content-addressed: a blob is kept only under its own handle,
 //! so it can hold only the one key a handle names, whoever supplied it.
+//! A live connection pins the key it authenticated ([`pin`]), so the key
+//! stays readable for as long as the connection does, however many other
+//! keys arrive; the bound applies to the keys no connection pins.
 //! Holding a public key confers nothing. What binds a connection to a handle
 //! is the transport's authentication of `remote_id`, and what admits it is
 //! triblespace-core's [`decide_authenticated_peer`] on the exact collection
@@ -30,33 +33,75 @@ use triblespace_core::signing::{SCHEME_ED25519, SigningPublicKey};
 
 use crate::transport::PeerId;
 
-/// Keys kept at most; past it the cache starts over. A live connection's key
-/// is noted again when its next connection is registered.
+/// Keys kept at most before a new key drops every key no connection pins.
+/// Pinned keys are never dropped, so the cache holds at most this many keys
+/// or one more than the pinned ones, which the connection table bounds.
 const CAPACITY: usize = 16 * 1024;
 
-fn keys() -> &'static Mutex<HashMap<PeerId, Blob<SigningPublicKey>>> {
-    static KEYS: OnceLock<Mutex<HashMap<PeerId, Blob<SigningPublicKey>>>> = OnceLock::new();
+/// A kept key, and how many live connections pin it.
+struct Kept {
+    blob: Blob<SigningPublicKey>,
+    pins: usize,
+}
+
+fn keys() -> &'static Mutex<HashMap<PeerId, Kept>> {
+    static KEYS: OnceLock<Mutex<HashMap<PeerId, Kept>>> = OnceLock::new();
     KEYS.get_or_init(Default::default)
 }
 
-/// Keep `blob` as the key of `peer` if it is: its handle must be `peer`.
-/// Answers whether it was.
-pub(crate) fn note(peer: PeerId, blob: &[u8]) -> bool {
+/// The key of `peer` stays readable while this is held: a live connection
+/// holds one for the key it authenticated. Dropping it leaves the key kept
+/// but no longer pinned by this holder.
+pub(crate) struct KeyPin(PeerId);
+
+impl Drop for KeyPin {
+    fn drop(&mut self) {
+        let mut keys = keys().lock().expect("peer key cache");
+        if let Some(kept) = keys.get_mut(&self.0) {
+            kept.pins -= 1;
+        }
+    }
+}
+
+/// Keep `blob` as the key of `peer` if it is (its handle must be `peer`),
+/// pinned once more when `pinned`. Answers whether it was.
+fn keep(peer: PeerId, blob: &[u8], pinned: bool) -> bool {
     let blob = Blob::<SigningPublicKey>::new(Bytes::from_source(blob.to_vec()));
     if blob.get_handle().raw != peer {
         return false;
     }
     let mut keys = keys().lock().expect("peer key cache");
     if keys.len() >= CAPACITY && !keys.contains_key(&peer) {
-        keys.clear();
+        keys.retain(|_, kept| kept.pins > 0);
     }
-    keys.insert(peer, blob);
+    let kept = keys.entry(peer).or_insert(Kept { blob, pins: 0 });
+    if pinned {
+        kept.pins += 1;
+    }
     true
+}
+
+/// Keep `blob` as the key of `peer` if it is (its handle must be `peer`),
+/// with no connection pinning it: a full cache may drop it. Answers whether
+/// it was kept. Only tests note a key nobody pins.
+#[cfg(test)]
+pub(crate) fn note(peer: PeerId, blob: &[u8]) -> bool {
+    keep(peer, blob, false)
+}
+
+/// Keep `blob` as the key of `peer` if it is (its handle must be `peer`),
+/// and pin it until the answer is dropped. `None` if it is not that key.
+pub(crate) fn pin(peer: PeerId, blob: &[u8]) -> Option<KeyPin> {
+    keep(peer, blob, true).then_some(KeyPin(peer))
 }
 
 /// The key `peer` names, if a transport authenticated it here.
 pub(crate) fn key(peer: &PeerId) -> Option<Blob<SigningPublicKey>> {
-    keys().lock().expect("peer key cache").get(peer).cloned()
+    keys()
+        .lock()
+        .expect("peer key cache")
+        .get(peer)
+        .map(|kept| kept.blob.clone())
 }
 
 /// The peer id of a v5 Ed25519 record author or grant subject: core's handle
@@ -178,9 +223,10 @@ mod tests {
         let handle = blob.get_handle().raw;
         let mut other = handle;
         other[0] ^= 1;
-        assert!(!note(other, &blob.bytes));
+        assert!(pin(other, &blob.bytes).is_none());
         assert!(key(&other).is_none());
-        assert!(note(handle, &blob.bytes));
+        // Pinned, so a concurrent test filling the cache cannot drop it.
+        let _pin = pin(handle, &blob.bytes).unwrap();
         assert_eq!(key(&handle).unwrap().bytes, blob.bytes);
     }
 
