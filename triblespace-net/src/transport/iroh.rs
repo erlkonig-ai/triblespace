@@ -545,6 +545,23 @@ mod tests {
         assert_eq!(urls, ours);
     }
 
+    /// Given relays do not ask for QUIC address discovery: our relay serves no QAD
+    /// endpoint, and its UDP port stays closed.
+    #[test]
+    fn given_relays_ask_for_no_quic_address_discovery() {
+        let ours: Vec<iroh::RelayUrl> = ["https://relay-a.example.org", "https://relay-b.example.org"]
+            .iter()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        let iroh::RelayMode::Custom(map) = relay_mode(&ours) else {
+            panic!("given relays are a custom map");
+        };
+        for url in &ours {
+            let relay = map.get(url).expect("each given relay is in the map");
+            assert!(relay.quic.is_none(), "{url} asks for QAD: {:?}", relay.quic);
+        }
+    }
+
     /// A dial by key goes where the transport learned the key listens: the
     /// addresses a daemon recorded in its pile, or a test's loopback socket.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
