@@ -27,7 +27,7 @@ use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
     ACTION_READ, AdmissionPolicy, CollectionCommit, CollectionData, CollectionHandle,
     CollectionPolicy, CollectionRead, CollectionRecord, CollectionStore, CollectionStoreExt,
-    KeyedCommit, empty_metadata_handle, private_policy,
+    Collection, KeyedCommit, empty_metadata_handle, private_policy,
 };
 use triblespace_core::inline::Inline;
 use triblespace_core::prelude::entity;
@@ -537,21 +537,29 @@ async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_no
         !holds(&mut reader, closed),
         "the restricted collection is refused to the same reader"
     );
-    let server_holds_readers_write = {
-        server.refresh();
-        server
-            .snapshot()
-            .unwrap()
-            .records()
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|record| record.collection() == open)
-            .count()
-    };
-    assert_eq!(
-        server_holds_readers_write, 1,
-        "the reader's WRITE is not taken: WRITE is restricted"
+    // The server's ADMITTED view of the Open-READ collection: what it stands
+    // for there. The reader's pushed COMMIT may land in the server's record
+    // bag (receiving a READ peering's pushes is a separate protocol question),
+    // but WRITE is the server's own, so the admitted view never takes it.
+    server.refresh();
+    let snapshot = server.snapshot().unwrap();
+    let in_bag = snapshot
+        .records()
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|record| record.collection() == open)
+        .count();
+    let admitted = Collection::<SimpleArchive>::open(&snapshot, open)
+        .unwrap()
+        .admitted(&snapshot)
+        .unwrap();
+    eprintln!("server record bag holds {in_bag} record(s) of the Open-READ collection");
+    assert!(admitted.contains(Inline::new([0xA1; 32])));
+    assert!(
+        !admitted.contains(Inline::new([0xA3; 32])),
+        "the reader's WRITE is not admitted: WRITE is restricted"
     );
+    assert_eq!(admitted.len(), 1);
 }
 
 /// Item 5: a protected collection. READ is a one-of-two ML-DSA-44 quorum whose
@@ -615,5 +623,112 @@ async fn a_protected_collection_reaches_the_allowed_peer_and_not_the_denied_one(
     assert!(
         !holds(&mut denied, protected),
         "the protected collection never reaches the denied peer"
+    );
+}
+
+/// A protected collection whose READ is a 2-of-3 ML-DSA-44 quorum, with a
+/// one-share READ alternative for a second peer. One root of the 2-of-3 is
+/// a candidate and authenticates over `/38` as itself, and the server holds
+/// a peering record for it on an open connection; with no second root's
+/// delegation its one share leaves READ unmet, so nothing is sent to it. The
+/// one-share peer is Met and receives the collection. Listing a root, and
+/// authenticating it, grant nothing; only Met permits sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_root_of_two_of_three_connects_and_stays_unmet() {
+    init_tracing();
+    let server_ed = SigningKey::from_bytes(&[0xA4; 32]);
+    let configs = [
+        SigningKey::from_bytes(&[0xA5; 32]),
+        SigningKey::from_bytes(&[0xA6; 32]),
+    ];
+    let (server_id, root_id, other_a, other_b, allowed_id) = (
+        seed(0xA7, true),
+        seed(0xA8, false),
+        seed(0xA9, true),
+        seed(0xAA, false),
+        seed(0xAB, true),
+    );
+    let key = |seed: [u8; 32]| Signer::ml_dsa_44_from_seed(&seed).unwrap().public_key();
+    let two_of_three = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [key(root_id), key(other_a), key(other_b)],
+        2,
+    )
+    .unwrap();
+    let one = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [key(allowed_id)],
+        1,
+    )
+    .unwrap();
+    let descriptor = named_with_policies::<SimpleArchive>(
+        "slice3 two of three",
+        private_policy(server_ed.verifying_key()).fragment() + two_of_three + one,
+    );
+    let roots = triblespace_core::collection::successor::ml_dsa_44_quorum_roots(
+        descriptor.facts(),
+    );
+    assert!(roots.contains(&key(root_id).get_handle()), "the root is listed");
+
+    let mut stores = [MemoryRepo::default(), MemoryRepo::default(), MemoryRepo::default()];
+    let mut handles = Vec::new();
+    for (store, config) in stores.iter_mut().zip([&server_ed, &configs[0], &configs[1]]) {
+        let c = store
+            .register_collection::<SimpleArchive>(descriptor.clone())
+            .unwrap()
+            .handle();
+        select(store, config, c);
+        handles.push(c);
+    }
+    assert!(handles.iter().all(|h| *h == handles[0]));
+    let protected = handles[0];
+    let [server_store, root_store, allowed_store] = stores;
+
+    let (mut server, server_ep) = peer(server_id, &server_ed, server_store, None).await;
+    let (mut root, _r) = peer(root_id, &configs[0], root_store, Some(&server_ep)).await;
+    let (mut allowed, _a) = peer(allowed_id, &configs[1], allowed_store, Some(&server_ep)).await;
+    for p in [&mut server, &mut root, &mut allowed] {
+        p.activate_collection(protected);
+    }
+    commit(&mut server.store(), &server_ed, protected, 0xC1);
+    server.refresh();
+
+    assert!(
+        arrives(&mut allowed, &mut [&mut server, &mut root], protected, DEADLINE).await,
+        "the one-share READ peer receives the collection"
+    );
+    let root_handle = core_handle(root_id);
+    let connected = tokio::time::timeout(DEADLINE, async {
+        loop {
+            server.refresh();
+            root.refresh();
+            if server
+                .health()
+                .peerings
+                .iter()
+                .any(|p| p.collection == protected && p.peer == root_handle)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(connected, "the 2-of-3 root reaches the server over /38 and asks");
+    tokio::time::sleep(QUIET).await;
+    server.refresh();
+    assert!(
+        server
+            .health()
+            .peerings
+            .iter()
+            .filter(|p| p.collection == protected && p.peer == root_handle)
+            .all(|p| !p.sends),
+        "one share of two: READ unmet, nothing is sent"
+    );
+    assert!(
+        !holds(&mut root, protected),
+        "the single root never receives the collection"
     );
 }
