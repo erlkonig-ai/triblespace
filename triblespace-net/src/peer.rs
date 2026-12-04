@@ -30,6 +30,7 @@ use triblespace_core::repo::{
     WantStore,
 };
 
+use triblespace_core::repo::{KeyedProofRead, KeyedProofStore};
 use crate::channel::{MAX_ADMISSION_BRIDGE_BATCHES, NetEvent};
 use crate::host::{self, ActiveCollections, HostStarted, NetReceiver, NetSender, StoreSnapshot};
 use crate::landing::Land;
@@ -354,7 +355,7 @@ struct Publication<T> {
 impl<S> Serving<S>
 where
     S: SnapshotSource,
-    S::Snapshot: StoreRead + HeldRead,
+    S::Snapshot: StoreRead + HeldRead + KeyedProofRead,
 {
     /// Publish one serving snapshot of `snapshot`, unless nothing it is built
     /// from changed since the last one and nothing was `received`.
@@ -433,8 +434,8 @@ struct Lander<S: SnapshotSource>(Weak<Serving<S>>);
 
 impl<S> Land for Lander<S>
 where
-    S: BlobStore + CollectionStore + CapabilityProofStore + HeldStore + Send + 'static,
-    S::Snapshot: StoreRead + HeldRead,
+    S: BlobStore + CollectionStore + CapabilityProofStore + KeyedProofStore + HeldStore + Send + 'static,
+    S::Snapshot: StoreRead + HeldRead + KeyedProofRead,
 {
     fn land(&self, events: Vec<NetEvent>) -> Vec<bool> {
         let Some(serving) = self.0.upgrade() else {
@@ -451,6 +452,7 @@ where
             .map(|event| match event {
                 NetEvent::CollectionRecord(record) => store.insert(record).is_ok(),
                 NetEvent::CapabilityProof(proof) => store.insert_proof(proof).is_ok(),
+                NetEvent::KeyedProof(proof) => store.insert_keyed_proof(&proof).is_ok(),
                 NetEvent::Blob(blob) => store.put::<UnknownBlob, _>(blob).is_ok(),
                 NetEvent::Held { collection, handle } => {
                     store.note_held(collection, Inline::new(handle));
@@ -504,12 +506,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     store: Arc<Mutex<Option<S>>>,
     sender: NetSender<S::Snapshot>,
@@ -536,12 +539,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     /// Spawn a production host whose endpoint authenticates with the
     /// ML-DSA-44 `identity` and whose pile is configured under `authority`.
@@ -1087,6 +1091,11 @@ where
                             )
                         }
                     }
+                    NetEvent::KeyedProof(proof) => {
+                        if let Err(error) = store.insert_keyed_proof(&proof) {
+                            tracing::warn!(%error, "admitting keyed authorization proof failed")
+                        }
+                    }
                 }
             }
         }
@@ -1244,12 +1253,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type AcquireError = PeerAcquireError;
 
@@ -1272,12 +1282,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type InsertError = <S as CollectionStore>::InsertError;
 
@@ -1294,12 +1305,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type InsertError = <S as CapabilityProofStore>::InsertError;
 
@@ -1311,17 +1323,41 @@ where
     }
 }
 
-impl<S> BlobStorePut for Peer<S>
+impl<S> KeyedProofStore for Peer<S>
 where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+{
+    type KeyedInsertError = <S as KeyedProofStore>::KeyedInsertError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &triblespace_core::capability::keyed::KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
+        self.store().insert_keyed_proof(proof)
+    }
+}
+
+impl<S> BlobStorePut for Peer<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedProofStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type PutError = S::PutError;
 
@@ -1340,12 +1376,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type Snapshot = PeerSnapshot<S>;
     type SnapshotError = PeerSnapshotError<S::SnapshotError>;
@@ -1365,12 +1402,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type Error = <S as StorageFlush>::Error;
 
@@ -1384,13 +1422,14 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + StorageClose
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type Error = <S as StorageClose>::Error;
 

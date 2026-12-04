@@ -60,9 +60,11 @@ use std::time::Duration;
 use triblespace_core::blob::Blob;
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::capability::keyed::{KEYED_CAPABILITY_PROOF_MAGIC, KeyedCapabilityProof};
 use triblespace_core::capability::{
     CapabilityProof, CapabilityProofId, capability_action, capability_delegate_action,
 };
+use triblespace_core::collection::successor::ml_dsa_44_quorum_roots;
 use triblespace_core::collection::{AdmissionPolicy, CollectionHandle};
 use triblespace_core::collection::descriptor::{
     ProofEvidenceError, name, resource_grant_policies, validate_proof_for_policies,
@@ -73,6 +75,9 @@ use triblespace_core::patch::{Blake3Merkle, Entry as PatchEntry, IdentitySchema,
 use triblespace_core::prelude::{exists, pattern};
 use triblespace_core::repo::{BlobStoreGet, BlobStoreList, CapabilityProofRead, StoreChanges};
 use triblespace_core::trible::TribleSet;
+use triblespace_core::capability::CapabilityResource;
+
+use triblespace_core::repo::KeyedProofRead;
 
 use crate::channel::{NetEvent, NetEventBatch};
 use crate::clock::Mono;
@@ -120,7 +125,137 @@ pub(crate) struct ResourceGrants {
 }
 
 /// Indexed proofs of one resource, keyed R | proof id.
-pub(crate) type GrantProofs = PATCH<64, IdentitySchema, CapabilityProof, Blake3Merkle>;
+pub(crate) type GrantProofs = PATCH<64, IdentitySchema, Grant, Blake3Merkle>;
+
+/// One grant as gossip carries it, in either proof grammar. The grammars
+/// start with distinct 32-byte magics, so decoding dispatches on the bytes
+/// alone. A v5 proof names Ed25519 keys, a participant by its key handle
+/// ([`ed25519_handle`](crate::peer_keys::ed25519_handle)); a keyed (v6)
+/// proof names its root and delegates by key handle already, and none of
+/// those handles is ever read as a key. Decoding confers no authority:
+/// admission verifies the exact resource and action.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Grant {
+    V5(CapabilityProof),
+    Keyed(KeyedCapabilityProof),
+}
+
+/// Keyed proof layout: a header of three fields (magic, resource, root),
+/// then one edge of three fields (definition, delegate, signature) per step.
+const KEYED_FIELD: usize = 32;
+const KEYED_HEADER: usize = 3 * KEYED_FIELD;
+const KEYED_EDGE: usize = 3 * KEYED_FIELD;
+
+impl Grant {
+    /// The grant these bytes encode, in whichever grammar their magic names.
+    pub(crate) fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
+        if bytes.get(..KEYED_FIELD) == Some(&KEYED_CAPABILITY_PROOF_MAGIC[..]) {
+            return Ok(Self::Keyed(KeyedCapabilityProof::from_bytes(bytes)?));
+        }
+        Ok(Self::V5(CapabilityProof::from_bytes(bytes)?))
+    }
+
+    pub(crate) fn id(&self) -> CapabilityProofId {
+        match self {
+            Self::V5(proof) => proof.id(),
+            Self::Keyed(proof) => proof.id(),
+        }
+    }
+
+    pub(crate) fn resource(&self) -> CollectionHandle {
+        CollectionHandle::new(match self {
+            Self::V5(proof) => proof.resource().into_bytes(),
+            Self::Keyed(proof) => proof.resource().into_bytes(),
+        })
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::V5(proof) => proof.as_bytes(),
+            Self::Keyed(proof) => proof.as_bytes(),
+        }
+    }
+
+    /// Each step's edge of a keyed proof.
+    fn keyed_edges(proof: &KeyedCapabilityProof) -> impl Iterator<Item = &[u8]> + '_ {
+        proof.as_bytes()[KEYED_HEADER..].chunks_exact(KEYED_EDGE)
+    }
+
+    /// The root and every delegate, each as its key handle, in chain order.
+    pub(crate) fn participants(&self) -> Vec<PeerId> {
+        match self {
+            Self::V5(proof) => std::iter::once(proof.root_key())
+                .chain(proof.delegated_keys())
+                .map(|key| crate::peer_keys::ed25519_handle(&key))
+                .collect(),
+            Self::Keyed(proof) => std::iter::once(proof.root().raw)
+                .chain(Self::keyed_edges(proof).map(|edge| {
+                    edge[KEYED_FIELD..2 * KEYED_FIELD].try_into().unwrap()
+                }))
+                .collect(),
+        }
+    }
+
+    /// Whether a step delegates to the key handle `key`.
+    pub(crate) fn names(&self, key: PeerId) -> bool {
+        match self {
+            Self::V5(proof) => proof
+                .prefixes()
+                .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == key),
+            Self::Keyed(_) => self.participants()[1..].contains(&key),
+        }
+    }
+
+    /// Each step's capability definition, in chain order.
+    pub(crate) fn definitions(&self) -> Vec<RawHash> {
+        match self {
+            Self::V5(proof) => proof.capabilities().map(|handle| handle.raw).collect(),
+            Self::Keyed(proof) => Self::keyed_edges(proof)
+                .map(|edge| edge[..KEYED_FIELD].try_into().unwrap())
+                .collect(),
+        }
+    }
+
+    /// What must be resident before the grant can be checked at all besides
+    /// R's descriptor: a keyed proof's root key and every step's key and
+    /// signature (its definitions are named by [`Self::definitions`]). A
+    /// v5 proof carries its keys and signatures in its bytes.
+    pub(crate) fn evidence(&self) -> Vec<RawHash> {
+        match self {
+            Self::V5(_) => Vec::new(),
+            Self::Keyed(proof) => proof.blob_references().map(|handle| handle.raw).collect(),
+        }
+    }
+}
+
+impl Grant {
+    /// The landing event for this grant: the store keeps each grammar its
+    /// own way.
+    pub(crate) fn into_event(self) -> NetEvent {
+        match self {
+            Self::V5(proof) => NetEvent::CapabilityProof(proof),
+            Self::Keyed(proof) => NetEvent::KeyedProof(proof),
+        }
+    }
+}
+
+impl PartialEq<CapabilityProof> for Grant {
+    fn eq(&self, other: &CapabilityProof) -> bool {
+        matches!(self, Self::V5(proof) if proof == other)
+    }
+}
+
+impl From<CapabilityProof> for Grant {
+    fn from(proof: CapabilityProof) -> Self {
+        Self::V5(proof)
+    }
+}
+
+impl From<KeyedCapabilityProof> for Grant {
+    fn from(proof: KeyedCapabilityProof) -> Self {
+        Self::Keyed(proof)
+    }
+}
 
 /// Why a stored proof is not indexed. Final: proofs, descriptors and
 /// definitions are immutable once resident.
@@ -172,7 +307,7 @@ pub(crate) struct GrantIndex {
     /// Proof id to verdict.
     verdicts: PATCH<32, IdentitySchema, Verdict>,
     /// Waiting proofs by id.
-    waiting_proofs: PATCH<32, IdentitySchema, CapabilityProof>,
+    waiting_proofs: PATCH<32, IdentitySchema, Grant>,
     /// Missing handle | id of a waiting proof that needs it.
     waiting: PATCH<64, IdentitySchema, ()>,
     /// Proofs judged so far, over the whole incremental chain.
@@ -183,19 +318,24 @@ impl GrantIndex {
     /// The index of `snapshot`, from `previous` (the index of an earlier
     /// snapshot of the same store) when given; `changes` classifies what
     /// changed since then.
+    ///
+    /// Keyed (v6) proofs are read per resource: those of every resource
+    /// with an entry when the store's proofs changed, else only of a
+    /// resource whose entry is new in this observation.
     pub(crate) fn observe<R>(
         snapshot: &R,
         active: &ActiveCollections,
         previous: Option<&GrantIndex>,
         changes: StoreChanges,
-    ) -> Result<GrantIndex, R::ProofsError>
+    ) -> anyhow::Result<GrantIndex>
     where
-        R: BlobStoreGet + BlobStoreList + CapabilityProofRead,
+        R: BlobStoreGet + BlobStoreList + CapabilityProofRead + KeyedProofRead,
     {
         let proofs_changed =
             previous.is_none() || changes.contains(StoreChanges::CAPABILITY_PROOFS);
         let blobs_changed = previous.is_none() || changes.contains(StoreChanges::BLOBS);
         let mut index = previous.cloned().unwrap_or_default();
+        let before = index.resources.clone();
         if blobs_changed {
             // Waiting proofs one of whose handles became resident are judged
             // again; one still missing another handle waits on that.
@@ -222,10 +362,10 @@ impl GrantIndex {
             }
         }
         if proofs_changed {
-            for proof in snapshot.proofs()? {
-                let proof = proof?;
+            for proof in snapshot.proofs().map_err(anyhow::Error::new)? {
+                let proof = proof.map_err(anyhow::Error::new)?;
                 if index.verdicts.get(&proof.id().raw).is_none() {
-                    index.evaluate(snapshot, proof);
+                    index.evaluate(snapshot, Grant::V5(proof));
                 }
             }
         }
@@ -240,17 +380,37 @@ impl GrantIndex {
                 Arc::new(ResourceGrants::rooted(&read_facts(snapshot, *raw))),
             ));
         }
+        // Keyed proofs name their resource, and the store reads them by it,
+        // each judged once. Reading adds no entry, so one pass covers every
+        // resource; an entry new here may have keyed proofs stored earlier.
+        let resources: Vec<RawHash> = index
+            .resources
+            .iter_ordered()
+            .filter(|raw| proofs_changed || before.get(*raw).is_none())
+            .copied()
+            .collect();
+        for raw in resources {
+            let proofs = snapshot
+                .keyed_proofs(CapabilityResource::new(raw))
+                .map_err(anyhow::Error::new)?;
+            for proof in proofs {
+                if index.verdicts.get(&proof.id().raw).is_none() {
+                    index.evaluate(snapshot, Grant::Keyed(proof));
+                }
+            }
+        }
         Ok(index)
     }
 
     /// Judge one proof that has no final verdict, and index it if it is
     /// usable (steps 1-5 of the design note).
-    fn evaluate<R: BlobStoreGet + BlobStoreList>(&mut self, snapshot: &R, proof: CapabilityProof) {
+    fn evaluate<R: BlobStoreGet + BlobStoreList>(&mut self, snapshot: &R, proof: Grant) {
         self.evaluations += 1;
         let id = proof.id().raw;
-        let resource = CollectionHandle::new(proof.resource().into_bytes());
+        let resource = proof.resource();
         let mut missing: Vec<RawHash> = std::iter::once(resource.raw)
-            .chain(proof.capabilities().map(|handle| handle.raw))
+            .chain(proof.definitions())
+            .chain(proof.evidence())
             .filter(|handle| !resident(snapshot, *handle))
             .collect();
         missing.sort_unstable();
@@ -267,17 +427,21 @@ impl GrantIndex {
         }
         let descriptor = read_facts(snapshot, resource.raw);
         let definitions: Vec<TribleSet> = proof
-            .capabilities()
-            .map(|handle| read_facts(snapshot, handle.raw))
+            .definitions()
+            .into_iter()
+            .map(|handle| read_facts(snapshot, handle))
             .collect();
-        let verdict = judge(snapshot, resource, &descriptor, &definitions, &proof);
+        let verdict = match &proof {
+            Grant::V5(v5) => judge(snapshot, resource, &descriptor, &definitions, v5),
+            Grant::Keyed(keyed) => judge_keyed(snapshot, resource, &descriptor, &definitions, keyed),
+        };
         if verdict == Verdict::Indexed(resource) {
             let mut grants = match self.resources.get(&resource.raw) {
                 Some(grants) => ResourceGrants::clone(grants),
                 None => ResourceGrants::rooted(&descriptor),
             };
-            for key in std::iter::once(proof.root_key()).chain(proof.delegated_keys()) {
-                grants.participants.insert(&PatchEntry::new(&crate::peer_keys::ed25519_handle(&key)));
+            for key in proof.participants() {
+                grants.participants.insert(&PatchEntry::new(&key));
             }
             grants
                 .proofs
@@ -289,7 +453,7 @@ impl GrantIndex {
     }
 
     /// Take a waiting proof out of the waiting sets, for judging again.
-    fn unwait(&mut self, id: RawHash) -> CapabilityProof {
+    fn unwait(&mut self, id: RawHash) -> Grant {
         if let Some(Verdict::Waiting(missing)) = self.verdicts.get(&id).cloned() {
             for handle in missing.iter() {
                 self.waiting.remove(&waiting_key(*handle, id));
@@ -326,7 +490,7 @@ impl GrantIndex {
         &self,
         resource: CollectionHandle,
         id: CapabilityProofId,
-    ) -> Option<&CapabilityProof> {
+    ) -> Option<&Grant> {
         self.resources
             .get(&resource.raw)?
             .proofs
@@ -361,7 +525,7 @@ impl GrantIndex {
 
     /// Every waiting proof itself, with every handle it waits for, in id
     /// order.
-    pub(crate) fn waiting_grants(&self) -> impl Iterator<Item = (&CapabilityProof, &[RawHash])> + '_ {
+    pub(crate) fn waiting_grants(&self) -> impl Iterator<Item = (&Grant, &[RawHash])> + '_ {
         self.waiting_proofs
             .iter_ordered()
             .filter_map(|id| match self.verdicts.get(id) {
@@ -397,7 +561,20 @@ impl ResourceGrants {
                 grants.participants.insert(&PatchEntry::new(&crate::peer_keys::ed25519_handle(root)));
             }
         }
+        // ML-DSA-44 quorum roots are key handles already (discovery only).
+        for root in ml_dsa_44_quorum_roots(descriptor) {
+            grants.participants.insert(&PatchEntry::new(&root.raw));
+        }
         grants
+    }
+
+    /// The indexed keyed proofs over R, in key order: admission's evidence
+    /// for R, pinned with the observation that indexed them.
+    pub(crate) fn keyed(&self) -> impl Iterator<Item = &KeyedCapabilityProof> + '_ {
+        self.proofs.iter_ordered().filter_map(|key| match self.proofs.get(key) {
+            Some(Grant::Keyed(proof)) => Some(proof),
+            _ => None,
+        })
     }
 }
 
@@ -440,18 +617,50 @@ fn judge<R: BlobStoreGet>(
     if proof.validate_delegation(snapshot).is_err() {
         return Verdict::Junk(Junk::Delegation);
     }
+    if !hardened(definitions) {
+        return Verdict::Junk(Junk::NoActionStep);
+    }
+    Verdict::Indexed(resource)
+}
+
+/// The verdict on a keyed proof whose descriptor, definitions, keys and
+/// signatures are all resident: its root must be a root of one of R's
+/// ML-DSA-44 quorum bindings and every signature in its chain must verify,
+/// with the same participation hardening as [`judge`]. Attenuation and the
+/// exact action stay admission's (`decide_authenticated_peer`), which
+/// verifies the supporting prefix of every proof it is given.
+fn judge_keyed<R: BlobStoreGet>(
+    snapshot: &R,
+    resource: CollectionHandle,
+    descriptor: &TribleSet,
+    definitions: &[TribleSet],
+    proof: &KeyedCapabilityProof,
+) -> Verdict {
+    if proof.resource().into_bytes() != resource.raw
+        || !ml_dsa_44_quorum_roots(descriptor).contains(&proof.root())
+    {
+        return Verdict::Junk(Junk::Root);
+    }
+    if proof.verify_signatures(snapshot).is_err() {
+        return Verdict::Junk(Junk::Signature);
+    }
+    if !hardened(definitions) {
+        return Verdict::Junk(Junk::NoActionStep);
+    }
+    Verdict::Indexed(resource)
+}
+
+/// Participation hardening over a chain's definitions: every step names an
+/// action, and every step after the first extends a parent that delegates
+/// one.
+fn hardened(definitions: &[TribleSet]) -> bool {
     let delegates =
         |definition: &TribleSet| exists!(pattern!(definition, [{ _?step @ capability_delegate_action: _?action }]));
     let names_action = |definition: &TribleSet| {
         delegates(definition)
             || exists!(pattern!(definition, [{ _?step @ capability_action: _?action }]))
     };
-    if !definitions.iter().all(names_action)
-        || !definitions.windows(2).all(|steps| delegates(&steps[0]))
-    {
-        return Verdict::Junk(Junk::NoActionStep);
-    }
-    Verdict::Indexed(resource)
+    definitions.iter().all(names_action) && definitions.windows(2).all(|steps| delegates(&steps[0]))
 }
 
 /// The receiving side of one grant walk over R: which received proofs it
@@ -476,8 +685,8 @@ pub(crate) struct Gate {
 /// What a grant walk does with a received proof.
 #[derive(Debug)]
 pub(crate) enum Gated {
-    Land(CapabilityProof),
-    Pending(CapabilityProof),
+    Land(Grant),
+    Pending(Grant),
     Skip,
 }
 
@@ -497,8 +706,12 @@ impl Gate {
     pub(crate) fn admit<R: BlobStoreGet>(
         &mut self,
         snapshot: &StoreSnapshot<R>,
-        proof: CapabilityProof,
+        proof: impl Into<Grant>,
     ) -> Gated {
+        let proof = match proof.into() {
+            Grant::V5(proof) => proof,
+            Grant::Keyed(proof) => return self.admit_keyed(snapshot, proof),
+        };
         if proof.resource().into_bytes() != self.resource.raw {
             return Gated::Skip;
         }
@@ -513,13 +726,44 @@ impl Gate {
         let resource = self.resource;
         let Some(policies) = self.policies(snapshot) else {
             return match proof.verify_signatures() {
-                Ok(()) => Gated::Pending(proof),
+                Ok(()) => Gated::Pending(Grant::V5(proof)),
                 Err(_) => Gated::Skip,
             };
         };
         match validate_proof_for_policies(resource, policies.iter().cloned(), &proof) {
-            Ok(()) => Gated::Land(proof),
+            Ok(()) => Gated::Land(Grant::V5(proof)),
             Err(_) => Gated::Skip,
+        }
+    }
+
+    /// [`Self::admit`] for a keyed proof. It is kept on the same terms, with
+    /// this node named by either of its handles: the transport key's, which
+    /// keyed grants name, or its pile authority's. A kept proof whose
+    /// descriptor, root key or any step's key or signature is not resident
+    /// is pending, its signatures unchecked until they are. Once all are, it
+    /// lands if it starts at a root of one of R's ML-DSA-44 quorum bindings
+    /// and every signature verifies; otherwise it is skipped. The exact
+    /// action stays admission's.
+    fn admit_keyed<R: BlobStoreGet>(
+        &mut self,
+        snapshot: &StoreSnapshot<R>,
+        proof: KeyedCapabilityProof,
+    ) -> Gated {
+        if proof.resource().into_bytes() != self.resource.raw {
+            return Gated::Skip;
+        }
+        let grant = Grant::Keyed(proof);
+        let me = snapshot.authority_handle();
+        let named = grant.names(snapshot.local()) || grant.names(me);
+        let takes_part = snapshot.grants().participates(self.resource, me)
+            || snapshot.grants().participates(self.resource, snapshot.local());
+        if !named && !self.peered && !takes_part {
+            return Gated::Skip;
+        }
+        match keyed_lands(snapshot, &grant) {
+            None => Gated::Pending(grant),
+            Some(true) => Gated::Land(grant),
+            Some(false) => Gated::Skip,
         }
     }
 
@@ -557,7 +801,7 @@ pub(crate) fn descriptor_policies(
 pub(crate) enum GrantEvent {
     /// A walk with `peer` kept `proof`, but R's descriptor is not resident
     /// here: it waits in memory until it is.
-    Pending { peer: PeerId, proof: CapabilityProof },
+    Pending { peer: PeerId, proof: Grant },
     /// A grant walk ended, or did not start.
     Ended(GrantWalkEnd),
 }
@@ -635,7 +879,7 @@ impl Default for PendingLimits {
 pub(crate) struct Pending {
     limits: PendingLimits,
     /// Arrival sequence | sender | proof id: arrival order.
-    proofs: PATCH<72, IdentitySchema, CapabilityProof>,
+    proofs: PATCH<72, IdentitySchema, Grant>,
     bytes: usize,
     next: u64,
 }
@@ -666,13 +910,13 @@ impl Pending {
     pub(crate) fn insert(
         &mut self,
         sender: PeerId,
-        proof: CapabilityProof,
+        proof: Grant,
     ) -> Vec<(PeerId, CollectionHandle)> {
         if self.contains(sender, &proof) {
             return Vec::new();
         }
         let size = proof.as_bytes().len();
-        let resource = CollectionHandle::new(proof.resource().into_bytes());
+        let resource = proof.resource();
         if size > self.limits.bytes || self.limits.per_sender == 0 || self.limits.total == 0 {
             return vec![(sender, resource)];
         }
@@ -729,14 +973,14 @@ impl Pending {
 
     fn remove(&mut self, key: &[u8; 72]) -> (PeerId, CollectionHandle) {
         let proof = self.proofs.get(key).expect("a pending key holds its proof");
-        let resource = CollectionHandle::new(proof.resource().into_bytes());
+        let resource = proof.resource();
         self.bytes -= proof.as_bytes().len();
         self.proofs.remove(key);
         (pending_sender(key), resource)
     }
 
     /// Whether `sender`'s `proof` waits.
-    pub(crate) fn contains(&self, sender: PeerId, proof: &CapabilityProof) -> bool {
+    pub(crate) fn contains(&self, sender: PeerId, proof: &Grant) -> bool {
         self.proofs
             .iter()
             .any(|key| pending_sender(key) == sender && key[40..] == proof.id().raw)
@@ -761,7 +1005,7 @@ impl Pending {
         let keys: Vec<[u8; 72]> = self
             .proofs
             .iter()
-            .filter(|key| self.proofs.get(key).unwrap().resource().into_bytes() == resource.raw)
+            .filter(|key| self.proofs.get(key).unwrap().resource() == resource)
             .copied()
             .collect();
         let mut senders: Vec<PeerId> = keys.iter().map(pending_sender).collect();
@@ -787,7 +1031,7 @@ impl Pending {
     }
 
     /// Every waiting grant with its sender, oldest first.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (PeerId, &CapabilityProof)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (PeerId, &Grant)> + '_ {
         self.proofs
             .iter_ordered()
             .map(|key| (pending_sender(key), self.proofs.get(key).unwrap()))
@@ -798,9 +1042,9 @@ impl Pending {
     /// land, each once, with every sender that delivered it.
     pub(crate) fn settle(
         &mut self,
-        mut judge: impl FnMut(&CapabilityProof) -> Option<bool>,
-    ) -> Vec<(CapabilityProof, Vec<PeerId>)> {
-        let mut land: Vec<(CapabilityProof, Vec<PeerId>)> = Vec::new();
+        mut judge: impl FnMut(&Grant) -> Option<bool>,
+    ) -> Vec<(Grant, Vec<PeerId>)> {
+        let mut land: Vec<(Grant, Vec<PeerId>)> = Vec::new();
         let decided: Vec<([u8; 72], bool)> = self
             .proofs
             .iter_ordered()
@@ -827,8 +1071,12 @@ impl Pending {
 fn settles<R: BlobStoreGet>(
     snapshot: &StoreSnapshot<R>,
     policies: &mut HashMap<RawHash, Vec<AdmissionPolicy>>,
-    proof: &CapabilityProof,
+    proof: &Grant,
 ) -> Option<bool> {
+    let proof = match proof {
+        Grant::V5(proof) => proof,
+        Grant::Keyed(_) => return keyed_lands(snapshot, proof),
+    };
     let resource = CollectionHandle::new(proof.resource().into_bytes());
     if !policies.contains_key(&resource.raw) {
         let bytes = snapshot.get_blob(&resource.raw)?;
@@ -836,6 +1084,31 @@ fn settles<R: BlobStoreGet>(
     }
     let policies = policies[&resource.raw].iter().cloned();
     Some(validate_proof_for_policies(resource, policies, proof).is_ok())
+}
+
+/// Whether a keyed grant over R lands: `None` while R's descriptor or any
+/// key or signature its chain names is not resident, else whether it starts
+/// at a root of one of R's ML-DSA-44 quorum bindings and every signature
+/// verifies. A v5 grant is not decided here.
+fn keyed_lands<R: BlobStoreGet>(snapshot: &StoreSnapshot<R>, grant: &Grant) -> Option<bool> {
+    let Grant::Keyed(proof) = grant else {
+        return Some(false);
+    };
+    let resource = grant.resource();
+    let descriptor = snapshot.get_blob(&resource.raw)?;
+    if grant.evidence().iter().any(|handle| snapshot.get_blob(handle).is_none()) {
+        return None;
+    }
+    if descriptor.len() as u64 > METADATA_BLOB_BYTES {
+        return Some(false);
+    }
+    let facts = Blob::<SimpleArchive>::with_handle(descriptor, Inline::new(resource.raw))
+        .try_from_blob::<TribleSet>()
+        .unwrap_or_default();
+    Some(
+        ml_dsa_44_quorum_roots(&facts).contains(&proof.root())
+            && proof.verify_signatures(snapshot.store()).is_ok(),
+    )
 }
 
 /// Whether a resident descriptor describes a collection: an entity tagged as
@@ -865,6 +1138,14 @@ fn descriptor_name(bytes: anybytes::Bytes, resource: CollectionHandle) -> Option
     name(&facts).ok().flatten().map(|name| name.raw)
 }
 
+/// What a grant waiting in memory needs before it can settle: R's
+/// descriptor, and a keyed grant's keys and signatures.
+fn pending_needs(grant: &Grant) -> Vec<RawHash> {
+    let mut needs = vec![grant.resource().raw];
+    needs.extend(grant.evidence());
+    needs
+}
+
 fn waiting_key(handle: RawHash, id: RawHash) -> [u8; 64] {
     let mut key = [0; 64];
     key[..32].copy_from_slice(&handle);
@@ -883,7 +1164,7 @@ fn grant_key(resource: CollectionHandle, id: CapabilityProofId) -> [u8; 64] {
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
     /// Proofs to land in the store.
-    pub(crate) land: Vec<CapabilityProof>,
+    pub(crate) land: Vec<Grant>,
     pub(crate) fetch: Vec<Fetch>,
     /// Grant walks to open, by peer and resource.
     pub(crate) walks: Vec<(PeerId, CollectionHandle)>,
@@ -903,10 +1184,16 @@ pub(crate) struct Fetch {
 /// the handle of each proof's root and delegated keys. v5 proofs name
 /// Ed25519 keys, whose handles the ML-DSA-44 sync transport refuses.
 pub(crate) fn sources(presenter: PeerId, proofs: &[CapabilityProof]) -> Vec<PeerId> {
+    let grants: Vec<Grant> = proofs.iter().cloned().map(Grant::V5).collect();
+    grant_sources(presenter, &grants)
+}
+
+/// [`sources`] over grants of either grammar: a keyed grant's root and
+/// delegates are dialable key handles.
+fn grant_sources(presenter: PeerId, grants: &[Grant]) -> Vec<PeerId> {
     let mut sources = vec![presenter];
-    for proof in proofs {
-        for key in std::iter::once(proof.root_key()).chain(proof.delegated_keys()) {
-            let peer = crate::peer_keys::ed25519_handle(&key);
+    for grant in grants {
+        for peer in grant.participants() {
             if !sources.contains(&peer) {
                 sources.push(peer);
             }
@@ -1130,12 +1417,12 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
             .filter(|resource| {
                 index.grants(*resource).is_some_and(|grants| {
                     grants.proofs.iter_ordered().any(|key| {
-                        grants
+                        let grant = grants
                             .proofs
                             .get(key)
-                            .expect("an ordered grant key holds its proof")
-                            .prefixes()
-                            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == me)
+                            .expect("an ordered grant key holds its proof");
+                        grant.names(me)
+                            || (matches!(grant, Grant::Keyed(_)) && grant.names(self.local))
                     })
                 })
             })
@@ -1329,13 +1616,13 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         };
         let mut fetches = Vec::new();
         for (proof, missing) in snapshot.grants().waiting_grants() {
-            if proof.resource().into_bytes() == resource.raw && self.wanted(proof) {
+            if proof.resource() == resource && self.wanted(proof) {
                 fetches.extend(self.fetch(proof, missing.iter().copied(), true, first));
             }
         }
         for (_, proof) in self.waiting.iter() {
-            if proof.resource().into_bytes() == resource.raw {
-                fetches.extend(self.fetch(proof, [resource.raw], false, first));
+            if proof.resource() == resource {
+                fetches.extend(self.fetch(proof, pending_needs(proof), false, first));
             }
         }
         fetches
@@ -1345,12 +1632,11 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
     /// would keep, so every grant that lands here through a walk is. It
     /// names this node, is over a resource this node takes part in, or over
     /// one a connection is peered for, whichever way it flows.
-    fn wanted(&self, proof: &CapabilityProof) -> bool {
-        let resource = CollectionHandle::new(proof.resource().into_bytes());
+    fn wanted(&self, proof: &Grant) -> bool {
+        let resource = proof.resource();
         let me = self.authority();
-        proof
-            .prefixes()
-            .any(|prefix| Some(crate::peer_keys::ed25519_handle(&prefix.subject())) == me)
+        me.is_some_and(|me| proof.names(me))
+            || (matches!(proof, Grant::Keyed(_)) && proof.names(self.local))
             || self.takes_part(resource)
             || self
                 .listings
@@ -1367,15 +1653,15 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
     /// started at one of R's roots and landed.
     fn fetch(
         &self,
-        proof: &CapabilityProof,
+        proof: &Grant,
         missing: impl IntoIterator<Item = RawHash>,
         definitions: bool,
         first: &[PeerId],
     ) -> Option<Fetch> {
         let snapshot = self.snapshot.as_ref()?;
-        let resource = CollectionHandle::new(proof.resource().into_bytes());
+        let resource = proof.resource();
         let resident = |handle: &RawHash| snapshot.get_blob(handle).is_some();
-        let named = definitions.then(|| proof.capabilities().map(|handle| handle.raw));
+        let named = definitions.then(|| proof.definitions());
         let mut blobs: Vec<RawHash> = missing
             .into_iter()
             .chain(named.into_iter().flatten())
@@ -1391,7 +1677,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         }
         let mut keys: Vec<PeerId> = first.to_vec();
         keys.extend(self.listers(resource));
-        keys.extend(sources(crate::peer_keys::ed25519_handle(&proof.root_key()), std::slice::from_ref(proof)));
+        keys.extend(grant_sources(proof.participants()[0], std::slice::from_ref(proof)));
         let mut sources = Vec::new();
         for key in keys {
             if key != self.local && !sources.contains(&key) {
@@ -1606,7 +1892,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                     .grants()
                     .waiting_grants()
                     .filter(|(_, missing)| missing.contains(&handle))
-                    .map(|(proof, _)| CollectionHandle::new(proof.resource().into_bytes()))
+                    .map(|(proof, _)| proof.resource())
                     .collect()
             })
             .unwrap_or_default();
@@ -1708,7 +1994,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                         None => {}
                     }
                 }
-                let resource = proof.resource().into_bytes();
+                let resource = proof.resource().raw;
                 self.changed = true;
                 for listing in self.listings.values_mut() {
                     if listing.link.peer() == peer {
@@ -1723,7 +2009,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                     self.give_up(sender, resource, now);
                 }
                 if self.waiting.contains(peer, &proof) {
-                    effects.fetch.extend(self.fetch(&proof, [resource], false, &[peer]));
+                    effects.fetch.extend(self.fetch(&proof, pending_needs(&proof), false, &[peer]));
                 }
             }
         }
@@ -1869,7 +2155,7 @@ impl<T: Transport, S: Service> Sink<T, S> {
     pub(crate) fn apply(&self, effects: Effects) {
         if !effects.land.is_empty() {
             let admissions = self.admissions.clone();
-            let proofs = effects.land.into_iter().map(NetEvent::CapabilityProof);
+            let proofs = effects.land.into_iter().map(Grant::into_event);
             tokio::spawn(async move { land(&admissions, proofs).await });
         }
         for (peer, resource) in effects.walks {

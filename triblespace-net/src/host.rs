@@ -26,6 +26,7 @@ use iroh_base::{EndpointAddr, EndpointId, TransportAddr};
 use tokio::io::AsyncReadExt as _;
 use tracing::{debug, warn};
 use triblespace_core::blob::Blob;
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::collection::selection::{Selection, config_facts, sync_selection};
 use triblespace_core::collection::{
@@ -46,6 +47,7 @@ use crate::collection_delta::update_collection_record_patch;
 use crate::collection_wire::manifest;
 use crate::connection::{ConnectionTable, RESET_UNKNOWN, ReconEvent, Service};
 use crate::grants::GrantIndex;
+use triblespace_core::repo::KeyedProofRead;
 use crate::health::{CollectionHealth, Health, HealthSnapshot, StoreHealth};
 use crate::landing::{Land, LandSlot};
 use crate::protocol::{
@@ -190,9 +192,18 @@ pub(crate) struct CollectionSnapshot {
     /// published -- untracked, or tracked and not yet settled -- is unknown,
     /// not empty, and no references exchange runs on it either way.
     held_known: bool,
+    /// The keyed (v6) AUTH proofs over the collection that this
+    /// observation's grant index holds: what admission passes to core's
+    /// decision, pinned with the observation, never read per frame.
+    keyed: Arc<[KeyedCapabilityProof]>,
 }
 
 impl CollectionSnapshot {
+    /// The keyed proofs over the collection this observation pinned.
+    pub(crate) fn keyed_proofs(&self) -> &[KeyedCapabilityProof] {
+        &self.keyed
+    }
+
     #[cfg(test)]
     pub(crate) fn collection(&self) -> CollectionHandle {
         self.repair.collection()
@@ -217,6 +228,7 @@ impl CollectionSnapshot {
         repair: CollectionRepairOverlay,
         held: Option<HeldBlobs>,
         previous: Option<&Self>,
+        keyed: Arc<[KeyedCapabilityProof]>,
     ) -> anyhow::Result<Self> {
         use crate::exchange::Tree;
         use crate::riblt_cache::Generation;
@@ -241,13 +253,17 @@ impl CollectionSnapshot {
             repair,
             caches,
             held_known,
+            keyed,
         })
     }
 
     /// This overlay holding exactly `held`, with fresh component caches.
     #[cfg(test)]
     pub(crate) fn with_inventory(&self, held: HeldBlobs) -> Arc<Self> {
-        Arc::new(Self::with_held(self.repair.as_ref().clone(), Some(held), None).unwrap())
+        Arc::new(
+            Self::with_held(self.repair.as_ref().clone(), Some(held), None, self.keyed.clone())
+                .unwrap(),
+        )
     }
 
     /// Whether the store published the collection's held set and the
@@ -333,7 +349,7 @@ impl<R> StoreSnapshot<R> {
         changes: StoreChanges,
     ) -> anyhow::Result<Self>
     where
-        R: StoreRead + HeldRead + Clone,
+        R: StoreRead + HeldRead + KeyedProofRead + Clone,
     {
         let mut collections = CollectionSnapshotIndex::new();
         let bearer_locators = match (previous_store, previous) {
@@ -359,6 +375,27 @@ impl<R> StoreSnapshot<R> {
                 TribleSet::new()
             }),
         };
+        // Grants are indexed from the previous index: only proofs not yet
+        // judged, and waiting proofs whose handles became readable, are
+        // evaluated.
+        let grants = GrantIndex::observe(
+            &snapshot,
+            active,
+            previous.map(|previous| &previous.grants),
+            if previous_store.is_some() {
+                changes
+            } else {
+                StoreChanges::ALL
+            },
+        )
+        ?;
+        // Admission's keyed evidence for one collection: what the index holds.
+        let keyed = |collection: CollectionHandle| -> Arc<[KeyedCapabilityProof]> {
+            grants
+                .grants(collection)
+                .map(|entry| entry.keyed().cloned().collect())
+                .unwrap_or_else(|| Arc::from(Vec::new()))
+        };
         for raw in active.iter_ordered() {
             let collection = CollectionHandle::new(*raw);
             // Positive. `None` is unknown: a collection replicated on demand
@@ -383,6 +420,7 @@ impl<R> StoreSnapshot<R> {
                             prior.repair.as_ref().clone(),
                             held.clone(),
                             Some(prior),
+                            keyed(collection),
                         )
                         .map(Arc::new)
                     })
@@ -456,6 +494,7 @@ impl<R> StoreSnapshot<R> {
                 repair,
                 held,
                 prior_value.map(Arc::as_ref),
+                keyed(collection),
             )?);
             collections.insert(&PatchEntry::with_value(
                 raw,
@@ -465,20 +504,6 @@ impl<R> StoreSnapshot<R> {
                 }),
             ));
         }
-        // Grants are indexed from the previous index: only proofs not yet
-        // judged, and waiting proofs whose handles became readable, are
-        // evaluated.
-        let grants = GrantIndex::observe(
-            &snapshot,
-            active,
-            previous.map(|previous| &previous.grants),
-            if previous_store.is_some() {
-                changes
-            } else {
-                StoreChanges::ALL
-            },
-        )
-        .map_err(anyhow::Error::new)?;
         Ok(Self {
             collections,
             local,

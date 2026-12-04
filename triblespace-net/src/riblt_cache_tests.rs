@@ -495,12 +495,12 @@ fn riblt_sparse_summary_matches_real_record_and_scoped_authorization_trees() {
     let mut additions = PATCH::<32, IdentitySchema, (), Blake3Merkle>::new();
     for number in 103..119 {
         let delegate = SigningKey::from_bytes(&[number; 32]);
-        let proof = CapabilityProof::new(
+        let proof = crate::grants::Grant::from(CapabilityProof::new(
             CapabilityResource::new(collection.raw),
             &root,
             read_capability(),
             delegate.verifying_key(),
-        );
+        ));
         let relative = proof.id().raw;
         let mut physical = [0; 64];
         physical[..32].copy_from_slice(&collection.raw);

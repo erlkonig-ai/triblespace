@@ -325,6 +325,25 @@ impl<S: CapabilityProofStore> CapabilityProofStore for Counted<S> {
     }
 }
 
+impl<S: triblespace_core::repo::KeyedProofStore> triblespace_core::repo::KeyedProofStore for Counted<S> {
+    type KeyedInsertError = S::KeyedInsertError;
+
+    fn insert_keyed_proof(&mut self, proof: &triblespace_core::capability::keyed::KeyedCapabilityProof) -> Result<(), Self::KeyedInsertError> {
+        self.inner.insert_keyed_proof(proof)
+    }
+}
+
+impl<R: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedProofRead for Counted<R> {
+    type KeyedProofsError = R::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: triblespace_core::capability::CapabilityResource,
+    ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.inner.keyed_proofs(resource)
+    }
+}
+
 impl<S: WantStore> WantStore for Counted<S> {
     type WantError = S::WantError;
 

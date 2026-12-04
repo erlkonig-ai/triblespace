@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 use triblespace_core::blob::Blob;
 use triblespace_core::blob::encodings::UnknownBlob;
-use triblespace_core::capability::{CapabilityProof, CapabilityProofId};
+use triblespace_core::capability::CapabilityProofId;
 use triblespace_core::collection::CollectionHandle;
 #[cfg(test)]
 use triblespace_core::collection::CollectionRecord;
@@ -128,7 +128,7 @@ pub(crate) enum Tree {
     /// Keyed by the collection, then the proof id.
     Authorization(
         CollectionHandle,
-        PATCH<64, IdentitySchema, CapabilityProof, Blake3Merkle>,
+        PATCH<64, IdentitySchema, crate::grants::Grant, Blake3Merkle>,
     ),
     References(PATCH<KEY_BYTES, IdentitySchema, (), Blake3Merkle>),
 }
@@ -461,7 +461,7 @@ pub(crate) enum Out {
     Fetch(RawHash),
     /// A kept grant whose resource descriptor is not resident here: it is
     /// never landed unchecked.
-    Pending(CapabilityProof),
+    Pending(crate::grants::Grant),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -549,7 +549,7 @@ pub(crate) struct Exchange<R> {
     /// The first grant this walk did not keep, which stands in the peer's
     /// delta for every later one it does not keep: the membership proof
     /// hashes keys only, so what is not kept costs a leaf, not its bytes.
-    stand_in: Option<CapabilityProof>,
+    stand_in: Option<crate::grants::Grant>,
     sends: bool,
     receives: bool,
     agreed: Option<Arc<Tree>>,
@@ -1512,7 +1512,7 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
         let proof = decode_proof(key, bytes).map_err(|_| Failure::BadValue)?;
         let gate = self.gate.as_mut().expect("a grant walk has its gate");
         let admit = match gate.admit(&snapshot, proof.clone()) {
-            Gated::Land(proof) => Admit::Land(vec![NetEvent::CapabilityProof(proof)]),
+            Gated::Land(proof) => Admit::Land(vec![proof.into_event()]),
             Gated::Pending(proof) => Admit::Pending(proof),
             Gated::Skip => Admit::Skip(key),
         };
@@ -1742,6 +1742,7 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
                         offers.landings.push_back(match event {
                             NetEvent::CollectionRecord(record) => Some(record.fingerprint().raw()),
                             NetEvent::CapabilityProof(proof) => Some(proof.id().raw),
+                            NetEvent::KeyedProof(proof) => Some(proof.id().raw),
                             _ => None,
                         });
                     }

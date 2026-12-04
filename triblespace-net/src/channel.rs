@@ -12,6 +12,7 @@
 use triblespace_core::blob::Blob;
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::capability::CapabilityProof;
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::collection::{CollectionHandle, CollectionRecord};
 
 /// Authenticated, structurally canonical collection items returned by repair.
@@ -25,6 +26,10 @@ pub(crate) enum NetEvent {
     /// One native authorization proof. Named claims remain ordinary immutable
     /// dependencies and are fetched only when a consumer follows them.
     CapabilityProof(CapabilityProof),
+    /// One keyed (v6) AUTH proof whose key and signature blobs were resident
+    /// here when its grant walk let it land. The store verifies them again
+    /// on insertion; the proof confers nothing until admission decides.
+    KeyedProof(KeyedCapabilityProof),
     /// A peer holds the blob in the collection. If it is resident at the
     /// next snapshot, it joins the collection's held set here too.
     Held {
@@ -41,6 +46,7 @@ impl NetEvent {
             // arity.
             Self::CollectionRecord(record) => 1 + record.dense_len(),
             Self::CapabilityProof(proof) => proof.as_bytes().len(),
+            Self::KeyedProof(proof) => proof.as_bytes().len(),
             Self::Held { .. } => 64,
         }
     }
@@ -60,6 +66,10 @@ impl std::fmt::Debug for NetEvent {
                 .finish(),
             Self::CapabilityProof(proof) => formatter
                 .debug_tuple("CapabilityProof")
+                .field(proof)
+                .finish(),
+            Self::KeyedProof(proof) => formatter
+                .debug_tuple("KeyedProof")
                 .field(proof)
                 .finish(),
             Self::Held { collection, handle } => formatter
