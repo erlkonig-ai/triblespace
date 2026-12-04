@@ -180,6 +180,14 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nightly)', 'cfg(kani)'] }
 # Root patches are not inherited; this source/registry difference is deliberate.
 [patch.crates-io]
 netwatch = { git = "https://github.com/erlkonig-ai/net-tools.git", rev = "10ab7b328809103be74f6ca24258249715fae52b" }
+# LANE-LOCAL (goal a5fcb3bb, slice 3): the local iroh endpoint-identity fork,
+# where an endpoint id is the handle of its SigningPublicKey blob. The fork is
+# not pushed anywhere and these paths exist only in this lane.
+iroh = { path = "../iroh/iroh" }
+iroh-base = { path = "../iroh/iroh-base" }
+iroh-relay = { path = "../iroh/iroh-relay" }
+iroh-dns = { path = "../iroh/iroh-dns" }
+iroh-mdns-address-lookup = { path = "../iroh/iroh-mdns-address-lookup" }
 
 [package.metadata.kani.flags]
 default-unwind = "1"
