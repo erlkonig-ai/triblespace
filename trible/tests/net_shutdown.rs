@@ -155,12 +155,13 @@ fn sync_closes_on_signal(signal: &str, explicit_health_collection: bool) {
         record_count(&path) > before,
         "the health COMMIT must survive"
     );
-    // The process's real endpoint, health author and reported observer must be
-    // one identity, without any second key argument or key file.
+    // Without any second key argument or key file, the process's endpoint is
+    // the ML-DSA-44 identity derived from its pile key, named by its handle,
+    // and its health author and reported observer are the pile key itself.
     assert!(log.contains(&format!(
         "node: {}",
-        hex::encode(key.verifying_key().to_bytes())
-    )));
+        triblespace_net::identity::endpoint_identity(&key).endpoint_id()
+    )), "{log}");
     let mut pile = Pile::open(&path).unwrap();
     let snapshot = pile.snapshot().unwrap();
     let mut observers = 0;

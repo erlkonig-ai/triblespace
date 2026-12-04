@@ -1131,7 +1131,7 @@ mod tests {
 
         let summary = |byte: u8, count| PatchSummary::new(Some([byte; 32]), count).unwrap();
         let mut health = triblespace_net::health::HealthSnapshot {
-            node: iroh_base::SecretKey::from_bytes(&[5; 32]).public().into(),
+            node: iroh_base::EndpointId::from_raw([5; 32]),
             started_at: None,
             observed_at: None,
             store: Default::default(),

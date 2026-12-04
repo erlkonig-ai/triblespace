@@ -235,7 +235,7 @@ fn generated_frame(directory: &Path) -> Result<(Frame, i128)> {
             health_record::Condition {
                 component: health_record::Component::Collection,
                 collection: Some(collection.handle()),
-                peer: Some(nodes[0]),
+                peer: Some(peer_handles[0].raw),
                 state: health_record::State::Stalled,
                 alert: true,
             },
@@ -246,7 +246,7 @@ fn generated_frame(directory: &Path) -> Result<(Frame, i128)> {
             health_record::Condition {
                 component: health_record::Component::Collection,
                 collection: Some(derived.handle()),
-                peer: Some(nodes[1]),
+                peer: Some(peer_handles[1].raw),
                 state: health_record::State::Stalled,
                 alert: true,
             },
