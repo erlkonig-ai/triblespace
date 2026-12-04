@@ -2159,6 +2159,154 @@ mod tests {
         assert!(carry(&mut peer, &mut owner, &mut wire).is_empty());
     }
 
+    /// Two READ roots that each chose the other: C flows both ways.
+    fn both_ways() -> (Node, Node, CollectionHandle, Wire) {
+        let mut owner = Node::new(45);
+        let mut peer = Node::new(46);
+        let bindings = root_bindings(&[&owner.key, &peer.key], &[]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(peer.hold_bound(bindings), collection);
+        owner.select(collection, true);
+        peer.select(collection, true);
+        let mut wire = connect(&mut peer, &mut owner, 1);
+        let now = crate::clock::mono_now();
+        peer.peerings.fill(now);
+        carry(&mut peer, &mut owner, &mut wire);
+        owner.peerings.fill(now);
+        carry(&mut peer, &mut owner, &mut wire);
+        for (node, other) in [(&owner, peer.id()), (&peer, owner.id())] {
+            let both = peering(node, other).unwrap();
+            assert!(both.peered && both.sends && both.receives, "{both:?}");
+        }
+        (peer, owner, collection, wire)
+    }
+
+    /// Ending this side's pull ends only its direction: one PEER_FLAGS
+    /// clears its receive flag, the peer's pull from it goes on, and the
+    /// peering leaves this side's asked-for set. When the peer then ends its
+    /// own pull too, nothing flows and the peering closes with an UNPEER.
+    #[test]
+    fn ending_our_pull_leaves_the_peers_pull_and_both_ending_closes() {
+        let (mut peer, mut owner, collection, mut wire) = both_ways();
+        owner.peerings.end_peering(collection, 1);
+        let carried = carry(&mut peer, &mut owner, &mut wire);
+        assert_eq!(kinds(&carried), [("right", FRAME_PEER_FLAGS)]);
+        let served = peering(&owner, peer.id()).unwrap();
+        assert!(
+            served.peered && served.sends && !served.receives && !served.asked && !served.solicited,
+            "{served:?}"
+        );
+        assert!(asked_for(&owner, collection).is_empty());
+        let pulling = peering(&peer, owner.id()).unwrap();
+        assert!(
+            pulling.peered && pulling.receives && !pulling.sends,
+            "{pulling:?}"
+        );
+
+        peer.peerings.end_peering(collection, 1);
+        let carried = carry(&mut peer, &mut owner, &mut wire);
+        assert_eq!(kinds(&carried), [("left", FRAME_UNPEER)]);
+        for (node, other) in [(&owner, peer.id()), (&peer, owner.id())] {
+            assert!(
+                !peering(node, other).is_some_and(|peering| peering.peered),
+                "{:?}",
+                node.health()
+            );
+        }
+    }
+
+    /// The other way round: the peer ends its pull, this side's goes on.
+    #[test]
+    fn the_peer_ending_its_pull_leaves_ours() {
+        let (mut peer, mut owner, collection, mut wire) = both_ways();
+        peer.peerings.end_peering(collection, 1);
+        let carried = carry(&mut peer, &mut owner, &mut wire);
+        assert_eq!(kinds(&carried), [("left", FRAME_PEER_FLAGS)]);
+        let pulling = peering(&owner, peer.id()).unwrap();
+        assert!(
+            pulling.peered && pulling.receives && !pulling.sends && pulling.solicited,
+            "{pulling:?}"
+        );
+        let served = peering(&peer, owner.id()).unwrap();
+        assert!(
+            served.peered && served.sends && !served.receives && !served.solicited,
+            "{served:?}"
+        );
+        owner.peerings.end_peering(collection, 1);
+        let carried = carry(&mut peer, &mut owner, &mut wire);
+        assert_eq!(kinds(&carried), [("right", FRAME_UNPEER)]);
+        assert!(!peering(&peer, owner.id()).is_some_and(|peering| peering.peered));
+    }
+
+    /// Both sides ending their pulls at once cross two PEER_FLAGS. Each then
+    /// sees that nothing flows and closes the peering, without an UNPEER.
+    #[test]
+    fn crossed_withdrawals_close_the_peering_at_both_sides() {
+        let (mut peer, mut owner, collection, mut wire) = both_ways();
+        owner.peerings.end_peering(collection, 1);
+        peer.peerings.end_peering(collection, 1);
+        let carried = carry(&mut peer, &mut owner, &mut wire);
+        let mut kinds = kinds(&carried);
+        kinds.sort();
+        assert_eq!(kinds, [("left", FRAME_PEER_FLAGS), ("right", FRAME_PEER_FLAGS)]);
+        for (node, other) in [(&owner, peer.id()), (&peer, owner.id())] {
+            assert!(
+                !peering(node, other).is_some_and(|peering| peering.peered),
+                "{:?}",
+                node.health()
+            );
+        }
+        let now = crate::clock::mono_now();
+        assert!(carry(&mut peer, &mut owner, &mut wire).is_empty());
+        let _ = now;
+    }
+
+    /// A swap frees its asked-for place though the leaving neighbour's own
+    /// pull goes on: the neighbour stays, served, among the peerings others
+    /// asked for, and the full set does not take it back.
+    #[test]
+    fn a_swap_frees_the_asked_place_while_the_leavers_pull_goes_on() {
+        let now = crate::clock::mono_now();
+        let (mut node, collection, five, mut links, candidate) = swapping(now);
+        accept(&mut node, collection, &links[&candidate].0);
+        for second in 60..120 {
+            node.peerings
+                .fill(now + SWAP_INTERVAL + PEERING_TICK * second);
+        }
+        let (mut flagged, mut unpeered) = (Vec::new(), Vec::new());
+        for (peer, (_, frames)) in &mut links {
+            while let Ok(frame) = frames.try_recv() {
+                match frame {
+                    Frame::Unpeer { .. } => unpeered.push(*peer),
+                    Frame::PeerFlags { flags, .. } => {
+                        assert!(flags.send && !flags.receive, "{flags:?}");
+                        flagged.push(*peer);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(unpeered.is_empty(), "{unpeered:?}");
+        assert_eq!(flagged.len(), 1);
+        let leaver = flagged[0];
+        assert!(five.contains(&leaver), "one of the old five");
+        let after = asked_for(&node, collection);
+        assert_eq!(after.len(), MAX_ASKED);
+        assert!(after.contains(&candidate) && !after.contains(&leaver));
+        let served = peering(&node, leaver).unwrap();
+        assert!(
+            served.peered && served.sends && !served.receives && !served.asked && !served.solicited,
+            "{served:?}"
+        );
+        for second in 120..200 {
+            node.peerings
+                .fill(now + SWAP_INTERVAL + PEERING_TICK * second);
+            assert_eq!(asked_for(&node, collection).len(), MAX_ASKED);
+        }
+        assert_eq!(sent(links.get_mut(&leaver).unwrap()), [0u8; 0]);
+        assert!(peering(&node, leaver).unwrap().peered);
+    }
+
     /// Being named in this side's records for C makes a peer eligible,
     /// nothing more: a READ root of C the selector did not choose, its
     /// budget full, is served but not received from, though it asks to send.
