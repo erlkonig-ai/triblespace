@@ -661,9 +661,15 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
     }
 
     /// Whether this side receives C from `peer`, the mirror of
-    /// [`Self::sends`]: an active peering's receive flag, otherwise WRITE
-    /// admission under the pinned evidence, with capability definitions read
-    /// from `reader`.
+    /// [`Self::sends`]: an active peering's effective receive direction,
+    /// otherwise WRITE admission under the pinned evidence, with capability
+    /// definitions read from `reader`.
+    ///
+    /// The peering's flags tell the peer what to send; they are not this
+    /// side's protection. Where this side did not solicit C from `peer`, the
+    /// walk checks WRITE again against the evidence it pins, so a peering
+    /// whose flags went stale (a WRITE definition withdrawn, a revisit not
+    /// yet run) receives nothing unsolicited.
     fn receives(&self, peer: PeerId, pinned: &CollectionSnapshot, reader: &R) -> bool {
         let collection = pinned.repair().collection();
         let mut flagged = None;
@@ -674,14 +680,18 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
                 .find(|peering| {
                     peering.collection == collection && peering.peer == peer && peering.peered
                 })
-                .map(|peering| peering.receives);
+                .map(|peering| (peering.receives, peering.solicited));
         });
-        flagged.unwrap_or_else(|| {
+        let writes = || {
             matches!(
                 crate::peering::admits(pinned, reader, peer, true),
                 QuorumOutcome::Met
             )
-        })
+        };
+        match flagged {
+            Some((receives, solicited)) => receives && (solicited || writes()),
+            None => writes(),
+        }
     }
 }
 
@@ -2885,6 +2895,7 @@ pub(crate) mod tests {
                 peered: true,
                 sends: false,
                 receives: true,
+                solicited: true,
                 refused_by_me: false,
                 refused_by_them: false,
             })
@@ -2896,6 +2907,43 @@ pub(crate) mod tests {
             health.peerings[0].receives = false;
         });
         assert!(node.walks.sends(peer, &pinned, reader));
+        assert!(!node.walks.receives(peer, &pinned, reader));
+    }
+
+    /// The receive flag is the receiver's word to the sender, not its
+    /// protection: on a peering this side did not solicit, a stale receive
+    /// flag lets in nothing from a peer WRITE does not admit under the
+    /// evidence the walk pins. Where this side asked, it receives.
+    #[test]
+    fn an_unsolicited_receive_flag_needs_write_on_the_data_path() {
+        let mut node = Node::new(201);
+        let policy = triblespace_core::collection::CollectionPolicy::new(
+            triblespace_core::collection::AdmissionPolicy::Open,
+            triblespace_core::collection::AdmissionPolicy::direct(node.key.verifying_key()),
+        );
+        let collection = node.hold("stale receive", policy);
+        let peer = Node::new(202).id();
+        let pinned = node.pinned(collection);
+        let snapshot = node.snapshot();
+        let reader = snapshot.store();
+        assert!(!node.walks.receives(peer, &pinned, reader));
+        node.health.update(|health| {
+            health.peerings.push(crate::health::PeeringHealth {
+                collection,
+                peer,
+                asked: false,
+                peered: true,
+                sends: false,
+                receives: true,
+                solicited: false,
+                refused_by_me: false,
+                refused_by_them: false,
+            })
+        });
+        assert!(!node.walks.receives(peer, &pinned, reader));
+        node.health.update(|health| health.peerings[0].solicited = true);
+        assert!(node.walks.receives(peer, &pinned, reader));
+        node.health.update(|health| health.peerings[0].receives = false);
         assert!(!node.walks.receives(peer, &pinned, reader));
     }
 
@@ -5715,6 +5763,7 @@ pub(crate) mod tests {
                             peered: true,
                             sends: true,
                             receives: true,
+                            solicited: true,
                             refused_by_me: false,
                             refused_by_them: false,
                         })

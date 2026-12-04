@@ -211,8 +211,13 @@ pub struct PeeringHealth {
     pub peered: bool,
     /// The collection flows from this side to the peer.
     pub sends: bool,
-    /// The collection flows from the peer to this side.
+    /// The collection flows from the peer to this side: the peer sends it,
+    /// and this side accepts it.
     pub receives: bool,
+    /// This side asked the peer for the collection and has not withdrawn the
+    /// request. Where it did not, receiving needs the peer's WRITE, which the
+    /// walks check again against the evidence they pin.
+    pub solicited: bool,
     /// This side refused the peer's request, and invites it once admitted.
     pub refused_by_me: bool,
     /// The peer refused this side's request.
@@ -634,6 +639,7 @@ mod tests {
                 peered: true,
                 sends: true,
                 receives: true,
+                solicited: true,
                 refused_by_me: false,
                 refused_by_them: false,
             });

@@ -538,10 +538,10 @@ async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_no
         !holds(&mut reader, closed),
         "the restricted collection is refused to the same reader"
     );
-    // The server's ADMITTED view of the Open-READ collection: what it stands
-    // for there. The reader's pushed COMMIT may land in the server's record
-    // bag (receiving a READ peering's pushes is a separate protocol question),
-    // but WRITE is the server's own, so the admitted view never takes it.
+    // The reader asked the server, so the server answers its pull; the
+    // reader's push back needs WRITE at the server, which is restricted, so
+    // its COMMIT reaches neither the server's record bag nor, a fortiori,
+    // its ADMITTED view.
     server.refresh();
     let snapshot = server.snapshot().unwrap();
     let in_bag = snapshot
@@ -554,7 +554,7 @@ async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_no
         .unwrap()
         .admitted(&snapshot)
         .unwrap();
-    eprintln!("server record bag holds {in_bag} record(s) of the Open-READ collection");
+    assert_eq!(in_bag, 1, "the reader's push is declined before storage");
     assert!(admitted.contains(Inline::new([0xA1; 32])));
     assert!(
         !admitted.contains(Inline::new([0xA3; 32])),

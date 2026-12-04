@@ -18,8 +18,10 @@
 //! | 0x14 | CREDENTIAL     | collection, credentials                      | M7   |
 //! | 0x15 | UNPEER         | collection                                   | M7   |
 //!
-//! Flags are one byte: bit 0 is the send flag, bit 1 the full flag, and in a
-//! PEER_REQUEST bit 2 marks an invitation. Other bits are ignored. The
+//! Flags are one byte: bit 0 is the send flag, bit 1 the full flag, bit 3 the
+//! receive flag, and in a PEER_REQUEST bit 2 marks an invitation. Other bits
+//! are ignored. `/38` has no peer without the receive bit, so a clear bit
+//! means the side does not receive, never that it predates the bit. The
 //! stream carries peerings and credentials only: a collection's trees travel
 //! on `walk/1` streams ([`crate::walk_stream`]), and the kinds 0x20 and
 //! 0x30 to 0x32 that once carried announcements and pull walks are skipped
@@ -73,6 +75,7 @@ pub const FRAME_UNPEER: u8 = 0x15;
 const FLAG_SEND: u8 = 0x01;
 const FLAG_FULL: u8 = 0x02;
 const FLAG_INVITATION: u8 = 0x04;
+const FLAG_RECEIVE: u8 = 0x08;
 
 /// Collection handle, flags byte and credential count.
 const REQUEST_HEADER_BYTES: usize = 32 + 1 + 2;
@@ -84,6 +87,15 @@ pub struct Flags {
     pub send: bool,
     /// The side replicates the collection in full.
     pub full: bool,
+    /// The side accepts the collection from its peer: its selector chose
+    /// that peer as a source of it (asked, invited, or upgraded the peer's
+    /// peering), or the peer may WRITE it there. It is the receiver's
+    /// statement about its own acceptance, which only the receiver can
+    /// evaluate, and it grants nothing: a side sends only where its own send
+    /// flag (its peer's READ) and its peer's receive flag are both set. The
+    /// receiver enforces its acceptance on its own data path as well; the
+    /// flag only tells the sender not to try.
+    pub receive: bool,
 }
 
 /// One decoded `recon/1` frame after the opening one.
@@ -299,13 +311,16 @@ fn chunks(credentials: &[CapabilityProof]) -> Vec<Vec<CapabilityProof>> {
 }
 
 fn flag_byte(flags: Flags) -> u8 {
-    (if flags.send { FLAG_SEND } else { 0 }) | (if flags.full { FLAG_FULL } else { 0 })
+    (if flags.send { FLAG_SEND } else { 0 })
+        | (if flags.full { FLAG_FULL } else { 0 })
+        | (if flags.receive { FLAG_RECEIVE } else { 0 })
 }
 
 fn flags_of(byte: u8) -> Flags {
     Flags {
         send: byte & FLAG_SEND != 0,
         full: byte & FLAG_FULL != 0,
+        receive: byte & FLAG_RECEIVE != 0,
     }
 }
 
@@ -395,11 +410,49 @@ mod tests {
         assert_eq!(Frame::decode(kind, &payload), Ok(Some(frame)));
     }
 
+    /// The receive flag is bit 3 of the flags byte, beside send and full, and
+    /// apart from a request's invitation bit.
+    #[test]
+    fn the_receive_flag_is_bit_three() {
+        let receive_only = Flags {
+            send: false,
+            full: false,
+            receive: true,
+        };
+        let (_, payload) = Frame::PeerAccept {
+            collection: handle(1),
+            flags: receive_only,
+        }
+        .encode();
+        assert_eq!(payload[32], 0x08);
+        let (_, payload) = Frame::PeerRequest {
+            collection: handle(1),
+            flags: receive_only,
+            invitation: true,
+            credentials: Vec::new(),
+        }
+        .encode();
+        assert_eq!(payload[32], 0x0C);
+        let decoded = Frame::decode(FRAME_PEER_FLAGS, &[[1; 32].as_slice(), &[0x09]].concat());
+        assert_eq!(
+            decoded,
+            Ok(Some(Frame::PeerFlags {
+                collection: handle(1),
+                flags: Flags {
+                    send: true,
+                    full: false,
+                    receive: true,
+                },
+            }))
+        );
+    }
+
     #[test]
     fn every_frame_round_trips() {
         let flags = Flags {
             send: true,
             full: false,
+            receive: true,
         };
         roundtrip(Frame::PeerRequest {
             collection: handle(1),
@@ -418,6 +471,7 @@ mod tests {
             flags: Flags {
                 send: false,
                 full: true,
+                receive: false,
             },
         });
         roundtrip(Frame::PeerRefuse {

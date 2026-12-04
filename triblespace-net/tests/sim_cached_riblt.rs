@@ -11,11 +11,12 @@ use anybytes::Bytes;
 use ed25519_dalek::SigningKey;
 use iroh_base::EndpointId;
 use triblespace_core::blob::encodings::UnknownBlob;
+use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::capability::{CapabilityProof, CapabilityResource};
 use triblespace_core::clock::{self, VirtualClock};
 use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
 use triblespace_core::collection::{
-    AdmissionPolicy, CollectionCommit, CollectionData, CollectionHandle, CollectionPolicy,
+    AdmissionPolicy, Collection, CollectionCommit, CollectionData, CollectionHandle, CollectionPolicy,
     CollectionRead, CollectionRecord, CollectionStore, CollectionStoreExt, empty_metadata_handle,
     private_policy, write_capability,
 };
@@ -434,5 +435,112 @@ fn two_way_hosts_without_configuration_walk_data_only_as_cached_riblt() {
         let (roots, _, _, requests) = walk_counts(&taps, 0, b_id);
         assert!(roots > 0, "cached discovery ran");
         assert_eq!(requests, 0);
+    });
+}
+
+/// A read-only mirror that a peer requested supplies valid third-party
+/// history over the one-way path. The author is never online: the mirror
+/// relays its record, and record admission at the peer is the author's
+/// WRITE, not the mirror's. Nobody may WRITE C on `/38`, so only the peer's
+/// own request opens a direction: the mirror sends, the peer receives, and
+/// data walks are the one-way Prefix offer, for which cached RIBLT is not
+/// eligible.
+#[test]
+fn a_requested_read_only_mirror_supplies_third_party_history_one_way() {
+    run(async |clock| {
+        let net = SimNet::new(0xCACE_0041, SimConfig::default());
+        let (author, mirror_key, peer_key) = (key(191), key(192), key(193));
+        let (mirror_id, peer_id) = (
+            triblespace_net::transport::sim::peer_id(&mirror_key),
+            triblespace_net::transport::sim::peer_id(&peer_key),
+        );
+        // READ is explicitly Open; WRITE names the author's v5 key alone,
+        // which admits its records but nobody's peering on `/38`. The mirror
+        // is C's only ML-DSA-44 READ root: the peer finds it to ask, and the
+        // mirror finds nobody to ask.
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(author.verifying_key()),
+        );
+        let mut stores = [MemoryRepo::default(), MemoryRepo::default()];
+        let mut handles = Vec::new();
+        for (store, signer) in stores.iter_mut().zip([&mirror_key, &peer_key]) {
+            let collection =
+                roots::hold(store, "third-party-one-way", policy.clone(), &[&mirror_key], &[]);
+            let config = store
+                .collection(
+                    CONFIG_COLLECTION_NAME,
+                    private_policy(signer.verifying_key()),
+                )
+                .unwrap();
+            write_sync_selection(store, config, signer, collection, true).unwrap();
+            handles.push(collection);
+        }
+        assert_eq!(handles[0], handles[1]);
+        let collection = handles[0];
+        let [mut mirror_store, peer_store] = stores;
+        let authored = commit(&mut mirror_store, &author, collection, 1);
+        // The peer holds a record of its own: a records tree it has not
+        // published is unknown, not empty, and joins no exchange. Its own
+        // record is the peer's, which C's WRITE does not admit, and the
+        // mirror never chose the peer: it stays out of the mirror's bag.
+        let mut peer_store = peer_store;
+        let own = commit(&mut peer_store, &peer_key, collection, 2);
+        let (harness, taps) = net.tap(&mirror_key);
+        let mut mirror = host(harness, &mirror_key, mirror_store);
+        let mut peer = host(net.join(&peer_key), &peer_key, peer_store);
+        mirror.activate_collection(collection);
+        peer.activate_collection(collection);
+        let mut arrived = false;
+        for _ in 0..2400 {
+            // The record, not its data: the peer does not replicate C in full.
+            if records(&mut peer, collection) == 2 {
+                arrived = true;
+                break;
+            }
+            SimNet::step(&clock, Duration::from_millis(100)).await;
+        }
+        assert!(
+            arrived,
+            "the author's record did not reach the peer: peer {:?} mirror {:?}",
+            peer.health().peerings,
+            mirror.health().peerings
+        );
+        peer.refresh();
+        let snapshot = peer.snapshot().unwrap();
+        let admitted = Collection::<SimpleArchive>::open(&snapshot, collection)
+            .unwrap()
+            .admitted(&snapshot)
+            .unwrap();
+        assert!(
+            admitted.contains(Inline::new(authored)),
+            "the author's record is admitted at the peer"
+        );
+        let find = |host: &Peer<MemoryRepo>, other| {
+            host.health()
+                .peerings
+                .iter()
+                .find(|peering| peering.collection == collection && peering.peer == other)
+                .cloned()
+                .unwrap_or_else(|| panic!("no peering: {:?}", host.health().peerings))
+        };
+        let (at_peer, at_mirror) = (find(&peer, mirror_id), find(&mirror, peer_id));
+        assert!(
+            at_peer.solicited && at_peer.receives && !at_peer.sends,
+            "{at_peer:?}"
+        );
+        assert!(
+            !at_mirror.solicited && at_mirror.sends && !at_mirror.receives,
+            "{at_mirror:?}"
+        );
+        let frames = component_frames(&taps, 0, peer_id);
+        assert!(
+            frames.iter().any(|frame| frame.kind == FRAME_OPEN),
+            "a data walk crossed"
+        );
+        let (roots, cells, _, _) = walk_counts(&taps, 0, peer_id);
+        assert_eq!((roots, cells), (0, 0), "no cached RIBLT on the one-way path");
+        assert_eq!(records(&mut mirror, collection), 1);
+        assert!(!holds(&mut mirror, &[own]), "the peer's data is not pushed either");
     });
 }

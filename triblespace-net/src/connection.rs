@@ -1564,7 +1564,7 @@ mod tests {
     fn request(index: u32) -> Frame {
         Frame::PeerRequest {
             collection: numbered(index),
-            flags: Flags { send: false, full: false },
+            flags: Flags { send: false, full: false, receive: true },
             invitation: false,
             credentials: Vec::new(),
         }

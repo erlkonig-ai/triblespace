@@ -632,6 +632,7 @@ mod tests {
             peered: true,
             sends: true,
             receives: true,
+            solicited: true,
             refused_by_me: false,
             refused_by_them: false,
         });

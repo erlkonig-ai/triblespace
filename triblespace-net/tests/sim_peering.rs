@@ -861,3 +861,125 @@ fn a_host_with_no_routes_finds_a_provider_through_the_root_its_pile_names() {
         assert!(net.dial_count(a_id, c_id) >= 1);
     }));
 }
+
+/// Two hosts of two collections, A and B: `mirror` holds record `m` of each
+/// and `peer` record `p` of each. READ is explicitly Open; the mirror is the
+/// only ML-DSA-44 READ root, so `peer` finds it to ask, and the mirror's
+/// records name `peer` for neither collection. `peer` is a WRITE root of the
+/// collections `writes` says (A, B), which names it there.
+///
+/// Both select from the start. `peer` asks the mirror; the mirror admits it
+/// by Open READ and serves it, but its selector does not choose `peer` where
+/// its records do not name it. Returns, after the hosts settled, per
+/// collection: whether `peer` holds `m` (its pull), whether the mirror's
+/// record bag holds `p` (the push), and both sides' peering health.
+fn push_and_pull(
+    seed: u64,
+    keys: (u8, u8),
+    writes: (bool, bool),
+) -> [(bool, bool, PeeringHealth, PeeringHealth); 2] {
+    let _guard = test_guard();
+    let clock = virtual_clock();
+    clock.reset();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let net = SimNet::new(seed, SimConfig::default());
+        let mirror_key = key(keys.0);
+        let peer_key = key(keys.1);
+        // The v5 policy admits nobody's records but the mirror's, so the
+        // admitted views say nothing here: the record bags do.
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(mirror_key.verifying_key()),
+        );
+        let readers = [&mirror_key];
+        let mut mirror_pile = Pile::new(mirror_key.clone(), policy.clone(), &readers, &[]);
+        let mut peer_pile = Pile::new(peer_key.clone(), policy.clone(), &readers, &[]);
+        let mut collections = Vec::new();
+        for (name, writes) in [("push-a", writes.0), ("push-b", writes.1)] {
+            let writers: &[&SigningKey] = if writes { &[&peer_key] } else { &[] };
+            let a = roots::hold(&mut mirror_pile.store, name, policy.clone(), &readers, writers);
+            let b = roots::hold(&mut peer_pile.store, name, policy.clone(), &readers, writers);
+            assert_eq!(a, b);
+            collections.push(a);
+        }
+        let mut records = Vec::new();
+        for &collection in &collections {
+            let m = commit(&mut mirror_pile.store, &mirror_key, collection, b"the mirror's");
+            let p = commit(&mut peer_pile.store, &peer_key, collection, b"the peer's");
+            records.push((m, p));
+            for pile in [&mut mirror_pile, &mut peer_pile] {
+                write_sync_selection(&mut pile.store, pile.config, &pile.key, collection, true)
+                    .unwrap();
+            }
+        }
+        let (mirror_id, peer_id) = (
+            triblespace_net::transport::sim::peer_id(&mirror_key),
+            triblespace_net::transport::sim::peer_id(&peer_key),
+        );
+        let mut mirror = bring_up(&net, &mirror_key, mirror_pile.store);
+        let mut peer = bring_up(&net, &peer_key, peer_pile.store);
+        for &collection in &collections {
+            mirror.activate_collection(collection);
+            peer.activate_collection(collection);
+        }
+        advance(&clock, &mut [&mut mirror, &mut peer], 60).await;
+        let find = |peer: &Peer<MemoryRepo>, other, collection| {
+            peerings(peer)
+                .into_iter()
+                .find(|p| p.collection == collection && p.peer == other)
+                .unwrap_or_else(|| panic!("no peering for {collection:?}: {:?}", peerings(peer)))
+        };
+        let mut out = Vec::new();
+        for (&collection, &(m, p)) in collections.iter().zip(&records) {
+            out.push((
+                holds(&mut peer, m),
+                holds(&mut mirror, p),
+                find(&peer, mirror_id, collection),
+                find(&mirror, peer_id, collection),
+            ));
+        }
+        out.try_into().unwrap()
+    }))
+}
+
+/// Controls 1 and 2 of the push WRITE gate: a read-only mirror answers the
+/// pull of the peer that asked it, and the asker's push back on the same
+/// session, its send flag set, is declined: the mirror admits the peer by
+/// Open READ, and its selector never chose it. The mirror's record bag, not
+/// only its admitted view, stays without the peer's record.
+#[test]
+fn a_read_only_peer_pulls_but_its_push_is_declined() {
+    for (pulled, pushed, at_peer, at_mirror) in push_and_pull(0x9EE7_2001, (111, 112), (false, false)) {
+        assert!(pulled, "the mirror answers the pull: {at_peer:?} {at_mirror:?}");
+        assert!(
+            !pushed,
+            "the read-only peer's push reached the mirror's bag: {at_peer:?} {at_mirror:?}"
+        );
+        assert!(at_peer.peered && at_peer.receives && !at_peer.sends, "{at_peer:?}");
+        assert!(
+            at_mirror.peered && !at_mirror.solicited && at_mirror.sends && !at_mirror.receives,
+            "{at_mirror:?}"
+        );
+    }
+}
+
+/// Controls 3 and 4: a peer that may WRITE A pushes A to the mirror, and the
+/// same peer, READ-only on B, has its push of B declined on the same
+/// connection.
+#[test]
+fn a_writers_push_lands_only_in_the_collection_it_may_write() {
+    let [a, b] = push_and_pull(0x9EE7_2002, (113, 114), (true, false));
+    let (pulled, pushed, at_peer, at_mirror) = a;
+    assert!(pulled && pushed, "A both ways: {at_peer:?} {at_mirror:?}");
+    assert!(at_peer.sends && at_peer.receives, "{at_peer:?}");
+    assert!(at_mirror.sends && at_mirror.receives, "{at_mirror:?}");
+    let (pulled, pushed, at_peer, at_mirror) = b;
+    assert!(pulled, "B is pulled: {at_peer:?} {at_mirror:?}");
+    assert!(!pushed, "WRITE on A opened B: {at_peer:?} {at_mirror:?}");
+    assert!(!at_peer.sends && !at_mirror.receives, "{at_peer:?} {at_mirror:?}");
+}
