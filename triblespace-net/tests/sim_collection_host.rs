@@ -1,6 +1,8 @@
 //! End-to-end collection-host cutover coverage over deterministic transport.
 #![cfg(feature = "sim")]
 
+mod roots;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -811,40 +813,44 @@ fn a_healed_partition_recovers_without_dht_or_restart() {
         );
 
         let mut server_store = MemoryRepo::default();
-        let collection = register(&mut server_store, policy.clone());
+        // The server is C's ML-DSA-44 WRITE root beside the v5 policy that
+        // admits its records.
+        let hold = |store: &mut MemoryRepo| {
+            roots::hold(store, "collection-host-e2e", policy.clone(), &[], &[&server_key])
+        };
+        let collection = hold(&mut server_store);
         let first_payload = server_store
             .put::<SimpleArchive, _>(first_facts.to_blob())
             .unwrap();
         server_store
             .insert(CollectionRecord::Commit(CollectionCommit::sign(
                 &server_key,
-                collection.handle(),
+                collection,
                 Handle::<SimpleArchive>::to_hash(first_payload),
                 first_payload,
             )))
             .unwrap();
 
         let mut reader_store = MemoryRepo::default();
-        let reader_collection = register(&mut reader_store, policy);
-        assert_eq!(reader_collection.handle(), collection.handle());
-        select(&mut server_store, &server_key, collection.handle());
-        select(&mut reader_store, &reader_key, collection.handle());
+        assert_eq!(hold(&mut reader_store), collection);
+        select(&mut server_store, &server_key, collection);
+        select(&mut reader_store, &reader_key, collection);
 
         let server_id = triblespace_net::transport::sim::peer_id(&server_key);
         let reader_id = triblespace_net::transport::sim::peer_id(&reader_key);
         // Neither host has a DHT route or publishes a provider record: the
-        // reader knows the server only as the root of C's WRITE policy,
+        // reader knows the server only as the root of C's WRITE binding,
         // which makes it the reader's peering candidate.
         let mut server =
             bring_up_with_publication_budget(&net, &server_key, server_store, None, Some(0));
         let mut reader =
             bring_up_with_publication_budget(&net, &reader_key, reader_store, None, Some(0));
-        server.activate_collection(collection.handle());
-        reader.activate_collection(collection.handle());
+        server.activate_collection(collection);
+        reader.activate_collection(collection);
 
         advance(&clock, &mut [&mut server, &mut reader], 5).await;
         assert_eq!(
-            records_of(&reader.snapshot().unwrap(), collection.handle()),
+            records_of(&reader.snapshot().unwrap(), collection),
             1
         );
 
@@ -862,7 +868,7 @@ fn a_healed_partition_recovers_without_dht_or_restart() {
         server
             .insert(CollectionRecord::Commit(CollectionCommit::sign(
                 &server_key,
-                collection.handle(),
+                collection,
                 Handle::<SimpleArchive>::to_hash(second_payload),
                 second_payload,
             )))
@@ -873,7 +879,7 @@ fn a_healed_partition_recovers_without_dht_or_restart() {
         // server's push is lost while it stays closed.
         advance(&clock, &mut [&mut server, &mut reader], 40).await;
         assert_eq!(
-            records_of(&reader.snapshot().unwrap(), collection.handle()),
+            records_of(&reader.snapshot().unwrap(), collection),
             1
         );
 
@@ -883,7 +889,7 @@ fn a_healed_partition_recovers_without_dht_or_restart() {
         net.heal(server_id, reader_id);
         advance(&clock, &mut [&mut server, &mut reader], 95).await;
         assert_eq!(
-            records_of(&reader.snapshot().unwrap(), collection.handle()),
+            records_of(&reader.snapshot().unwrap(), collection),
             2
         );
     }));
@@ -914,11 +920,16 @@ fn selected_inbound_reconnection_restores_provider_publication() {
             AdmissionPolicy::direct(remote_key.verifying_key()),
             AdmissionPolicy::direct(local_key.verifying_key()),
         );
+        // Their ML-DSA-44 keys are the matching READ and WRITE roots.
+        let hold = |store: &mut MemoryRepo| {
+            let name = "collection-host-e2e";
+            roots::hold(store, name, policy.clone(), &[&remote_key], &[&local_key])
+        };
         let mut local_store = MemoryRepo::default();
-        let collection = register(&mut local_store, policy.clone()).handle();
+        let collection = hold(&mut local_store);
         select(&mut local_store, &local_key, collection);
         let mut remote_store = MemoryRepo::default();
-        assert_eq!(register(&mut remote_store, policy).handle(), collection);
+        assert_eq!(hold(&mut remote_store), collection);
         select(&mut remote_store, &remote_key, collection);
         let mut publisher = bring_up(&net, &local_key, local_store, None);
         let mut remote = bring_up(&net, &remote_key, remote_store, None);
