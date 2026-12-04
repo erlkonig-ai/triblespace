@@ -2262,3 +2262,7 @@ async fn fetch_blobs<T: Transport, S: Service>(
 #[cfg(test)]
 #[path = "grant_listing_tests.rs"]
 mod grant_listing_tests;
+
+#[cfg(test)]
+#[path = "keyed_grant_tests.rs"]
+mod keyed_grant_tests;
