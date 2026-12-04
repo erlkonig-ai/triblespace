@@ -504,6 +504,18 @@ impl GrantIndex {
             .is_some_and(|grants| grants.participants.get(&key).is_some())
     }
 
+    /// Whether this node takes part in R under either of its handles: its
+    /// pile authority's, which v5 grants name, or its transport key's,
+    /// which keyed grants and ML-DSA-44 quorum roots name.
+    pub(crate) fn participates_here(
+        &self,
+        resource: CollectionHandle,
+        authority: PeerId,
+        local: PeerId,
+    ) -> bool {
+        self.participates(resource, authority) || self.participates(resource, local)
+    }
+
     /// Every resource with an entry, in handle order.
     pub(crate) fn resources(&self) -> impl Iterator<Item = CollectionHandle> + '_ {
         self.resources
@@ -720,7 +732,10 @@ impl Gate {
         let named = proof
             .prefixes()
             .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == me);
-        if !named && !self.peered && !snapshot.grants().participates(self.resource, me) {
+        if !named
+            && !self.peered
+            && !snapshot.grants().participates_here(self.resource, me, snapshot.local())
+        {
             return Gated::Skip;
         }
         let resource = self.resource;
@@ -755,8 +770,9 @@ impl Gate {
         let grant = Grant::Keyed(proof);
         let me = snapshot.authority_handle();
         let named = grant.names(snapshot.local()) || grant.names(me);
-        let takes_part = snapshot.grants().participates(self.resource, me)
-            || snapshot.grants().participates(self.resource, snapshot.local());
+        let takes_part = snapshot
+            .grants()
+            .participates_here(self.resource, me, snapshot.local());
         if !named && !self.peered && !takes_part {
             return Gated::Skip;
         }
@@ -1412,7 +1428,8 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         index
             .resources()
             .filter(|resource| {
-                index.participates(*resource, me) && snapshot.selected(*resource).is_none()
+                index.participates_here(*resource, me, snapshot.local())
+                    && snapshot.selected(*resource).is_none()
             })
             .filter(|resource| {
                 index.grants(*resource).is_some_and(|grants| {
@@ -1532,9 +1549,11 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
 
     fn takes_part(&self, resource: CollectionHandle) -> bool {
         self.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .grants()
-                .participates(resource, snapshot.authority_handle())
+            snapshot.grants().participates_here(
+                resource,
+                snapshot.authority_handle(),
+                snapshot.local(),
+            )
         })
     }
 
@@ -2023,11 +2042,12 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         let Some(me) = self.authority() else {
             return;
         };
+        let local = self.local;
         for listing in self.listings.values_mut() {
             let known: Vec<RawHash> = listing
                 .unknown
                 .iter()
-                .filter(|raw| index.participates(CollectionHandle::new(**raw), me))
+                .filter(|raw| index.participates_here(CollectionHandle::new(**raw), me, local))
                 .copied()
                 .collect();
             for raw in known {
@@ -2099,6 +2119,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         if let Some(previous) = previous {
             let before = previous.grants();
             let me = snapshot.authority_handle();
+            let local = snapshot.local();
             for id in &ids {
                 let listing = self.listings.get_mut(id).unwrap();
                 let joined: Vec<CollectionHandle> = listing
@@ -2106,8 +2127,8 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                     .iter_ordered()
                     .map(|raw| CollectionHandle::new(*raw))
                     .filter(|resource| {
-                        index.participates(*resource, me)
-                            && !before.participates(*resource, me)
+                        index.participates_here(*resource, me, local)
+                            && !before.participates_here(*resource, me, local)
                     })
                     .collect();
                 for resource in joined {
