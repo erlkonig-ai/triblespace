@@ -87,12 +87,14 @@ mod prefix_tests;
 mod record_kind;
 mod record_index;
 mod repair;
+mod successor;
 mod turnstile;
 #[cfg(test)]
 mod turnstile_tests;
 use record_index::CollectionRecordIndex;
 pub use record_kind::{described_kinds, description_blobs, RecordKind, KIND_PILE_RECORD};
 pub use repair::{RepairDefect, RepairStep, ResyncingRecords, SkippedRange};
+pub use successor::SuccessorWriteError;
 
 /// Self-description handle of the physical pile frame used for `record`.
 ///
@@ -3046,10 +3048,9 @@ pub struct PileFile {
     opaque_records: usize,
     /// Byte ranges `(offset, len)` of every opaque frame in the applied prefix,
     /// in file order. A retained rewrite copies them by their own length and
-    /// keeps whatever resident blob they may name; a later binary that knows
-    /// the kind reads them from the rewritten pile exactly as it would have
-    /// from the source.
-    opaque_frames: Vec<(usize, usize)>,
+    /// keeps whatever resident blob they may name. Explicit keyed readers
+    /// inspect their kinds from these same offsets in an immutable snapshot.
+    opaque_frames: Arc<Vec<(usize, usize)>>,
     /// Byte ranges `(offset, len)` of every retired capability-proof frame in
     /// the applied prefix, in file order. Inert to replay, but capability
     /// records, so a retained rewrite copies them exactly too. Shared with
@@ -3100,6 +3101,7 @@ pub struct PileFileSnapshot {
     mmap: Arc<MmapRaw>,
     covered_len: usize,
     opaque_records: usize,
+    opaque_frames: Arc<Vec<(usize, usize)>>,
     /// Physical occurrences keyed by `hash || offset_be`.
     ///
     /// Projecting this relation at its 32-byte segment boundary is the
@@ -3139,6 +3141,7 @@ impl PileFileSnapshot {
         mmap: Arc<MmapRaw>,
         covered_len: usize,
         opaque_records: usize,
+        opaque_frames: Arc<Vec<(usize, usize)>>,
         blobs: PileBlobIndex,
         collection_records: CollectionRecordIndex,
         legacy_collection_headers: LegacyCollectionHeaderIndex,
@@ -3152,6 +3155,7 @@ impl PileFileSnapshot {
             mmap,
             covered_len,
             opaque_records,
+            opaque_frames,
             blobs,
             collection_records,
             legacy_collection_headers,
@@ -4049,7 +4053,7 @@ impl PileFile {
             legacy_collection_headers: LegacyCollectionHeaderIndex::new(),
             retired_equations: CollectionOccurrenceIndex::new(),
             opaque_records: 0,
-            opaque_frames: Vec::new(),
+            opaque_frames: Arc::new(Vec::new()),
             retired_proof_frames: Arc::new(Vec::new()),
             exact_frame_digests: PATCH::<32, IdentitySchema>::new(),
             wants: PATCH::<WANT_REQUEST_BYTES_LEN, IdentitySchema>::new(),
@@ -4140,6 +4144,7 @@ impl PileFile {
             self.mmap.clone(),
             self.applied_length,
             self.opaque_records,
+            self.opaque_frames.clone(),
             self.blobs.clone(),
             self.collection_records.clone(),
             self.legacy_collection_headers.clone(),
@@ -4353,7 +4358,7 @@ impl PileFile {
                     .checked_add(1)
                     .expect("opaque pile-record count overflow");
                 let frame_len = next_applied_length - start_offset;
-                self.opaque_frames.push((start_offset, frame_len));
+                Arc::make_mut(&mut self.opaque_frames).push((start_offset, frame_len));
                 self.exact_frame_digests
                     .insert(&Entry::new(blake3::hash(&slice[..frame_len]).as_bytes()));
                 Applied::Opaque
@@ -4982,12 +4987,11 @@ impl PileFile {
     }
 
     /// Append one frame whose kind this binary does not model, or one retired
-    /// capability proof, exactly as it was read, unless this pile already
-    /// holds a byte-identical one.
+    /// capability proof, unless this pile already holds a byte-identical one.
     ///
-    /// This is an internal physical-rewrite primitive. The frame is
-    /// self-delimiting, so a reader of this pile skips or decodes it exactly
-    /// as a reader of the source would; nothing about it is interpreted here.
+    /// The frame is self-delimiting. Physical rewrites supply existing frame
+    /// bytes, and the explicit successor writer supplies canonical frames.
+    /// This append path does not interpret their authority.
     fn preserve_exact_frame(&mut self, frame: &[u8]) -> Result<(), CollectionInsertError> {
         let retired_proof = matches!(
             decode_record(frame, 0),
@@ -10087,8 +10091,8 @@ mod tests {
     }
 
     /// A KEYED COMMIT framed as a current record (recovery prefix, the
-    /// complete 192-byte record, zero padding to one block). Nothing writes
-    /// these yet; this reader does not know the kind and must cross it.
+    /// complete 192-byte record, zero padding to one block). Ordinary replay
+    /// crosses these frames without offering them to legacy collection readers.
     #[test]
     fn keyed_commit_records_are_opaque_to_this_reader() {
         use crate::collection::records::{KeyedCommit, KIND_COLLECTION_KEYED_COMMIT};
@@ -10652,7 +10656,7 @@ mod tests {
         assert!(destination_after.ends_with(&frame));
         let frame_offset = destination_after.len() - frame.len();
         assert_eq!(destination.opaque_records, 1);
-        assert_eq!(destination.opaque_frames, vec![(frame_offset, frame.len())]);
+        assert_eq!(*destination.opaque_frames, vec![(frame_offset, frame.len())]);
         let carried: Blob<UnknownBlob> = destination.snapshot().unwrap().get(retained).unwrap();
         assert_eq!(carried.bytes.as_ref(), b"possibly owned");
         let stats = source
@@ -10671,7 +10675,7 @@ mod tests {
         let mut reopened = Pile::open(&destination_path).unwrap();
         reopened.refresh().unwrap();
         assert_eq!(reopened.opaque_records, 1);
-        assert_eq!(reopened.opaque_frames, vec![(frame_offset, frame.len())]);
+        assert_eq!(*reopened.opaque_frames, vec![(frame_offset, frame.len())]);
         reopened.close().unwrap();
 
         // The fence is Yard-wide: an opaque record in the young generation

@@ -17,7 +17,7 @@ const HEADER: usize = 3 * FIELD;
 const EDGE: usize = 3 * FIELD;
 
 /// The grammar description is its signing domain. Minted with `trible genid`
-/// on 2026-12-04. It is not registered as a kind written by the current pile.
+/// on 2026-12-04.
 impl MetaDescribe for KeyedCapabilityProof {
     fn describe() -> Fragment {
         let id = id_hex!("A27544A709480C3D73DCC1EFEBEA14A5");
@@ -125,6 +125,21 @@ pub(crate) fn checked_definition<R: BlobStoreGet>(
 }
 
 impl KeyedCapabilityProof {
+    /// Decode the canonical proof from its zero-padded pile frame body.
+    pub(crate) fn from_padded_bytes(bytes: &[u8]) -> Result<Self, KeyedProofError> {
+        let edges = bytes.get(HEADER..).ok_or(KeyedProofError::InvalidLength)?;
+        let steps = edges
+            .chunks_exact(EDGE)
+            .take(MAX_CAPABILITY_PROOF_STEPS + 1)
+            .take_while(|edge| *edge != [0; EDGE])
+            .count();
+        let len = HEADER + steps * EDGE;
+        if bytes[len..].iter().any(|byte| *byte != 0) {
+            return Err(KeyedProofError::ZeroEdge);
+        }
+        Self::from_bytes(&bytes[..len])
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeyedProofError> {
         if !(HEADER + EDGE..=HEADER + EDGE * MAX_CAPABILITY_PROOF_STEPS).contains(&bytes.len())
             || (bytes.len() - HEADER) % EDGE != 0

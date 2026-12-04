@@ -272,6 +272,22 @@ need no proof, and each root contributes independently to a quorum.
 `collection_read_audience` enumerates the finite authorized audience, including
 valid intermediate subjects, or returns `Open` when no finite list suffices.
 
+## Keyed successor collections in scratch piles
+
+A successor collection can bind WRITE to an ML-DSA-44 quorum. Register its
+typed descriptor with `register_collection`, then use `Pile::commit_keyed`
+to append an author's claim. Store detached proof keys and signatures with
+ordinary blob writes before calling `Pile::insert_keyed_proof`. The Pile
+validates proof signatures before appending the AUTH frame. The descriptor
+supplies the policy and the definition it binds to WRITE.
+
+After close and reopen, one Pile snapshot supplies
+`keyed_commits(collection)` and `keyed_proofs(collection.into())` to
+`collection::successor::decide_write`. Sufficient independently rooted
+proofs must name the exact collection and authorize its exact author.
+The reader walks opaque frame offsets on each call. Ordinary legacy
+coverage and Yard reclamation still treat the keyed frames as opaque.
+
 ## Application restrictions and resource discovery
 
 Generic proofs and collection admission have no clock. An action such as

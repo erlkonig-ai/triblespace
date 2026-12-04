@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- An explicit Pile writer can store native keyed COMMIT and AUTH frames.
+  Reopened snapshots recover exact-collection claims and exact-resource
+  evidence for ML-DSA-44 WRITE admission.
+
 - Successor collection descriptors can require independent ML-DSA-44 WRITE
   shares. Offline admission checks the COMMIT signature and each supporting
   AUTH prefix, and identifies missing evidence for later acquisition.
