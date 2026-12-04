@@ -86,6 +86,7 @@ fn peer_sending(node: &Node, collection: CollectionHandle, peer: PeerId, sends: 
             peered: true,
             sends,
             receives: true,
+            solicited: true,
             refused_by_me: false,
             refused_by_them: false,
         })

@@ -871,6 +871,7 @@ fn health_reports_the_grant_index_root_and_the_peer_s_listing() {
             peered: true,
             sends: true,
             receives: true,
+            solicited: true,
             refused_by_me: false,
             refused_by_them: false,
         });

@@ -5,8 +5,21 @@
 //! accepts only if it selects C and the asker passes READ for C under its
 //! evidence, or the asker set its send flag and passes WRITE. A side's send
 //! flag says whether it admits the other side, and C flows only in a
-//! direction whose sender set it. Peerings belong to their connection and
-//! end when it closes, as it does when its one `recon/1` stream ends.
+//! direction whose sender set it and whose receiver accepts it. Peerings
+//! belong to their connection and end when it closes, as it does when its one
+//! `recon/1` stream ends.
+//!
+//! A side receives C from a peer only where it asked that peer for C itself
+//! and has not withdrawn the request, or the peer may WRITE C here; its
+//! receive flag says so. A peer's request, its invitation or its own flags
+//! never create that intent, so a sender that may only READ C cannot push C
+//! by also asking to read it: an unsolicited push needs WRITE, whichever way
+//! the request went. Explicit pulls are unchanged: a read-only mirror this
+//! side asked still sends C here, including third-party history it holds.
+//! The walks enforce the same decision on the data path
+//! ([`crate::walk`]); the flag only tells the sender. Among peers that may
+//! only READ C, then, C flows only along the requests: each side receives
+//! from the neighbours it asked, and serves the ones that asked it.
 //!
 //! A side that refuses a request remembers it for the connection. When a
 //! credential, an arriving definition, a new proof or its own selection
@@ -128,6 +141,11 @@ struct Peering {
     refused_by_them: Option<Mono>,
     /// The peer's credentials for the collection that this side validated.
     presented: Vec<CapabilityProof>,
+    /// This side asked the peer for C on this connection, and has not
+    /// withdrawn the request: its own intent to receive C from the peer. An
+    /// answer to it, refused or accepted, leaves it standing, and an
+    /// invitation that returns satisfies it; the peer can never set it.
+    solicits: bool,
 }
 
 impl Peering {
@@ -155,6 +173,7 @@ impl Peering {
             && self.refused.is_none()
             && self.refused_by_them.is_none()
             && self.presented.is_empty()
+            && !self.solicits
     }
 }
 
@@ -218,18 +237,28 @@ pub(crate) fn admits(
     crate::peer_keys::admits(reader, collection.repair().collection(), peer, write)
 }
 
-/// This side's flags towards `peer`: it sends exactly when `peer` reads, and
-/// is full when it replicates the collection in full.
+/// This side's flags towards `peer`: it sends exactly when `peer` reads, is
+/// full when it replicates the collection in full, and receives when it
+/// `solicits` C from `peer` or `peer` may WRITE C ([`Peering::solicits`]).
 fn flags(
     collection: &CollectionSnapshot,
     reader: &impl BlobStoreGet,
     full: bool,
     peer: PeerId,
+    solicits: bool,
 ) -> Flags {
     Flags {
         send: matches!(admits(collection, reader, peer, false), QuorumOutcome::Met),
         full,
+        receive: solicits || matches!(admits(collection, reader, peer, true), QuorumOutcome::Met),
     }
+}
+
+/// Which ways C flows on a peering with these flags: this side sends where it
+/// admits the peer and the peer accepts, and receives where the peer sends
+/// and this side accepts.
+fn directions(mine: Flags, theirs: Flags) -> (bool, bool) {
+    (mine.send && theirs.receive, theirs.send && mine.receive)
 }
 
 /// This side's answer to a request from `peer` with `theirs`: its own flags
@@ -240,6 +269,7 @@ fn decide(
     full: bool,
     peer: PeerId,
     theirs: Flags,
+    solicits: bool,
 ) -> Result<Flags, Vec<CapabilityHandle>> {
     let Some(collection) = collection else {
         return Err(Vec::new());
@@ -251,7 +281,7 @@ fn decide(
     }
     for outcome in outcomes {
         match outcome {
-            QuorumOutcome::Met => return Ok(flags(collection, reader, full, peer)),
+            QuorumOutcome::Met => return Ok(flags(collection, reader, full, peer, solicits)),
             QuorumOutcome::Unmet => {}
             QuorumOutcome::Undefined(handles) => undefined.extend(handles),
         }
@@ -697,7 +727,8 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                             })
                         };
                         let full = mine.full && theirs.full && (mine.send || writes());
-                        Some((collection, link, mine.send, theirs.send, full))
+                        let (sends, receives) = directions(mine, theirs);
+                        Some((collection, link, sends, receives, full))
                     }
                     _ => None,
                 })
@@ -713,8 +744,8 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                 mesh.peerings
                     .iter()
                     .filter_map(|(id, peering)| match peering.side {
-                        Side::Peered { mine, .. } => {
-                            Some((*id, CollectionHandle::new(*raw), mine.send))
+                        Side::Peered { mine, theirs, .. } => {
+                            Some((*id, CollectionHandle::new(*raw), directions(mine, theirs).0))
                         }
                         _ => None,
                     })
@@ -737,7 +768,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     continue;
                 };
                 let (sends, receives) = match peering.side {
-                    Side::Peered { mine, theirs, .. } => (mine.send, theirs.send),
+                    Side::Peered { mine, theirs, .. } => directions(mine, theirs),
                     _ => (false, false),
                 };
                 peerings.push(PeeringHealth {
@@ -747,6 +778,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     peered: peering.peered(),
                     sends,
                     receives,
+                    solicited: peering.solicits,
                     refused_by_me: peering.refused.is_some(),
                     refused_by_them: peering.refused_by_them.is_some(),
                 });
@@ -789,6 +821,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             }
             frame => {
                 let now = self.now;
+                let unpeered = matches!(frame, Frame::Unpeer { .. });
                 let peering = self.peering(collection, link.id());
                 let owed = peering.owed;
                 if let Frame::PeerAccept { .. } | Frame::PeerRefuse { .. } = frame {
@@ -828,6 +861,11 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     // An answer to a request this side has since withdrawn.
                     (side, _) => side,
                 };
+                // The peer ended the peering: no request of this side stands
+                // on it any more.
+                if unpeered && matches!(peering.side, Side::Idle) {
+                    peering.solicits = false;
+                }
             }
         }
         self.prune(collection, link.id());
@@ -896,12 +934,16 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         let room = self.inbound(collection, link.id()) < MAX_INBOUND_PEERINGS;
         let full = self.full(collection);
         let peering = self.peering(collection, link.id());
+        // Only this side's own standing request makes it receive from a peer
+        // that may not WRITE: an invitation answers that request, and creates
+        // none.
         let decision = decide(
             local.as_deref(),
             snapshot.store(),
             full,
             link.peer(),
             theirs,
+            peering.solicits,
         );
         // It crosses the UNPEER that withdrew this side's request, which would
         // end the peering at the peer.
@@ -982,6 +1024,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     snapshot.store(),
                     full,
                     link.peer(),
+                    peering.solicits,
                 );
                 if current != mine {
                     mine = current;
@@ -1011,6 +1054,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     full,
                     link.peer(),
                     theirs,
+                    peering.solicits,
                 ) {
                     Ok(_) if room && !peering.owed => self.ask(collection, &link, true),
                     Ok(_) => peering.refused = Some((theirs, Ok(()))),
@@ -1062,11 +1106,17 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         if peering.owed || !matches!(peering.side, Side::Idle) {
             return;
         }
+        // A request is this side's intent to receive C from the peer; an
+        // invitation is not, and keeps whatever request of this side stands.
+        if !invitation {
+            peering.solicits = true;
+        }
         let mine = flags(
             &local,
             snapshot.store(),
             full,
             link.peer(),
+            peering.solicits,
         );
         for frame in request_frames(collection, mine, invitation, &credentials) {
             link.send(frame);
@@ -1136,6 +1186,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             }
             peering.side = Side::Idle;
             peering.refused_by_them = None;
+            peering.solicits = false;
         }
         mesh.peerings.retain(|_, peering| !peering.is_empty());
         self.changed = true;
@@ -1257,6 +1308,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         }
         if let Some(peering) = mesh.peerings.get_mut(&id) {
             peering.side = Side::Idle;
+            peering.solicits = false;
         }
         mesh.peerings.retain(|_, peering| !peering.is_empty());
         self.changed = true;
@@ -1877,14 +1929,106 @@ mod tests {
                 ..
             }
         ));
-        for (node, peer) in [(&owner, reader.id()), (&reader, owner.id())] {
-            let peered = peering(node, peer).unwrap();
-            assert!(
-                peered.peered && peered.sends && peered.receives,
-                "{peered:?}"
-            );
+        // Neither side holds `asked` once the invitation is taken up, but the
+        // owner's own request still stands: it receives what it solicited.
+        // The reader only invited, and neither may WRITE C, so it receives
+        // nothing; it sends, as the owner reads.
+        let at_owner = peering(&owner, reader.id()).unwrap();
+        let at_reader = peering(&reader, owner.id()).unwrap();
+        for peered in [&at_owner, &at_reader] {
+            assert!(peered.peered, "{peered:?}");
             assert!(!peered.asked && !peered.refused_by_me && !peered.refused_by_them);
         }
+        assert!(
+            at_owner.solicited && at_owner.receives && !at_owner.sends,
+            "{at_owner:?}"
+        );
+        assert!(
+            !at_reader.solicited && at_reader.sends && !at_reader.receives,
+            "{at_reader:?}"
+        );
+    }
+
+    /// A peer this side did not ask is received from only while WRITE
+    /// admits it: a WRITE definition arriving mid-session sets this side's
+    /// receive flag and the peer starts sending; a store without it again
+    /// clears the flag and the peer stops. Each change goes out as one
+    /// PEER_FLAGS on the standing peering.
+    #[test]
+    fn a_write_granted_then_revoked_mid_session_moves_the_receive_flag() {
+        use triblespace_core::collection::ACTION_WRITE;
+        let mut owner = Node::new(40);
+        let mut peer = Node::new(41);
+        let definition = entity! {
+            capability_action: ACTION_WRITE,
+            metadata::name: "late write",
+        };
+        let write = stripped(read_binding(definition.clone(), &[&peer.key]));
+        let bindings = root_bindings(&[&owner.key, &peer.key], &[]) + write;
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(peer.hold_bound(bindings.clone()), collection);
+        owner.select(collection, true);
+        peer.select(collection, true);
+        let mut wire = connect(&mut peer, &mut owner, 1);
+        peer.peerings.fill(crate::clock::mono_now());
+        let carried = carry(&mut peer, &mut owner, &mut wire);
+        assert_eq!(
+            kinds(&carried),
+            [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_ACCEPT)]
+        );
+        let receive_flags = |carried: &[(&'static str, Frame)]| {
+            carried
+                .iter()
+                .filter_map(|(side, frame)| match frame {
+                    Frame::PeerFlags { flags, .. } => Some((*side, flags.send, flags.receive)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at_owner = peering(&owner, peer.id()).unwrap();
+        assert!(
+            at_owner.peered && !at_owner.solicited && at_owner.sends && !at_owner.receives,
+            "{at_owner:?}"
+        );
+        assert!(!peering(&peer, owner.id()).unwrap().sends);
+
+        // Granted: the definition arrives. Whether or not observing it
+        // revisits the standing peering, revisiting sends the new flags once.
+        arrives(&mut owner, definition);
+        let granted = owner.pile.snapshot();
+        let mut carried = carry(&mut peer, &mut owner, &mut wire);
+        owner.peerings.revisit(collection, 1);
+        owner.peerings.revisit(collection, 1);
+        carried.extend(carry(&mut peer, &mut owner, &mut wire));
+        assert_eq!(receive_flags(&carried), [("right", true, true)]);
+        let at_owner = peering(&owner, peer.id()).unwrap();
+        assert!(at_owner.sends && at_owner.receives, "{at_owner:?}");
+        let at_peer = peering(&peer, owner.id()).unwrap();
+        assert!(at_peer.sends && at_peer.receives, "{at_peer:?}");
+
+        // Revoked: a store that holds C, its READ definitions and roots, but
+        // not the WRITE definition.
+        let mut bare = Node::new(42);
+        assert_eq!(bare.hold_bound(bindings), collection);
+        bare.select(collection, true);
+        owner.peerings.observe(bare.pile.snapshot());
+        let mut carried = carry(&mut peer, &mut owner, &mut wire);
+        owner.peerings.revisit(collection, 1);
+        carried.extend(carry(&mut peer, &mut owner, &mut wire));
+        assert_eq!(receive_flags(&carried), [("right", true, false)]);
+        let at_owner = peering(&owner, peer.id()).unwrap();
+        assert!(
+            at_owner.peered && at_owner.sends && !at_owner.receives,
+            "{at_owner:?}"
+        );
+        assert!(!peering(&peer, owner.id()).unwrap().sends);
+
+        // And granted again.
+        owner.peerings.observe(granted);
+        owner.peerings.revisit(collection, 1);
+        let carried = carry(&mut peer, &mut owner, &mut wire);
+        assert_eq!(receive_flags(&carried), [("right", true, true)]);
+        assert!(peering(&peer, owner.id()).unwrap().sends);
     }
 
     /// WRITE admits a peering only with the asker's send flag set, and the
@@ -2623,6 +2767,7 @@ mod tests {
         let flags = Flags {
             send: true,
             full: false,
+            receive: true,
         };
         let accept = Frame::PeerAccept { collection, flags };
         node.peerings.event(ReconEvent::Frame(link.clone(), accept));
@@ -3206,6 +3351,7 @@ mod tests {
             flags: Flags {
                 send: false,
                 full: false,
+                receive: true,
             },
             invitation: false,
             credentials: Vec::new(),
@@ -3689,6 +3835,7 @@ mod tests {
                         let flags = Flags {
                             send: rng.gen_bool(0.5),
                             full: false,
+                            receive: rng.gen_bool(0.5),
                         };
                         let invitation = rng.gen_bool(0.5);
                         let frame = match frame {
@@ -3968,13 +4115,19 @@ mod tests {
                 self.health.snapshot().peerings.clone()
             }
 
+            /// Peered for C, whichever way C flows: between READ roots that
+            /// may not WRITE C, only toward a side that asked.
             fn peered(&self, collection: CollectionHandle) -> bool {
-                self.peerings().iter().any(|peering| {
-                    peering.collection == collection
-                        && peering.peered
-                        && peering.sends
-                        && peering.receives
-                })
+                self.peerings()
+                    .iter()
+                    .any(|peering| peering.collection == collection && peering.peered)
+            }
+
+            fn directions(&self, collection: CollectionHandle) -> Option<(bool, bool)> {
+                self.peerings()
+                    .iter()
+                    .find(|peering| peering.collection == collection && peering.peered)
+                    .map(|peering| (peering.sends, peering.receives))
             }
         }
 
@@ -4040,6 +4193,10 @@ mod tests {
                 owner.peered(collection) && reader.peered(collection)
             })
             .await;
+            // The owner asked and receives; the reader only invited, and
+            // neither may WRITE C, so C flows one way.
+            assert_eq!(owner.directions(collection), Some((false, true)));
+            assert_eq!(reader.directions(collection), Some((true, false)));
             assert!(current(&owner, &reader) == connection);
             assert_eq!(net.dial_count(owner.id(), reader.id()), 1);
             assert_eq!(net.dial_count(reader.id(), owner.id()), 0);
@@ -4060,10 +4217,12 @@ mod tests {
             owner.snapshots.send_replace(Some(owner.pile.snapshot()));
             reader.snapshots.send_replace(Some(reader.pile.snapshot()));
             // Both dial at once, and the tie-break closes one connection.
+            // Each asked the other, so C flows both ways.
             until("both peerings, on one connection", || {
-                collections
-                    .iter()
-                    .all(|collection| owner.peered(*collection) && reader.peered(*collection))
+                collections.iter().all(|collection| {
+                    owner.directions(*collection) == Some((true, true))
+                        && reader.directions(*collection) == Some((true, true))
+                })
                     && owner.peerings().len() == 2
                     && reader.peerings().len() == 2
                     && owner.table.len() == 1

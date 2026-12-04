@@ -858,6 +858,7 @@ fn a_neighbour_whose_recon_ends_comes_back_through_a_fresh_dial() {
         let flags = Flags {
             send: true,
             full: false,
+            receive: true,
         };
 
         let mut sequences = Vec::new();
