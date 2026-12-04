@@ -50,6 +50,12 @@ fn generated_frame(directory: &Path) -> Result<(Frame, i128)> {
     // These are disposable, public fixture endpoint labels, not any node's key.
     let nodes = [11, 12, 13, 14, 15]
         .map(|seed| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key());
+    let peer_handles = [12, 13].map(|seed| {
+        triblespace_core::signing::Signer::ml_dsa_44_from_seed(&[seed; 32])
+            .unwrap()
+            .public_key()
+            .get_handle()
+    });
     let observed_at = triblespace_core::clock::epoch_now();
     let observed_ns = observed_at.to_tai_duration().total_nanoseconds();
     let mut facts = Fragment::empty();
@@ -71,9 +77,11 @@ fn generated_frame(directory: &Path) -> Result<(Frame, i128)> {
     ] {
         let subject = genid();
         let session = genid();
+        // A peer is named by its endpoint handle, never by a node's
+        // authority key, so these two peers are vertices of their own.
         let peer = match worker {
-            "link-direct" => Some(nodes[1]),
-            "link-relay" => Some(nodes[2]),
+            "link-direct" => Some(peer_handles[0]),
+            "link-relay" => Some(peer_handles[1]),
             _ => None,
         };
         facts += entity! { &subject @

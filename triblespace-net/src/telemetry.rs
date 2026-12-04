@@ -340,9 +340,10 @@ pub fn observe<B: BlobStoreGet>(
             pattern!(facts, [{ subject @ attrs::stage: ?stage }]))
         .filter_map(&text)
         .collect();
-        let mut peers: Vec<[u8; 32]> = find!(peer: VerifyingKey,
+        let mut peers: Vec<[u8; 32]> = find!(
+            peer: triblespace_core::capability::keyed::Principal,
             pattern!(facts, [{ subject @ health_record::attrs::peer: ?peer }]))
-        .map(|peer| peer.to_bytes())
+        .map(|peer| peer.raw)
         .collect();
         let mut targets: Vec<[u8; 32]> =
             find!(target: triblespace_core::collection::CollectionHandle,

@@ -467,7 +467,7 @@ fn subject_labels_are_whole_witnesses_and_optional_scope_is_preserved() {
     let session = genid().id;
     let subject = genid();
     let node = SigningKey::from_bytes(&[17; 32]).verifying_key();
-    let peer = SigningKey::from_bytes(&[18; 32]).verifying_key();
+    let peer = triblespace_core::capability::keyed::Principal::new([18; 32]);
     // This is opaque test data, not a newly defined schema or protocol ID.
     let target = triblespace_core::collection::CollectionHandle::new([19; 32]);
     let mut facts = entity! { &subject @
@@ -496,7 +496,7 @@ fn subject_labels_are_whole_witnesses_and_optional_scope_is_preserved() {
     for row in observed {
         assert_eq!(row.node, node.to_bytes());
         assert_eq!(row.role, "link");
-        assert_eq!(row.peers, vec![peer.to_bytes()]);
+        assert_eq!(row.peers, vec![peer.raw]);
         assert_eq!(row.targets, vec![target.raw]);
         assert_eq!(row.backends, vec!["quic"]);
         assert_eq!(row.paths, vec!["direct"]);

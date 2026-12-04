@@ -17,6 +17,11 @@ use triblespace_core::collection::CollectionHandle;
 use triblespace_core::macros::{attributes, entity, id_hex};
 use triblespace_core::metadata;
 use triblespace_core::prelude::*;
+use triblespace_core::capability::keyed::Principal;
+use triblespace_core::inline::encodings::hash::Handle;
+use triblespace_core::signing::SigningPublicKey;
+
+use crate::transport::PeerId;
 
 pub const COLLECTION_NAME: &str = "swarm-health";
 pub const DEFAULT_SCOPE_ID: Id = id_hex!("CF3A399CA5EB9BAAD5EF283002F5A4D3");
@@ -43,7 +48,13 @@ pub mod attrs {
         /// One reporter process lifetime, not a replicated mutable generation.
         "54C94AC6FE045AA34AEF42BD522DBFA6" as session: inlineencodings::GenId;
         "FC4308E9B8914E09E38455F49FA0EA69" as collection: inlineencodings::Handle<blobencodings::SimpleArchive>;
-        "898F9988C3C1628C3289C1D37174FF9B" as peer: inlineencodings::ED25519PublicKey;
+        /// The remote peer's endpoint handle: the handle of its typed public-key
+        /// blob, as gen-38 transports authenticate it. Minted 2026-12-04 with
+        /// `trible genid`; it replaces the v5 `peer` (898F9988…), whose value was
+        /// an Ed25519 transport key. The reporter's `endpoint` stays its
+        /// Ed25519 pile authority, so a peer handle and a node key are not
+        /// comparable values.
+        "A0B3F0636DC1E112D06AD7D38DE1CED9" as peer: Handle<SigningPublicKey>;
         /// Report -> current condition episode (repeated).
         "1564F6960F06D906CD895A9D3C8522F4" as condition: inlineencodings::GenId;
         "FA15D65DEA8480F799AD9210D516DF16" as state: inlineencodings::GenId;
@@ -115,7 +126,8 @@ impl State {
 pub struct Condition {
     pub component: Component,
     pub collection: Option<CollectionHandle>,
-    pub peer: Option<VerifyingKey>,
+    /// The peer's endpoint handle; never read as a key.
+    pub peer: Option<PeerId>,
     pub state: State,
     /// An actionable condition, after any startup/recovery grace period.
     pub alert: bool,
@@ -234,10 +246,7 @@ pub fn conditions(
             conditions.push(Condition {
                 component: Component::Collection,
                 collection: Some(collection.collection),
-                peer: Some(
-                    VerifyingKey::from_bytes(&peer.peer)
-                        .expect("transport peer keys are validated Ed25519 points"),
-                ),
+                peer: Some(peer.peer),
                 state,
                 alert: state == State::Stalled,
             });
@@ -312,8 +321,7 @@ pub fn measurements(
                     // What the peer pushed that landed whole: the roots of
                     // its trees as the last landed push of each carried them.
                     let remote = condition.peer.as_ref().and_then(|peer| {
-                        let peer = peer.to_bytes();
-                        let entry = collection?.peers.iter().find(|entry| entry.peer == peer)?;
+                        let entry = collection?.peers.iter().find(|entry| entry.peer == *peer)?;
                         Some(entry.received)
                     });
                     // Grant counts are the grant index's here and the peer's
@@ -322,8 +330,7 @@ pub fn measurements(
                         health.grants.iter().find(|grants| grants.resource == handle)
                     });
                     let listed = condition.peer.as_ref().and_then(|peer| {
-                        let peer = peer.to_bytes();
-                        grants?.peers.iter().find(|listing| listing.peer == peer)?.listed
+                        grants?.peers.iter().find(|listing| listing.peer == *peer)?.listed
                     });
                     Evidence {
                         local_records: local.map(|frontier| frontier.commits.leaf_count() + frontier.derives.leaf_count()),
@@ -428,7 +435,7 @@ impl Recorder {
             let subject = (
                 condition.component,
                 condition.collection.map(|handle| handle.raw),
-                condition.peer.map(|key| key.to_bytes()),
+                condition.peer,
             );
             let previous = self.episodes.get(&subject);
             let same_episode = previous.is_some_and(|previous| {
@@ -472,7 +479,7 @@ impl Recorder {
                             attrs::node*: self.node.clone(),
                             attrs::session: &self.session,
                             attrs::collection?: condition.collection,
-                            attrs::peer?: condition.peer,
+                            attrs::peer?: condition.peer.map(Principal::new),
                             attrs::state: &condition.state.tag(),
                             attrs::resident_blobs?: evidence.resident_blobs,
                             attrs::local_records?: evidence.local_records,

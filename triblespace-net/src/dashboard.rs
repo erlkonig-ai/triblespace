@@ -549,10 +549,10 @@ fn observe_condition<F: TriblePattern>(facts: &F, condition: Id) -> ObservedCond
     collections.sort_unstable();
     collections.dedup();
     let mut peers: Vec<[u8; 32]> = find!(
-        peer: VerifyingKey,
+        peer: triblespace_core::capability::keyed::Principal,
         pattern!(facts, [{ condition @ health_record::attrs::peer: ?peer }])
     )
-    .map(|peer| peer.to_bytes())
+    .map(|peer| peer.raw)
     .collect();
     peers.sort_unstable();
     peers.dedup();

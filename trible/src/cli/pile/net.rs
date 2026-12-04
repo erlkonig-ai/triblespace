@@ -463,8 +463,8 @@ fn run_identity(key: Option<PathBuf>) -> Result<()> {
     let default_anchor = cwd.join("identity.pile");
     let path = triblespace_core::signing_key_file::resolve_path(key.as_deref(), &default_anchor);
     let key = triblespace_core::signing_key_file::init(&path)?;
-    let public = triblespace_net::identity::iroh_secret(&key).public();
-    println!("node: {public}");
+    let endpoint = triblespace_net::identity::endpoint_identity(&key).endpoint_id();
+    println!("node: {endpoint}");
     Ok(())
 }
 
@@ -675,7 +675,8 @@ fn run_sync(
     };
     let mut peer = Peer::new(
         pile,
-        key.clone(),
+        triblespace_net::identity::endpoint_identity(&key),
+        key.verifying_key(),
         PeerConfig {
             // This is the daemon others contact first.
             daemon: None,
@@ -1095,12 +1096,12 @@ fn run_health(
                     _ => continue,
                 };
                 let collection = find!(c: CollectionHandle, pattern!(&facts, [{ condition @ attrs::collection: ?c }])).next();
-                let remote = find!(key: ed25519_dalek::VerifyingKey, pattern!(&facts, [{ condition @ attrs::peer: ?key }])).next();
+                let remote = find!(peer: triblespace_core::capability::keyed::Principal, pattern!(&facts, [{ condition @ attrs::peer: ?peer }])).next();
                 let collection = collection
                     .map(|c| format!(" {}", &hex::encode(c.raw)[..12]))
                     .unwrap_or_default();
                 let remote = remote
-                    .map(|key| format!(" ↔ {}", &hex::encode(key.as_bytes())[..12]))
+                    .map(|peer| format!(" ↔ {}", &hex::encode(peer.raw)[..12]))
                     .unwrap_or_default();
                 println!("  {label}{collection}{remote}: {state}");
             }
@@ -1221,7 +1222,8 @@ mod tests {
         let key = SigningKey::from_bytes(&[0x51; 32]);
         let mut daemon = Peer::new(
             super::open_custody(&daemon_path).unwrap(),
-            key.clone(),
+            triblespace_net::identity::endpoint_identity(&key),
+            key.verifying_key(),
             PeerConfig {
                 daemon: None,
                 provider_publication_budget: Some(0),
@@ -1245,11 +1247,16 @@ mod tests {
             .unwrap();
         daemon.refresh();
 
+        let reader_key = SigningKey::from_bytes(&[0x52; 32]);
         let mut reader = Leech::lazy(
             super::open_pile(&reader_path, None).unwrap(),
-            SigningKey::from_bytes(&[0x52; 32]),
+            triblespace_net::identity::endpoint_identity(&reader_key),
+            reader_key.verifying_key(),
             PeerConfig {
-                daemon: Some(key.verifying_key()),
+                daemon: Some(triblespace_net::host::SyncDaemon {
+                    endpoint: triblespace_net::identity::endpoint_identity(&key).endpoint_id(),
+                    authority: Some(key.verifying_key()),
+                }),
                 provider_publication_budget: Some(0),
                 bind: None,
             },
@@ -1332,7 +1339,8 @@ mod tests {
         let neighbour_key = SigningKey::from_bytes(&[0x61; 32]);
         let mut neighbour = Peer::new(
             super::open_custody(&neighbour_path).unwrap(),
-            neighbour_key.clone(),
+            triblespace_net::identity::endpoint_identity(&neighbour_key),
+            neighbour_key.verifying_key(),
             loopback(),
         )
         .unwrap();
@@ -1382,11 +1390,17 @@ mod tests {
                 |_, _| {},
             ))
             .unwrap();
+        let custody_key = SigningKey::from_bytes(&[0x62; 32]);
         let mut peer = Peer::new(
             custody,
-            SigningKey::from_bytes(&[0x62; 32]),
+            triblespace_net::identity::endpoint_identity(&custody_key),
+            custody_key.verifying_key(),
             PeerConfig {
-                daemon: Some(neighbour_key.verifying_key()),
+                daemon: Some(triblespace_net::host::SyncDaemon {
+                    endpoint: triblespace_net::identity::endpoint_identity(&neighbour_key)
+                        .endpoint_id(),
+                    authority: Some(neighbour_key.verifying_key()),
+                }),
                 ..loopback()
             },
         )
