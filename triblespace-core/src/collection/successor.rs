@@ -193,6 +193,54 @@ fn binding_invokes<R: BlobStoreGet>(
     }
 }
 
+/// The ML-DSA-44 quorum bindings linked from `resource` by `resource_policy`,
+/// each as its definition, threshold and roots. Roots are `None` when the
+/// binding's threshold does not fit its distinct roots, which no reader may
+/// count. The one interpretation both admission and discovery read.
+fn quorum_alternatives<'a>(
+    facts: &'a TribleSet,
+    resource: Id,
+) -> impl Iterator<Item = (CapabilityHandle, u32, Option<BTreeSet<Principal>>)> + 'a {
+    find!(
+        (binding: Id, definition: CapabilityHandle, threshold: u32),
+        pattern!(facts, [
+            { resource @ resource_policy: ?binding },
+            { ?binding @ metadata::tag: KIND_ML_DSA_44_QUORUM,
+                capability_handle: ?definition, admission_invoke_threshold: ?threshold },
+        ])
+    )
+    .map(move |(binding, definition, threshold)| {
+        // Only this interpretation of this binding.
+        let roots: BTreeSet<_> =
+            find!(root: Principal, pattern!(facts, [{ binding @ admission_key_root: ?root }]))
+                .collect();
+        let valid = validate_threshold("invoke", threshold, roots.len()).is_ok();
+        (definition, threshold, valid.then_some(roots))
+    })
+}
+
+/// The root key handles of every ML-DSA-44 quorum binding the descriptor's
+/// collection links, whichever action each binding's definition grants.
+///
+/// Discovery only: a handle here conveys no authority. It names a key a peer
+/// may dial; whether that peer may READ or WRITE is decided afterwards by
+/// [`decide_authenticated_peer`] on the exact collection and action, and only
+/// `Met` permits anything. One root of a 2-of-3 binding is not admitted by
+/// being listed. Empty when the facts have no sole descriptor entity; unlinked
+/// bindings, other kinds and bindings whose threshold does not fit their roots
+/// contribute nothing. The key schemes are not checked here (that needs the
+/// key blobs); admission checks them.
+pub fn ml_dsa_44_quorum_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
+    // Returned to the caller as a transient value; nothing is retained.
+    let Some(resource) = descriptor::sole_descriptor_entity(descriptor) else {
+        return BTreeSet::new();
+    };
+    quorum_alternatives(descriptor, resource)
+        .filter_map(|(_, _, roots)| roots)
+        .flatten()
+        .collect()
+}
+
 fn decide_action<R: BlobStoreGet>(
     blobs: &R,
     collection: CollectionHandle,
@@ -220,21 +268,10 @@ fn decide_action<R: BlobStoreGet>(
         ]))
         .map(|definition| binding_invokes(blobs, definition, action))
     });
-    let alternatives = find!(
-        (binding: Id, definition: CapabilityHandle, threshold: u32),
-        pattern!(&facts, [
-            { resource @ resource_policy: ?binding },
-            { ?binding @ metadata::tag: KIND_ML_DSA_44_QUORUM,
-                capability_handle: ?definition, admission_invoke_threshold: ?threshold },
-        ])
-    );
-    let quorums = alternatives.map(|(binding, definition, threshold)| {
-        let mut roots: BTreeSet<_> =
-            find!(root: Principal, pattern!(&facts, [{ binding @ admission_key_root: ?root }]))
-                .collect();
-        if validate_threshold("invoke", threshold, roots.len()).is_err() {
+    let quorums = quorum_alternatives(&facts, resource).map(|(definition, threshold, roots)| {
+        let Some(mut roots) = roots else {
             return Decision::Unmet;
-        }
+        };
         match binding_invokes(blobs, definition, action) {
             Decision::Met => {}
             other => return other,
