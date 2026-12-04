@@ -506,7 +506,7 @@ impl GrantIndex {
 
     /// Whether this node takes part in R under either of its handles: its
     /// pile authority's, which v5 grants name, or its transport key's,
-    /// which keyed grants and ML-DSA-44 quorum roots name.
+    /// which keyed grants name.
     pub(crate) fn participates_here(
         &self,
         resource: CollectionHandle,
@@ -563,19 +563,21 @@ impl GrantIndex {
 }
 
 impl ResourceGrants {
-    /// An entry with R's roots as its only participants: the roots of every
-    /// quorum binding of any entity of R's descriptor. Open bindings name no
-    /// root.
+    /// An entry with R's v5 roots as its only participants: the Ed25519
+    /// roots of every quorum binding of any entity of R's descriptor. Open
+    /// bindings name no root.
+    ///
+    /// ML-DSA-44 quorum roots are not participants: naming a root in the
+    /// descriptor does not make it take part, so it takes no reserved
+    /// peering slot. Peering still dials such roots through the
+    /// descriptor-root candidate tier (`peering::candidate_order`), and a
+    /// root that a keyed grant names takes part through that grant.
     fn rooted(descriptor: &TribleSet) -> Self {
         let mut grants = Self::default();
         for policy in resource_grant_policies(descriptor) {
             for root in policy.roots().unwrap_or_default() {
                 grants.participants.insert(&PatchEntry::new(&crate::peer_keys::ed25519_handle(root)));
             }
-        }
-        // ML-DSA-44 quorum roots are key handles already (discovery only).
-        for root in ml_dsa_44_quorum_roots(descriptor) {
-            grants.participants.insert(&PatchEntry::new(&root.raw));
         }
         grants
     }
