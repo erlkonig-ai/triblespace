@@ -862,15 +862,16 @@ fn a_host_with_no_routes_finds_a_provider_through_the_root_its_pile_names() {
 }
 
 /// Two hosts of two collections, A and B: `mirror` holds record `m` of each
-/// and `peer` record `p` of each. Both are READ roots of both; `peer` is a
-/// WRITE root of the collections `writes` says (A, B), `mirror` of none.
+/// and `peer` record `p` of each. READ is explicitly Open; the mirror is the
+/// only ML-DSA-44 READ root, so `peer` finds it to ask, and the mirror's
+/// records name `peer` for neither collection. `peer` is a WRITE root of the
+/// collections `writes` says (A, B), which names it there.
 ///
-/// `peer` selects first, so it asks the mirror, which has not selected yet
-/// and refuses. Once the mirror selects, it invites `peer` back. Both flags
-/// are set both ways, a bidirectional session; but only `peer` asked. Returns,
-/// after the hosts settled, per collection: whether `peer` holds `m` (its
-/// pull), whether the mirror's record bag holds `p` (the push), and both
-/// sides' peering health.
+/// Both select from the start. `peer` asks the mirror; the mirror admits it
+/// by Open READ and serves it, but its selector does not choose `peer` where
+/// its records do not name it. Returns, after the hosts settled, per
+/// collection: whether `peer` holds `m` (its pull), whether the mirror's
+/// record bag holds `p` (the push), and both sides' peering health.
 fn push_and_pull(
     seed: u64,
     keys: (u8, u8),
@@ -891,10 +892,10 @@ fn push_and_pull(
         // The v5 policy admits nobody's records but the mirror's, so the
         // admitted views say nothing here: the record bags do.
         let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(mirror_key.verifying_key()),
+            AdmissionPolicy::Open,
             AdmissionPolicy::direct(mirror_key.verifying_key()),
         );
-        let readers = [&mirror_key, &peer_key];
+        let readers = [&mirror_key];
         let mut mirror_pile = Pile::new(mirror_key.clone(), policy.clone(), &readers, &[]);
         let mut peer_pile = Pile::new(peer_key.clone(), policy.clone(), &readers, &[]);
         let mut collections = Vec::new();
@@ -910,46 +911,21 @@ fn push_and_pull(
             let m = commit(&mut mirror_pile.store, &mirror_key, collection, b"the mirror's");
             let p = commit(&mut peer_pile.store, &peer_key, collection, b"the peer's");
             records.push((m, p));
-            write_sync_selection(
-                &mut peer_pile.store,
-                peer_pile.config,
-                &peer_pile.key,
-                collection,
-                true,
-            )
-            .unwrap();
+            for pile in [&mut mirror_pile, &mut peer_pile] {
+                write_sync_selection(&mut pile.store, pile.config, &pile.key, collection, true)
+                    .unwrap();
+            }
         }
         let (mirror_id, peer_id) = (
             triblespace_net::transport::sim::peer_id(&mirror_key),
             triblespace_net::transport::sim::peer_id(&peer_key),
         );
-        let mirror_config = mirror_pile.config;
         let mut mirror = bring_up(&net, &mirror_key, mirror_pile.store);
         let mut peer = bring_up(&net, &peer_key, peer_pile.store);
         for &collection in &collections {
             mirror.activate_collection(collection);
             peer.activate_collection(collection);
         }
-        // The peer asks; the mirror, not selecting, refuses.
-        advance(&clock, &mut [&mut mirror, &mut peer], 5).await;
-        for &collection in &collections {
-            assert!(
-                peerings(&mirror)
-                    .iter()
-                    .any(|p| p.collection == collection && p.peer == peer_id && p.refused_by_me),
-                "{:?}",
-                peerings(&mirror)
-            );
-            write_sync_selection(
-                &mut *mirror.store(),
-                mirror_config,
-                &mirror_key,
-                collection,
-                true,
-            )
-            .unwrap();
-        }
-        mirror.refresh();
         advance(&clock, &mut [&mut mirror, &mut peer], 60).await;
         let find = |peer: &Peer<MemoryRepo>, other, collection| {
             peerings(peer)
@@ -972,8 +948,9 @@ fn push_and_pull(
 
 /// Controls 1 and 2 of the push WRITE gate: a read-only mirror answers the
 /// pull of the peer that asked it, and the asker's push back on the same
-/// bidirectional session is declined. The mirror's record bag, not only its
-/// admitted view, stays without the peer's record.
+/// session, its send flag set, is declined: the mirror admits the peer by
+/// Open READ, and its selector never chose it. The mirror's record bag, not
+/// only its admitted view, stays without the peer's record.
 #[test]
 fn a_read_only_peer_pulls_but_its_push_is_declined() {
     for (pulled, pushed, at_peer, at_mirror) in push_and_pull(0x9EE7_2001, (111, 112), (false, false)) {
@@ -983,7 +960,10 @@ fn a_read_only_peer_pulls_but_its_push_is_declined() {
             "the read-only peer's push reached the mirror's bag: {at_peer:?} {at_mirror:?}"
         );
         assert!(at_peer.peered && at_peer.receives && !at_peer.sends, "{at_peer:?}");
-        assert!(at_mirror.peered && at_mirror.sends && !at_mirror.receives, "{at_mirror:?}");
+        assert!(
+            at_mirror.peered && !at_mirror.solicited && at_mirror.sends && !at_mirror.receives,
+            "{at_mirror:?}"
+        );
     }
 }
 

@@ -479,15 +479,32 @@ fn a_requested_read_only_mirror_supplies_third_party_history_one_way() {
         let collection = handles[0];
         let [mut mirror_store, peer_store] = stores;
         let authored = commit(&mut mirror_store, &author, collection, 1);
+        // The peer holds a record of its own: a records tree it has not
+        // published is unknown, not empty, and joins no exchange. Its own
+        // record is the peer's, which C's WRITE does not admit, and the
+        // mirror never chose the peer: it stays out of the mirror's bag.
+        let mut peer_store = peer_store;
+        let own = commit(&mut peer_store, &peer_key, collection, 2);
         let (harness, taps) = net.tap(&mirror_key);
         let mut mirror = host(harness, &mirror_key, mirror_store);
         let mut peer = host(net.join(&peer_key), &peer_key, peer_store);
         mirror.activate_collection(collection);
         peer.activate_collection(collection);
-        until(&clock, 240, || {
-            records(&mut peer, collection) == 1 && holds(&mut peer, &[authored])
-        })
-        .await;
+        let mut arrived = false;
+        for _ in 0..2400 {
+            // The record, not its data: the peer does not replicate C in full.
+            if records(&mut peer, collection) == 2 {
+                arrived = true;
+                break;
+            }
+            SimNet::step(&clock, Duration::from_millis(100)).await;
+        }
+        assert!(
+            arrived,
+            "the author's record did not reach the peer: peer {:?} mirror {:?}",
+            peer.health().peerings,
+            mirror.health().peerings
+        );
         peer.refresh();
         let snapshot = peer.snapshot().unwrap();
         let admitted = Collection::<SimpleArchive>::open(&snapshot, collection)
@@ -522,5 +539,7 @@ fn a_requested_read_only_mirror_supplies_third_party_history_one_way() {
         );
         let (roots, cells, _, _) = walk_counts(&taps, 0, peer_id);
         assert_eq!((roots, cells), (0, 0), "no cached RIBLT on the one-way path");
+        assert_eq!(records(&mut mirror, collection), 1);
+        assert!(!holds(&mut mirror, &[own]), "the peer's data is not pushed either");
     });
 }

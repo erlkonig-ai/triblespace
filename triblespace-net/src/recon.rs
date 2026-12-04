@@ -87,8 +87,9 @@ pub struct Flags {
     pub send: bool,
     /// The side replicates the collection in full.
     pub full: bool,
-    /// The side accepts the collection from its peer: it asked that peer for
-    /// it itself, or the peer may WRITE it there. It is the receiver's
+    /// The side accepts the collection from its peer: its selector chose
+    /// that peer as a source of it (asked, invited, or upgraded the peer's
+    /// peering), or the peer may WRITE it there. It is the receiver's
     /// statement about its own acceptance, which only the receiver can
     /// evaluate, and it grants nothing: a side sends only where its own send
     /// flag (its peer's READ) and its peer's receive flag are both set. The
