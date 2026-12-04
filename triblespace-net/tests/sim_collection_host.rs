@@ -1111,6 +1111,19 @@ fn demand_shallow_full_preserve_exact_wants_and_only_hydrate_selected_roots_with
                 metadata,
             ));
             server_store.insert(record).unwrap();
+            // The same collection's admitted writer: only its record's
+            // payload is a Shallow root. The inert writer's record names its
+            // descriptor and nothing else.
+            let admitted_data = server_store
+                .put::<UnknownBlob, _>(Bytes::from_source(b"admitted payload".to_vec()))
+                .unwrap();
+            let admitted_record = CollectionRecord::Commit(CollectionCommit::sign(
+                &policy_key,
+                collection.handle(),
+                Inline::new(admitted_data.raw),
+                metadata,
+            ));
+            server_store.insert(admitted_record).unwrap();
             let unrelated_data = server_store
                 .put::<UnknownBlob, _>(Bytes::from_source(b"unselected payload".to_vec()))
                 .unwrap();
@@ -1138,6 +1151,7 @@ fn demand_shallow_full_preserve_exact_wants_and_only_hydrate_selected_roots_with
                 reader_store.put::<UnknownBlob, _>(bytes).unwrap();
             }
             reader_store.insert(record).unwrap();
+            reader_store.insert(admitted_record).unwrap();
             reader_store.insert(unrelated_record).unwrap();
             reader_store
                 .insert_proof(proof(
@@ -1176,8 +1190,14 @@ fn demand_shallow_full_preserve_exact_wants_and_only_hydrate_selected_roots_with
                 assert_eq!(stats.replication.candidates, 0);
                 let complete = match mode {
                     ReplicationMode::Demand => stats.pending == 0,
+                    // The reader holds C's descriptor but not the policy
+                    // definitions it names: a tick fetches those, and only
+                    // the next one, with admission decided, names the
+                    // admitted payload. So no pending root is not yet done.
                     ReplicationMode::Shallow | ReplicationMode::Full => {
-                        stats.pending == 0 && stats.replication.pending == 0
+                        stats.pending == 0
+                            && stats.replication.pending == 0
+                            && reader.try_local(admitted_data.raw).is_some()
                     }
                 };
                 if complete {
@@ -1195,12 +1215,17 @@ fn demand_shallow_full_preserve_exact_wants_and_only_hydrate_selected_roots_with
                 "Full does not widen a plain Blob(H) WANT"
             );
             assert_eq!(
-                reader.try_local(data.raw).is_some(),
-                mode != ReplicationMode::Demand
+                reader.try_local(admitted_data.raw).is_some(),
+                mode != ReplicationMode::Demand,
+                "Shallow and Full hydrate the admitted record's payload"
             );
             assert_eq!(
                 reader.try_local(metadata.raw).is_some(),
                 mode != ReplicationMode::Demand
+            );
+            assert!(
+                reader.try_local(data.raw).is_none(),
+                "no mode fetches the payload of a record no proof admits"
             );
             assert!(reader.try_local(child.raw).is_none());
             assert!(reader.try_local(leaf.raw).is_none());
@@ -1210,7 +1235,7 @@ fn demand_shallow_full_preserve_exact_wants_and_only_hydrate_selected_roots_with
                 "a grant and unrelated records do not select their collection"
             );
             let snapshot = reader.snapshot().unwrap();
-            assert_eq!(snapshot.records().unwrap().count(), 2);
+            assert_eq!(snapshot.records().unwrap().count(), 3);
             assert_eq!(snapshot.proofs().unwrap().count(), 1);
             assert_eq!(
                 snapshot

@@ -1619,9 +1619,11 @@ mod tests {
 
     /// The capability definitions a descriptor's policies name are read by
     /// admission too: with the descriptor resident and its definitions not,
-    /// the definitions are roots and the record's own blobs are not yet.
+    /// the blobs the coverage index waits on are roots, all from the
+    /// descriptor's closure, and the record's own blobs are not yet.
     #[tokio::test]
     async fn the_policy_definitions_admission_reads_are_roots_before_the_records_blobs() {
+        use triblespace_core::collection::CoverageRead;
         let owner = SigningKey::from_bytes(&[36; 32]);
         let mut origin = MemoryRepo::default();
         let collection = governed(&mut origin, "undefined", &owner);
@@ -1630,46 +1632,39 @@ mod tests {
             .unwrap()
             .get::<Bytes, UnknownBlob>(collection.transmute())
             .unwrap();
-        // The closure also carries the name, which admission does not read;
-        // it travels with the descriptor here so only definitions are absent.
-        let facts: triblespace_core::trible::TribleSet =
-            origin.snapshot().unwrap().get(collection).unwrap();
-        let name = triblespace_core::collection::descriptor::name(&facts)
-            .unwrap()
-            .map(|name| name.raw);
-        let definitions: BTreeSet<RawHash> = origin
+        let closure: BTreeSet<RawHash> = origin
             .snapshot()
             .unwrap()
             .blobs()
             .map(|info| info.unwrap().handle.raw)
-            .filter(|handle| *handle != collection.raw && Some(*handle) != name)
             .collect();
-        assert!(
-            !definitions.is_empty(),
-            "a governed descriptor names definitions"
-        );
         let (data, metadata) = ([49; 32], [50; 32]);
         let mut store = MemoryRepo::default();
         store.put::<UnknownBlob, _>(descriptor).unwrap();
-        if let Some(name) = name {
-            let bytes: Bytes = origin
-                .snapshot()
-                .unwrap()
-                .get::<Bytes, UnknownBlob>(Inline::new(name))
-                .unwrap();
-            store.put::<UnknownBlob, _>(bytes).unwrap();
-        }
         store
             .insert(signed_commit(&owner, collection, data, metadata))
             .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let awaited: BTreeSet<RawHash> = snapshot
+            .index(&BTreeSet::from([collection]))
+            .unwrap()
+            .awaited_lineage_in(collection)
+            .into_iter()
+            .map(|handle| handle.raw)
+            .collect();
+        assert!(!awaited.is_empty(), "admission waits on a definition");
+        assert!(
+            awaited.is_subset(&closure) && !awaited.contains(&collection.raw),
+            "what admission waits on is a definition the descriptor carries",
+        );
         let hydration = Hydration::new()
-            .advance(&store.snapshot().unwrap(), &[collection])
+            .advance(&snapshot, &[collection])
             .await
             .unwrap();
-        let mut expected = definitions.clone();
+        let mut expected = awaited.clone();
         expected.insert(collection.raw);
         assert_eq!(hydration.roots, expected);
-        assert_eq!(hydration.missing, definitions);
+        assert_eq!(hydration.missing, awaited);
 
         copy_blobs(&mut origin, &mut store);
         let hydration = hydration
