@@ -418,6 +418,15 @@ fn peer_config(daemon: Option<EndpointId>) -> PeerConfig {
     }
 }
 
+/// [`peer_config`] for a peer that publishes no DHT provider records, so no
+/// other node's lookup can make it a candidate.
+fn unpublished_peer_config(daemon: Option<EndpointId>) -> PeerConfig {
+    PeerConfig {
+        provider_publication_budget: Some(0),
+        ..peer_config(daemon)
+    }
+}
+
 /// A whole peer on loopback: its host runs over the `/38` adapter, its pile is
 /// configured under `config`, and it first dials `daemon`, whose address it
 /// is told.
@@ -427,6 +436,17 @@ async fn peer(
     store: MemoryRepo,
     daemon: Option<&Endpoint>,
 ) -> (Peer<MemoryRepo>, Endpoint) {
+    peer_with(identity, config, store, daemon, peer_config).await
+}
+
+/// [`peer`] with its host configured by `host_config`, given the daemon.
+async fn peer_with(
+    identity: [u8; 32],
+    config: &SigningKey,
+    store: MemoryRepo,
+    daemon: Option<&Endpoint>,
+    host_config: fn(Option<EndpointId>) -> PeerConfig,
+) -> (Peer<MemoryRepo>, Endpoint) {
     let endpoint = loopback(ml(identity)).await;
     let harness = bind_with_endpoint(endpoint.clone()).await;
     if let Some(daemon) = daemon {
@@ -435,7 +455,7 @@ async fn peer(
     let (sender, receiver, wiring) = host::wire(endpoint.id(), config.verifying_key());
     tokio::spawn(host::run_host(
         harness,
-        peer_config(daemon.map(Endpoint::id)),
+        host_config(daemon.map(Endpoint::id)),
         wiring,
     ));
     (Peer::with_wiring(store, sender, receiver), endpoint)
@@ -488,6 +508,14 @@ async fn arrives(
 /// whom nothing grants, is admitted to READ it by that Open policy alone;
 /// a restricted collection with the same server and reader is refused to
 /// the same reader.
+///
+/// The reader publishes no DHT provider records. A provider is a candidate
+/// of the server's selector, and a peer the selector chooses is a source it
+/// pulls from: had the server found the reader through the DHT and asked it,
+/// the reader's COMMIT would land in the server's record bag by that
+/// solicited pull, which is allowed, and the count below would no longer
+/// test the push. Without publication the server has no way to name the
+/// reader; the only peering between them is the reader's own request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_not() {
     init_tracing();
@@ -516,8 +544,14 @@ async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_no
     let [server_store, reader_store] = stores;
 
     let (mut server, server_ep) = peer(server_id, &server_ed, server_store, None).await;
-    let (mut reader, _reader_ep) =
-        peer(reader_id, &reader_ed, reader_store, Some(&server_ep)).await;
+    let (mut reader, _reader_ep) = peer_with(
+        reader_id,
+        &reader_ed,
+        reader_store,
+        Some(&server_ep),
+        unpublished_peer_config,
+    )
+    .await;
     for c in [open, closed] {
         server.activate_collection(c);
         reader.activate_collection(c);
@@ -548,12 +582,31 @@ async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_no
         .unwrap()
         .map(Result::unwrap)
         .filter(|record| record.collection() == open)
-        .count();
+        .collect::<Vec<_>>();
     let admitted = Collection::<SimpleArchive>::open(&snapshot, open)
         .unwrap()
         .admitted(&snapshot)
         .unwrap();
-    assert_eq!(in_bag, 1, "the reader's push is declined before storage");
+    let with_reader = server
+        .health()
+        .peerings
+        .iter()
+        .filter(|p| p.collection == open && p.peer == core_handle(reader_id))
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        with_reader
+            .iter()
+            .all(|peering| !peering.asked && !peering.solicited),
+        "the server never chose the reader as a source: {with_reader:#?}"
+    );
+    assert_eq!(
+        in_bag.len(),
+        1,
+        "the reader's push is declined before storage; the server holds \
+         {in_bag:#?}\nand its peerings of the open collection with the reader \
+         are {with_reader:#?}"
+    );
     assert!(admitted.contains(Inline::new([0xA1; 32])));
     assert!(
         !admitted.contains(Inline::new([0xA3; 32])),
