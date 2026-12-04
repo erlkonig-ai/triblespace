@@ -49,6 +49,7 @@ use crate::blob::Blob;
 use crate::blob::BlobEncoding;
 use crate::blob::IntoBlob;
 use crate::blob::TryFromBlob;
+use crate::capability::keyed::KEYED_CAPABILITY_PROOF_MAGIC;
 use crate::capability::{
     CapabilityProof, CapabilityProofId, CAPABILITY_PROOF_EDGE_LEN, CAPABILITY_PROOF_HEADER_LEN,
     CAPABILITY_PROOF_MAGIC, MAX_CAPABILITY_PROOF_STEPS,
@@ -3051,6 +3052,8 @@ pub struct PileFile {
     /// keeps whatever resident blob they may name. Explicit keyed readers
     /// inspect their kinds from these same offsets in an immutable snapshot.
     opaque_frames: Arc<Vec<(usize, usize)>>,
+    /// Number of distinct v6 AUTH frames in this append-only lineage.
+    keyed_proof_frames: usize,
     /// Byte ranges `(offset, len)` of every retired capability-proof frame in
     /// the applied prefix, in file order. Inert to replay, but capability
     /// records, so a retained rewrite copies them exactly too. Shared with
@@ -3102,6 +3105,7 @@ pub struct PileFileSnapshot {
     covered_len: usize,
     opaque_records: usize,
     opaque_frames: Arc<Vec<(usize, usize)>>,
+    keyed_proof_frames: usize,
     /// Physical occurrences keyed by `hash || offset_be`.
     ///
     /// Projecting this relation at its 32-byte segment boundary is the
@@ -3142,6 +3146,7 @@ impl PileFileSnapshot {
         covered_len: usize,
         opaque_records: usize,
         opaque_frames: Arc<Vec<(usize, usize)>>,
+        keyed_proof_frames: usize,
         blobs: PileBlobIndex,
         collection_records: CollectionRecordIndex,
         legacy_collection_headers: LegacyCollectionHeaderIndex,
@@ -3156,6 +3161,7 @@ impl PileFileSnapshot {
             covered_len,
             opaque_records,
             opaque_frames,
+            keyed_proof_frames,
             blobs,
             collection_records,
             legacy_collection_headers,
@@ -3499,7 +3505,9 @@ impl super::StoreSnapshot for PileFileSnapshot {
         {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
         }
-        if previous.capability_proofs != self.capability_proofs {
+        if previous.capability_proofs != self.capability_proofs
+            || self.keyed_proofs_changed_since(previous)
+        {
             changes = changes.union(super::StoreChanges::CAPABILITY_PROOFS);
         }
         if previous.wants != self.wants {
@@ -3543,13 +3551,20 @@ impl super::StoreSnapshot for PileFileSnapshot {
             changes = changes.union(super::StoreChanges::BLOBS);
         }
         if dependencies.capability_proofs
-            && !self
-                .capability_proofs
-                .shares_root(&previous.capability_proofs)
+            && (!self.capability_proofs.shares_root(&previous.capability_proofs)
+                || self.keyed_proofs_changed_since(previous))
         {
             changes = changes.union(super::StoreChanges::CAPABILITY_PROOFS);
         }
         changes
+    }
+}
+
+impl PileFileSnapshot {
+    fn keyed_proofs_changed_since(&self, previous: &Self) -> bool {
+        self.keyed_proof_frames != previous.keyed_proof_frames
+            || (self.keyed_proof_frames != 0
+                && !Arc::ptr_eq(&self.record_origin, &previous.record_origin))
     }
 }
 
@@ -4054,6 +4069,7 @@ impl PileFile {
             retired_equations: CollectionOccurrenceIndex::new(),
             opaque_records: 0,
             opaque_frames: Arc::new(Vec::new()),
+            keyed_proof_frames: 0,
             retired_proof_frames: Arc::new(Vec::new()),
             exact_frame_digests: PATCH::<32, IdentitySchema>::new(),
             wants: PATCH::<WANT_REQUEST_BYTES_LEN, IdentitySchema>::new(),
@@ -4145,6 +4161,7 @@ impl PileFile {
             self.applied_length,
             self.opaque_records,
             self.opaque_frames.clone(),
+            self.keyed_proof_frames,
             self.blobs.clone(),
             self.collection_records.clone(),
             self.legacy_collection_headers.clone(),
@@ -4352,15 +4369,20 @@ impl PileFile {
                 Applied::RetiredCollectionEquation
             }
             PileRecordContent::RetiredCollectionDeriveV4 => Applied::RetiredCollectionDeriveV4,
-            PileRecordContent::Opaque { .. } => {
+            PileRecordContent::Opaque { kind } => {
                 self.opaque_records = self
                     .opaque_records
                     .checked_add(1)
                     .expect("opaque pile-record count overflow");
                 let frame_len = next_applied_length - start_offset;
                 Arc::make_mut(&mut self.opaque_frames).push((start_offset, frame_len));
-                self.exact_frame_digests
-                    .insert(&Entry::new(blake3::hash(&slice[..frame_len]).as_bytes()));
+                let digest = blake3::hash(&slice[..frame_len]);
+                if matches!(kind, OpaqueKind::Described(KEYED_CAPABILITY_PROOF_MAGIC))
+                    && self.exact_frame_digests.get(digest.as_bytes()).is_none()
+                {
+                    self.keyed_proof_frames += 1;
+                }
+                self.exact_frame_digests.insert(&Entry::new(digest.as_bytes()));
                 Applied::Opaque
             }
         };

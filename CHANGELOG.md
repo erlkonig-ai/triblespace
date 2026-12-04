@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Keyed AUTH reads and inserts pass through the Core store wrappers used by
+  sync. Pile and MemoryRepo snapshots report new keyed proofs as capability
+  changes, including when all proof dependencies were already present.
+
 - An explicit Pile writer can store native keyed COMMIT and AUTH frames.
   Reopened snapshots recover exact-collection claims and exact-resource
   evidence for ML-DSA-44 WRITE admission.

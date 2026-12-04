@@ -8,7 +8,8 @@ use crate::blob::encodings::UnknownBlob;
 use crate::blob::BlobEncoding;
 use crate::blob::IntoBlob;
 use crate::blob::{MemoryBlobStore, MemoryBlobStoreSnapshot, TryFromBlob};
-use crate::capability::{CapabilityProof, CapabilityProofId};
+use crate::capability::keyed::{KeyedCapabilityProof, KeyedProofError};
+use crate::capability::{CapabilityProof, CapabilityProofId, CapabilityResource};
 use crate::collection::store::selectors_match_record;
 use crate::collection::{
     CollectionRead, CollectionRecord, CollectionRecordFingerprint, CollectionRecordSelector,
@@ -17,7 +18,7 @@ use crate::collection::{
 use crate::inline::INLINE_LEN;
 use crate::patch::{Entry, IdentitySchema, XorSip128, PATCH};
 use crate::prelude::*;
-use crate::repo::proof::{CapabilityProofRead, CapabilityProofStore};
+use crate::repo::proof::{CapabilityProofRead, CapabilityProofStore, KeyedProofRead, KeyedProofStore};
 use crate::repo::{
     BlobInfo, BlobMetadata, BlobStoreGet, BlobStoreList, BlobStoreMeta, SnapshotSource,
     StoreChanges, StoreSnapshot, WantRead, WantRequest, WantStore,
@@ -28,6 +29,7 @@ use crate::inline::InlineEncoding;
 
 type CollectionRecordIndex = PATCH<INLINE_LEN, IdentitySchema, CollectionRecord, XorSip128>;
 type CapabilityProofIndex = PATCH<INLINE_LEN, IdentitySchema, CapabilityProof, XorSip128>;
+type KeyedProofIndex = PATCH<INLINE_LEN, IdentitySchema, KeyedCapabilityProof, XorSip128>;
 
 /// Simple in-memory implementation of the repository storage traits.
 ///
@@ -56,6 +58,7 @@ pub struct MemoryStore {
     collection_records: CollectionRecordIndex,
     /// Canonical complete capability proofs keyed by exact-body content id.
     capability_proofs: CapabilityProofIndex,
+    keyed_proofs: KeyedProofIndex,
 }
 
 /// One O(1)-clone immutable observation of a [`MemoryStore`].
@@ -68,6 +71,7 @@ pub struct MemoryStoreSnapshot {
     blobs: MemoryBlobStoreSnapshot,
     collection_records: CollectionRecordIndex,
     capability_proofs: CapabilityProofIndex,
+    keyed_proofs: KeyedProofIndex,
     wants: HashSet<WantRequest>,
 }
 
@@ -84,7 +88,9 @@ impl StoreSnapshot for MemoryStoreSnapshot {
         if previous.collection_records != self.collection_records {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
-        if previous.capability_proofs != self.capability_proofs {
+        if previous.capability_proofs != self.capability_proofs
+            || previous.keyed_proofs != self.keyed_proofs
+        {
             changes = changes.union(StoreChanges::CAPABILITY_PROOFS);
         }
         if previous.wants != self.wants {
@@ -103,6 +109,7 @@ impl SnapshotSource for MemoryStore {
             blobs: self.blobs.snapshot()?,
             collection_records: self.collection_records.clone(),
             capability_proofs: self.capability_proofs.clone(),
+            keyed_proofs: self.keyed_proofs.clone(),
             wants: self.wants.clone(),
         })
     }
@@ -245,6 +252,73 @@ impl CapabilityProofStore for MemoryStore {
         }
         self.capability_proofs
             .insert(&Entry::with_value(&id.raw, proof));
+        Ok(())
+    }
+}
+
+/// A keyed proof could not be retained by the in-memory store.
+#[derive(Debug)]
+pub enum MemoryKeyedProofInsertError {
+    Invalid(KeyedProofError),
+    IdCollision(CapabilityProofId),
+}
+
+impl fmt::Display for MemoryKeyedProofInsertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(f, "verify keyed AUTH: {error}"),
+            Self::IdCollision(id) => write!(f, "keyed AUTH content ID {id:?} names different proofs"),
+        }
+    }
+}
+
+impl Error for MemoryKeyedProofInsertError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Invalid(error) => Some(error),
+            Self::IdCollision(_) => None,
+        }
+    }
+}
+
+impl KeyedProofRead for MemoryStoreSnapshot {
+    type KeyedProofsError = Infallible;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        Ok(self
+            .keyed_proofs
+            .iter_entries_ordered()
+            .map(|(_, proof)| proof)
+            .filter(|proof| proof.resource() == resource)
+            .cloned()
+            .collect())
+    }
+}
+
+impl KeyedProofStore for MemoryStore {
+    type KeyedInsertError = MemoryKeyedProofInsertError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
+        let blobs = self.blobs.snapshot().expect("memory snapshot is infallible");
+        proof
+            .verify_signatures(&blobs)
+            .map_err(MemoryKeyedProofInsertError::Invalid)?;
+        let id = proof.id();
+        if let Some(existing) = self.keyed_proofs.get(&id.raw) {
+            return if existing == proof {
+                Ok(())
+            } else {
+                Err(MemoryKeyedProofInsertError::IdCollision(id))
+            };
+        }
+        self.keyed_proofs
+            .insert(&Entry::with_value(&id.raw, proof.clone()));
         Ok(())
     }
 }

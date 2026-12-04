@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex};
 use crate::blob::encodings::UnknownBlob;
 use crate::patch::{IdentitySchema, PATCH};
 use crate::blob::{BlobEncoding, IntoBlob, TryFromBlob};
-use crate::capability::{CapabilityProof, CapabilityProofId};
+use crate::capability::keyed::KeyedCapabilityProof;
+use crate::capability::{CapabilityProof, CapabilityProofId, CapabilityResource};
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
 use crate::repo::async_store::AsyncBlobStoreAcquire;
 use crate::repo::{
     BlobInfo, BlobMetadata, BlobStoreGet, BlobStoreList, BlobStoreMeta, BlobStorePut,
-    CapabilityProofRead, CapabilityProofStore, SnapshotSource, StoreChanges, StoreDependencies,
-    StoreSnapshot, WantRead,
+    CapabilityProofRead, CapabilityProofStore, KeyedProofRead, KeyedProofStore, SnapshotSource,
+    StoreChanges, StoreDependencies, StoreSnapshot, WantRead,
 };
 
 use super::coverage::CoverageIndex;
@@ -131,6 +132,17 @@ impl<S: CapabilityProofStore> CapabilityProofStore for ObservedStore<S> {
 
     fn insert_proof(&mut self, proof: CapabilityProof) -> Result<(), Self::InsertError> {
         self.inner.insert_proof(proof)
+    }
+}
+
+impl<S: KeyedProofStore> KeyedProofStore for ObservedStore<S> {
+    type KeyedInsertError = S::KeyedInsertError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
+        self.inner.insert_keyed_proof(proof)
     }
 }
 
@@ -396,6 +408,21 @@ impl<R: CapabilityProofRead> CapabilityProofRead for ObservedStore<R> {
             .expect("store dependency tracker is not poisoned")
             .capability_proofs = true;
         self.inner.proof(id)
+    }
+}
+
+impl<R: KeyedProofRead> KeyedProofRead for ObservedStore<R> {
+    type KeyedProofsError = R::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.tracker
+            .lock()
+            .expect("store dependency tracker is not poisoned")
+            .capability_proofs = true;
+        self.inner.keyed_proofs(resource)
     }
 }
 

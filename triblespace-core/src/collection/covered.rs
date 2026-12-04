@@ -34,16 +34,17 @@ use ed25519_dalek::VerifyingKey;
 
 use crate::blob::encodings::UnknownBlob;
 use crate::blob::{BlobEncoding, IntoBlob, TryFromBlob};
-use crate::capability::{CapabilityProof, CapabilityProofId};
+use crate::capability::keyed::KeyedCapabilityProof;
+use crate::capability::{CapabilityProof, CapabilityProofId, CapabilityResource};
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
 use crate::patch::{IdentitySchema, PATCH};
 use crate::repo::async_store::AsyncBlobStoreAcquire;
 use crate::repo::{
     BlobChildren, BlobInfo, BlobMetadata, BlobStoreGet, BlobStoreKeep, BlobStoreList,
-    BlobStoreMeta, BlobStorePut, CapabilityProofRead, CapabilityProofStore, PinSnapshot,
-    PinSnapshotSource, SnapshotSource, SnapshotStep, StorageClose, StorageFlush, StoreChanges,
-    StoreDependencies, StoreSnapshot, WantRead, WantRequest, WantStore,
+    BlobStoreMeta, BlobStorePut, CapabilityProofRead, CapabilityProofStore, KeyedProofRead,
+    KeyedProofStore, PinSnapshot, PinSnapshotSource, SnapshotSource, SnapshotStep, StorageClose,
+    StorageFlush, StoreChanges, StoreDependencies, StoreSnapshot, WantRead, WantRequest, WantStore,
 };
 
 use super::coverage::{Coverage, CoverageIndex, StoreWriters};
@@ -343,6 +344,17 @@ impl<S: SnapshotSource + CapabilityProofStore> CapabilityProofStore for Covered<
 
     fn insert_proof(&mut self, proof: CapabilityProof) -> Result<(), Self::InsertError> {
         self.inner.insert_proof(proof)
+    }
+}
+
+impl<S: SnapshotSource + KeyedProofStore> KeyedProofStore for Covered<S> {
+    type KeyedInsertError = S::KeyedInsertError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
+        self.inner.insert_keyed_proof(proof)
     }
 }
 
@@ -787,6 +799,17 @@ impl<T: CapabilityProofRead> CapabilityProofRead for CoveredSnapshot<T> {
 
     fn proof(&self, id: CapabilityProofId) -> Result<Option<CapabilityProof>, Self::ProofsError> {
         self.inner.proof(id)
+    }
+}
+
+impl<T: KeyedProofRead> KeyedProofRead for CoveredSnapshot<T> {
+    type KeyedProofsError = T::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.inner.keyed_proofs(resource)
     }
 }
 

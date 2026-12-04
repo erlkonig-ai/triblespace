@@ -15,7 +15,7 @@ use crate::capability::keyed::{
 use crate::capability::CapabilityResource;
 use crate::collection::records::{KEYED_COMMIT_BYTES_LEN, KIND_COLLECTION_KEYED_COMMIT};
 use crate::collection::{Collection, CollectionHandle, KeyedCommit, PreparedCollectionCommit};
-use crate::repo::{BlobStorePut, SnapshotSource};
+use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource};
 use crate::signing::{Signer, SigningFailed, SigningPublicKey, SigningSignature};
 use crate::trible::Fragment;
 use std::collections::BTreeMap;
@@ -186,6 +186,28 @@ fn has_minimal_span(body: &[u8], canonical_len: usize) -> bool {
     envelope_blocks_for_prefixed_payload(FRAME_KIND_OFFSET, canonical_len).is_some_and(|blocks| {
         blocks as usize * ENVELOPE_BLOCK_LEN == FRAME_KIND_OFFSET + body.len()
     })
+}
+
+impl KeyedProofStore for PileFile {
+    type KeyedInsertError = SuccessorWriteError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
+        PileFile::insert_keyed_proof(self, proof)
+    }
+}
+
+impl KeyedProofRead for PileFileSnapshot {
+    type KeyedProofsError = ReadError;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        PileFileSnapshot::keyed_proofs(self, resource)
+    }
 }
 
 #[cfg(test)]
