@@ -83,6 +83,35 @@ and ordinary pile writers continue to use their existing formats. A raw v5
 Ed25519 principal and the v6 handle of its key blob are distinct spellings.
 An older proof has to be retained and verified as signed.
 
+### Successor collection WRITE admission
+
+`collection::successor::quorum_binding` creates a capability binding with
+typed root handles and an invocation threshold. Its kind requires ML-DSA-44
+throughout each counted prefix. Root key blobs and the capability definition
+travel with the binding. Assemble the desired bindings in the fragment passed
+to `collection::descriptor::named_with_policies` and register the descriptor
+through the existing collection registration API. Changing these policy facts
+changes the collection handle.
+
+`collection::successor::decide_write` takes the expected collection, an
+actual keyed COMMIT, a local blob reader and a supplied v6 proof forest. It
+checks the COMMIT once, addresses its original descriptor, and considers
+only bindings whose definition invokes WRITE. Each distinct configured root
+supplies at most one share per binding; a verified writer that is a root has
+its own share. A single satisfied binding admits. An Ed25519 issuer or
+delegate anywhere in a supporting prefix disqualifies that share. The
+algorithm returns the typed missing blob handles when evidence is incomplete.
+Acquiring, retaining and indexing the proof forest and enabling any writer are
+separate storage and deployment operations. Legacy v5 descriptors and their
+signed histories keep their original interpretation.
+
+For peer admission, the transport supplies the handle of its authenticated
+peer to `collection::successor::decide_authenticated_peer`, alongside the
+requested collection, action and proof forest. This checks the subject's
+local key blob and applies the same descriptor and quorum walk used for a
+verified COMMIT. READ and WRITE are decided independently. A verified TLS
+identity alone confers neither action.
+
 ## Invocation and delegation are independent action sets
 
 A capability definition is an immutable SimpleArchive. Its ordinary facts

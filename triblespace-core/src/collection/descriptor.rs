@@ -125,10 +125,19 @@ pub(crate) fn naming<E>(name: &str, policy: CollectionPolicy) -> Fragment
 where
     E: CollectionEncoding,
 {
+    named_with_policies::<E>(name, policy.fragment())
+}
+
+/// Build a named root descriptor from its explicit resource-policy bindings.
+/// Register this entire fragment to retain the bindings' attached blobs.
+pub fn named_with_policies<E>(name: &str, bindings: Fragment) -> Fragment
+where
+    E: CollectionEncoding,
+{
     entity! {
         metadata::tag: KIND_COLLECTION_DESCRIPTOR,
         collection_name: name.to_owned(),
-        resource_policy*: policy.fragment(),
+        resource_policy*: bindings,
         collection_representation*: <E as MetaDescribe>::describe(),
     }
 }

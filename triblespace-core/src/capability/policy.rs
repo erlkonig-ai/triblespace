@@ -268,7 +268,7 @@ impl AdmissionPolicy {
     }
 }
 
-fn validate_threshold(
+pub(crate) fn validate_threshold(
     field: &'static str,
     threshold: u32,
     roots: usize,

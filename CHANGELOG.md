@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Successor collection descriptors can require independent ML-DSA-44 WRITE
+  shares. Offline admission checks the COMMIT signature and each supporting
+  AUTH prefix, and identifies missing evidence for later acquisition.
+
 - Core can verify an offline AUTH path with Ed25519 or ML-DSA-44 key and
   signature blobs against an exact resource, policy root, subject and action.
   The new proof grammar leaves existing Ed25519 AUTH and pile writers intact.

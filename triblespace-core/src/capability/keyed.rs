@@ -49,6 +49,8 @@ pub enum KeyedProofError {
     UnavailableKey(Principal),
     KeyHandleMismatch(Principal),
     MalformedKey(Principal),
+    WrongScheme(Principal),
+    InvalidDefinition(CapabilityHandle),
     UnavailableSignature(SignatureHandle),
     SignatureHandleMismatch(SignatureHandle),
     Signature {
@@ -73,6 +75,8 @@ impl fmt::Display for KeyedProofError {
             Self::UnavailableKey(k) => write!(f, "keyed AUTH key {k:?} unavailable"),
             Self::KeyHandleMismatch(k) => write!(f, "key blob does not match AUTH handle {k:?}"),
             Self::MalformedKey(k) => write!(f, "keyed AUTH key {k:?} malformed"),
+            Self::WrongScheme(k) => write!(f, "keyed AUTH key {k:?} has the wrong policy scheme"),
+            Self::InvalidDefinition(h) => write!(f, "keyed AUTH definition {h:?} is invalid"),
             Self::UnavailableSignature(h) => write!(f, "keyed AUTH signature {h:?} unavailable"),
             Self::SignatureHandleMismatch(h) => {
                 write!(f, "signature blob does not match AUTH handle {h:?}")
@@ -92,7 +96,10 @@ fn field(bytes: &[u8], index: usize) -> [u8; FIELD] {
         .expect("checked proof layout")
 }
 
-fn key<R: BlobStoreGet>(blobs: &R, handle: Principal) -> Result<PublicKey, KeyedProofError> {
+pub(crate) fn key<R: BlobStoreGet>(
+    blobs: &R,
+    handle: Principal,
+) -> Result<PublicKey, KeyedProofError> {
     let blob: Blob<SigningPublicKey> = blobs
         .get(handle)
         .map_err(|_| KeyedProofError::UnavailableKey(handle))?;
@@ -100,6 +107,21 @@ fn key<R: BlobStoreGet>(blobs: &R, handle: Principal) -> Result<PublicKey, Keyed
         return Err(KeyedProofError::KeyHandleMismatch(handle));
     }
     PublicKey::try_from_blob(blob).map_err(|_| KeyedProofError::MalformedKey(handle))
+}
+
+/// Read a grant or descriptor-bound definition by its signed content address.
+pub(crate) fn checked_definition<R: BlobStoreGet>(
+    blobs: &R,
+    handle: CapabilityHandle,
+    step: usize,
+) -> Result<TribleSet, KeyedProofError> {
+    let blob: Blob<SimpleArchive> = blobs.get(handle).map_err(|_| {
+        KeyedProofError::Capability(CapabilityProofError::UnavailableDefinition { step, handle })
+    })?;
+    if blob.get_handle() != handle {
+        return Err(KeyedProofError::InvalidDefinition(handle));
+    }
+    TribleSet::try_from_blob(blob).map_err(|_| KeyedProofError::InvalidDefinition(handle))
 }
 
 impl KeyedCapabilityProof {
@@ -198,9 +220,13 @@ impl KeyedCapabilityProof {
     fn visit<R: BlobStoreGet>(
         &self,
         blobs: &R,
+        required_scheme: Option<Id>,
         mut stop: impl FnMut(usize, CapabilityHandle, Principal) -> Result<bool, KeyedProofError>,
     ) -> Result<bool, KeyedProofError> {
         let mut issuer = key(blobs, self.root())?;
+        if required_scheme.is_some_and(|s| s.raw() != issuer.scheme()) {
+            return Err(KeyedProofError::WrongScheme(self.root()));
+        }
         for (step, edge) in self.0[HEADER..].chunks_exact(EDGE).enumerate() {
             let delegate = Inline::new(field(edge, 1));
             let signature = Inline::new(field(edge, 2));
@@ -214,6 +240,9 @@ impl KeyedCapabilityProof {
             signing::verify(&issuer, &self.0[..end], &blob.bytes)
                 .map_err(|cause| KeyedProofError::Signature { step, cause })?;
             issuer = key(blobs, delegate)?;
+            if required_scheme.is_some_and(|s| s.raw() != issuer.scheme()) {
+                return Err(KeyedProofError::WrongScheme(delegate));
+            }
             issuer
                 .validate()
                 .map_err(|cause| KeyedProofError::Signature { step, cause })?;
@@ -226,7 +255,7 @@ impl KeyedCapabilityProof {
 
     /// Check every key and signature, independently of capability definitions.
     pub fn verify_signatures<R: BlobStoreGet>(&self, blobs: &R) -> Result<(), KeyedProofError> {
-        self.visit(blobs, |_, _, _| Ok(false)).map(drop)
+        self.visit(blobs, None, |_, _, _| Ok(false)).map(drop)
     }
 
     /// Check one root's supporting prefix. As in v5, a later broken suffix
@@ -237,6 +266,23 @@ impl KeyedCapabilityProof {
         root: Principal,
         subject: Principal,
         request: CapabilityRequest,
+    ) -> Result<(), KeyedProofError> {
+        self.verify_prefix(blobs, root, subject, request, None)
+    }
+
+    pub(crate) fn names_delegate(&self, subject: Principal) -> bool {
+        self.0[HEADER..]
+            .chunks_exact(EDGE)
+            .any(|edge| field(edge, 1) == subject.raw)
+    }
+
+    pub(crate) fn verify_prefix<R: BlobStoreGet>(
+        &self,
+        blobs: &R,
+        root: Principal,
+        subject: Principal,
+        request: CapabilityRequest,
+        required_scheme: Option<Id>,
     ) -> Result<(), KeyedProofError> {
         if self.root() != root {
             return Err(KeyedProofError::WrongRoot);
@@ -251,14 +297,18 @@ impl KeyedCapabilityProof {
         }
         let mut parent = None;
         let mut definitions = BTreeMap::new(); // Only this prefix traversal.
-        if self.visit(blobs, |step, handle, delegate| {
-            let child = definition(blobs, &mut definitions, handle, step)
-                .map_err(KeyedProofError::Capability)?;
+        if self.visit(blobs, required_scheme, |step, handle, delegate| {
+            let child = match definitions.entry(handle) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(checked_definition(blobs, handle, step)?)
+                }
+            };
             if let Some(parent) = &parent {
-                check_child(parent, &child, step).map_err(KeyedProofError::Capability)?;
+                check_child(parent, child, step).map_err(KeyedProofError::Capability)?;
             }
-            let granted = delegate == subject && invokes(&child, request.action());
-            parent = Some(child);
+            let granted = delegate == subject && invokes(child, request.action());
+            parent = Some(child.clone());
             Ok(granted)
         })? {
             Ok(())

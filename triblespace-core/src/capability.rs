@@ -636,16 +636,14 @@ where
 /// a walk that does not meet the threshold is a fact about *now*. The two
 /// unmet forms say which arrival would make it worth asking again.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum QuorumOutcome {
+pub enum QuorumOutcome<Dependency = CapabilityHandle> {
     /// Enough roots' shares reach the subject.
     Met,
-    /// Not met, and every proof this reader holds that names the subject was
-    /// read to its end: only a new proof can change the answer.
+    /// The available evidence does not authorize the request.
     Unmet,
-    /// Not met, and a proof naming the subject as a delegate stopped at a
-    /// capability definition this reader does not hold. Those definitions'
-    /// arrival could change the answer, as could a new proof.
-    Undefined(Vec<CapabilityHandle>),
+    /// Reading these missing inputs could change the answer. Inline-key
+    /// proofs name capability definitions; keyed evidence may need other blobs.
+    Undefined(Vec<Dependency>),
 }
 
 impl QuorumOutcome {
@@ -653,13 +651,19 @@ impl QuorumOutcome {
     /// definition an alternative stopped at could still change the answer.
     /// Each definition is named once, however many alternatives stopped at
     /// it. Alternatives after the first met one are not evaluated.
-    pub fn any(alternatives: impl IntoIterator<Item = QuorumOutcome>) -> QuorumOutcome {
+    pub fn any(alternatives: impl IntoIterator<Item = Self>) -> Self {
+        Self::alternatives(alternatives)
+    }
+}
+
+impl<Dependency: PartialEq> QuorumOutcome<Dependency> {
+    pub(crate) fn alternatives(alternatives: impl IntoIterator<Item = Self>) -> Self {
         let mut undefined = Vec::new();
         for outcome in alternatives {
             match outcome {
-                QuorumOutcome::Met => return QuorumOutcome::Met,
-                QuorumOutcome::Unmet => {}
-                QuorumOutcome::Undefined(handles) => {
+                Self::Met => return Self::Met,
+                Self::Unmet => {}
+                Self::Undefined(handles) => {
                     for handle in handles {
                         if !undefined.contains(&handle) {
                             undefined.push(handle);
@@ -669,9 +673,9 @@ impl QuorumOutcome {
             }
         }
         if undefined.is_empty() {
-            QuorumOutcome::Unmet
+            Self::Unmet
         } else {
-            QuorumOutcome::Undefined(undefined)
+            Self::Undefined(undefined)
         }
     }
 }

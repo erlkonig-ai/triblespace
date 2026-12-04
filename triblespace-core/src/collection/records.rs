@@ -756,13 +756,20 @@ impl KeyedCommit {
     /// This proves only that the named key signed the record. Whether that
     /// key may write the collection is a separate policy.
     pub fn verify<B: BlobStoreGet>(&self, blobs: &B) -> Result<(), KeyedCommitVerificationError> {
+        self.verified_scheme(blobs).map(drop)
+    }
+
+    pub(crate) fn verified_scheme<B: BlobStoreGet>(
+        &self,
+        blobs: &B,
+    ) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
         let key: Blob<SigningPublicKey> = blobs
             .get(self.public_key)
             .map_err(|_| KeyedCommitVerificationError::KeyUnavailable)?;
         let signature: Blob<SigningSignature> = blobs
             .get(self.signature)
             .map_err(|_| KeyedCommitVerificationError::SignatureUnavailable)?;
-        self.verify_blobs(&key, &signature)
+        self.verified_blob_scheme(&key, &signature)
     }
 
     /// Verify against blobs already in hand. Each must hash to the handle the
@@ -772,6 +779,14 @@ impl KeyedCommit {
         key: &Blob<SigningPublicKey>,
         signature: &Blob<SigningSignature>,
     ) -> Result<(), KeyedCommitVerificationError> {
+        self.verified_blob_scheme(key, signature).map(drop)
+    }
+
+    fn verified_blob_scheme(
+        &self,
+        key: &Blob<SigningPublicKey>,
+        signature: &Blob<SigningSignature>,
+    ) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
         if key.get_handle() != self.public_key {
             return Err(KeyedCommitVerificationError::KeyHandleMismatch);
         }
@@ -781,7 +796,8 @@ impl KeyedCommit {
         let key = PublicKey::try_from_blob(key.clone())
             .map_err(KeyedCommitVerificationError::MalformedKey)?;
         crate::signing::verify(&key, &self.signing_transcript(), signature.bytes.as_ref())
-            .map_err(KeyedCommitVerificationError::Signature)
+            .map_err(KeyedCommitVerificationError::Signature)?;
+        Ok(key.scheme())
     }
 
     /// Collection receiving the asserted member.
