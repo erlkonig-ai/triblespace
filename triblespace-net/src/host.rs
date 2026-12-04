@@ -282,6 +282,8 @@ pub(crate) struct StoreSnapshot<R> {
     local: PeerId,
     /// The key this pile's configuration is written under.
     authority: VerifyingKey,
+    /// Core's handle of `authority`'s typed key blob, derived once.
+    authority_handle: PeerId,
     /// The store snapshot itself, a copy-on-write observation.
     blobs: R,
     bearer_locators: BearerLocatorIndex,
@@ -463,6 +465,7 @@ impl<R> StoreSnapshot<R> {
             collections,
             local,
             authority,
+            authority_handle: crate::peer_keys::ed25519_handle(&authority),
             blobs: snapshot,
             bearer_locators,
             config,
@@ -486,15 +489,26 @@ impl<R> StoreSnapshot<R> {
         &self.grants
     }
 
-    /// This node's endpoint handle.
+    /// This node's transport id: the `/38` handle of the key its endpoint
+    /// authenticates, which peers dial and admit it by. Never used for grant
+    /// participation.
     pub(crate) fn local(&self) -> PeerId {
         self.local
     }
 
-    /// The key handle of this pile's v5 configuration authority. It is this
-    /// node too, under its Ed25519 key, so it is never a candidate to dial.
+    /// This node's authority: core's handle of the typed key blob of the key
+    /// its pile's configuration and records are signed with, derived once
+    /// through [`ed25519_handle`](crate::peer_keys::ed25519_handle). A v5
+    /// grant names its subjects and roots by the same handle, so this is the
+    /// identity whose participation in a grant is this node's own: a grant
+    /// that names it names this node.
+    ///
+    /// It is not the transport id ([`local`](Self::local)), and no `/38`
+    /// peer is ever aliased to it. It never admits a peer, is never dialled
+    /// (it is excluded from the candidates as this node itself), and an
+    /// ML-DSA-44 transport key never takes part in a v5 grant through it.
     pub(crate) fn authority_handle(&self) -> PeerId {
-        crate::peer_keys::ed25519_handle(&self.authority)
+        self.authority_handle
     }
 
     /// Whether this side replicates the collection in full.
@@ -559,6 +573,7 @@ impl<R> StoreSnapshot<R> {
             collections: self.collections,
             local: self.local,
             authority: self.authority,
+            authority_handle: self.authority_handle,
             blobs: map(self.blobs),
             bearer_locators: self.bearer_locators,
             config: self.config,

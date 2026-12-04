@@ -502,11 +502,12 @@ impl Gate {
         if proof.resource().into_bytes() != self.resource.raw {
             return Gated::Skip;
         }
-        let local = snapshot.local();
+        // This node's own participation is its pile authority's.
+        let me = snapshot.authority_handle();
         let named = proof
             .prefixes()
-            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == local);
-        if !named && !self.peered && !snapshot.grants().participates(self.resource, local) {
+            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == me);
+        if !named && !self.peered && !snapshot.grants().participates(self.resource, me) {
             return Gated::Skip;
         }
         let resource = self.resource;
@@ -1061,6 +1062,9 @@ fn next_repeat(now: Mono) -> Mono {
 /// happens for a waiting grant whenever a peer lists its R or a connection
 /// becomes peered for it.
 pub(crate) struct Grants<R> {
+    /// This node's transport id, never a source to fetch from. Which grants
+    /// are this node's own follows its pile authority instead
+    /// ([`StoreSnapshot::authority_handle`]).
     local: PeerId,
     snapshot: Option<StoreSnapshot<R>>,
     /// By connection id.
@@ -1117,10 +1121,11 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
             return Vec::new();
         };
         let index = snapshot.grants();
+        let me = snapshot.authority_handle();
         index
             .resources()
             .filter(|resource| {
-                index.participates(*resource, self.local) && snapshot.selected(*resource).is_none()
+                index.participates(*resource, me) && snapshot.selected(*resource).is_none()
             })
             .filter(|resource| {
                 index.grants(*resource).is_some_and(|grants| {
@@ -1130,7 +1135,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                             .get(key)
                             .expect("an ordered grant key holds its proof")
                             .prefixes()
-                            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == self.local)
+                            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == me)
                     })
                 })
             })
@@ -1239,9 +1244,17 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
     }
 
     fn takes_part(&self, resource: CollectionHandle) -> bool {
-        self.snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.grants().participates(resource, self.local))
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .grants()
+                .participates(resource, snapshot.authority_handle())
+        })
+    }
+
+    /// This node's pile authority ([`StoreSnapshot::authority_handle`]), the
+    /// identity a grant names this node by, once a snapshot is observed.
+    fn authority(&self) -> Option<PeerId> {
+        self.snapshot.as_ref().map(StoreSnapshot::authority_handle)
     }
 
     /// The peer's GRANT_ROOTS: keep each listed root, within the unknown
@@ -1334,9 +1347,10 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
     /// one a connection is peered for, whichever way it flows.
     fn wanted(&self, proof: &CapabilityProof) -> bool {
         let resource = CollectionHandle::new(proof.resource().into_bytes());
+        let me = self.authority();
         proof
             .prefixes()
-            .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == self.local)
+            .any(|prefix| Some(crate::peer_keys::ed25519_handle(&prefix.subject())) == me)
             || self.takes_part(resource)
             || self
                 .listings
@@ -1720,12 +1734,14 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
     /// this side turns out to take part in. Once: a slot charged after it was
     /// charged by a side that could tell, and stays.
     fn discharge_early(&mut self, index: &GrantIndex) {
-        let local = self.local;
+        let Some(me) = self.authority() else {
+            return;
+        };
         for listing in self.listings.values_mut() {
             let known: Vec<RawHash> = listing
                 .unknown
                 .iter()
-                .filter(|raw| index.participates(CollectionHandle::new(**raw), local))
+                .filter(|raw| index.participates(CollectionHandle::new(**raw), me))
                 .copied()
                 .collect();
             for raw in known {
@@ -1796,7 +1812,7 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         // grants skipped while this side took no part arrive.
         if let Some(previous) = previous {
             let before = previous.grants();
-            let local = self.local;
+            let me = snapshot.authority_handle();
             for id in &ids {
                 let listing = self.listings.get_mut(id).unwrap();
                 let joined: Vec<CollectionHandle> = listing
@@ -1804,8 +1820,8 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                     .iter_ordered()
                     .map(|raw| CollectionHandle::new(*raw))
                     .filter(|resource| {
-                        index.participates(*resource, local)
-                            && !before.participates(*resource, local)
+                        index.participates(*resource, me)
+                            && !before.participates(*resource, me)
                     })
                     .collect();
                 for resource in joined {

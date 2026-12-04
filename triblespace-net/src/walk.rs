@@ -625,13 +625,15 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
                 .is_some_and(|snapshot| snapshot.grants().participates(resource, peer))
     }
 
-    /// Whether this side takes part in R or the link to `peer` is peered for
-    /// R: a grant walk over any other R that the peer opens is charged to its
-    /// budget of unknown resources.
+    /// Whether this side takes part in R, as its pile's authority, or the
+    /// link to `peer` is peered for R: a grant walk over any other R that the
+    /// peer opens is charged to its budget of unknown resources.
     fn knows(&self, peer: PeerId, resource: CollectionHandle) -> bool {
         self.peered(peer, resource)
             || self.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.grants().participates(resource, snapshot.local())
+                snapshot
+                    .grants()
+                    .participates(resource, snapshot.authority_handle())
             })
     }
 
@@ -5913,6 +5915,87 @@ pub(crate) mod tests {
             });
             let (reset, _again) = join(&mut task, stranger, absent(9_999));
             assert_eq!(*reset.lock().unwrap(), None, "a closed connection's budget is gone");
+        }
+
+        /// A node has two identities: its transport id, the `/38` handle of
+        /// its ML-DSA-44 endpoint key, and its pile authority, the handle of
+        /// the Ed25519 key its configuration is signed with. A v5 grant
+        /// rooted at the authority is this node's own though the transport
+        /// id differs: a peer's grant walk over its R is not charged to the
+        /// unknown-resource budget, even once that budget is spent.
+        #[tokio::test]
+        async fn a_grant_rooted_at_the_pile_authority_is_this_node_s_own() {
+            use crate::grants::MAX_UNKNOWN_RESOURCES_PER_LINK;
+            let net = SimNet::new(0x3A52, SimConfig::default());
+            let mut node = Node::new(0x4C);
+            let mut other = Node::new(0x4D);
+            let known = rooted_resources(&mut node, &mut other, 1)[0];
+            let snapshot = node.snapshot();
+            let authority = snapshot.authority_handle();
+            assert_eq!(authority, crate::grants_index_tests::id(&node.key));
+            assert_ne!(snapshot.local(), authority, "two identities");
+            assert!(snapshot.grants().participates(known, authority));
+            assert!(!snapshot.grants().participates(known, snapshot.local()));
+            let hosted = Hosted::new(node, &net);
+            let (mut task, _walked) = grant_task(&hosted, snapshot);
+            let stranger = Node::new(0x4F).id();
+            let mut kept = Vec::new();
+            for index in 0..MAX_UNKNOWN_RESOURCES_PER_LINK as u64 {
+                let (_reset, opener) = join(&mut task, stranger, absent(index));
+                end_grant_walk(&mut task, stranger, absent(index));
+                kept.push(opener);
+            }
+            let (reset, _known) = join(&mut task, stranger, known);
+            assert_eq!(*reset.lock().unwrap(), None, "its own R past the budget");
+        }
+
+        /// The negative: a v5 grant over R rooted at and naming other
+        /// Ed25519 keys. This node's ML-DSA-44 transport key cannot appear
+        /// in a v5 grant, and its authority is not named, so it takes no
+        /// part in R: a peer's grant walk over R is charged, and refused
+        /// once the budget is spent. No `/38` id stands in for a v5 key.
+        #[tokio::test]
+        async fn a_node_named_by_no_v5_grant_takes_no_part_in_it() {
+            use crate::grants::MAX_UNKNOWN_RESOURCES_PER_LINK;
+            use crate::grants_index_tests::{deliver, grant, handle_of, key, resource};
+            use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+            use triblespace_core::repo::{BlobStorePut, CapabilityProofStore};
+            let net = SimNet::new(0x3A53, SimConfig::default());
+            let mut node = Node::new(0x4E);
+            let definition = deliver(true);
+            let handle = handle_of(&definition);
+            let descriptor = resource(&[(&key(0x7D), handle)], "foreign");
+            let foreign = CollectionHandle::new(
+                triblespace_core::blob::IntoBlob::<SimpleArchive>::to_blob(descriptor.clone())
+                    .get_handle()
+                    .raw,
+            );
+            node.store.put::<SimpleArchive, _>(definition).unwrap();
+            node.store.put::<SimpleArchive, _>(descriptor).unwrap();
+            node.store
+                .insert_proof(grant(foreign, &key(0x7D), handle, &key(0x7E)))
+                .unwrap();
+            node.observe();
+            let snapshot = node.snapshot();
+            let index = snapshot.grants();
+            assert!(index.participates(foreign, crate::grants_index_tests::id(&key(0x7E))));
+            assert!(!index.participates(foreign, snapshot.authority_handle()));
+            assert!(!index.participates(foreign, snapshot.local()));
+            let hosted = Hosted::new(node, &net);
+            let (mut task, _walked) = grant_task(&hosted, snapshot);
+            let stranger = Node::new(0x4F).id();
+            let mut kept = Vec::new();
+            for index in 0..MAX_UNKNOWN_RESOURCES_PER_LINK as u64 {
+                let (_reset, opener) = join(&mut task, stranger, absent(index));
+                end_grant_walk(&mut task, stranger, absent(index));
+                kept.push(opener);
+            }
+            let (reset, _foreign) = join(&mut task, stranger, foreign);
+            assert_eq!(
+                *reset.lock().unwrap(),
+                Some(RESET_WALK_REFUSED),
+                "an R this node takes no part in, past the budget"
+            );
         }
 
         /// At most [`MAX_JOINED_GRANT_WALKS_PER_PEER`] grant walks a peer
