@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Core can verify an offline AUTH path with Ed25519 or ML-DSA-44 key and
+  signature blobs against an exact resource, policy root, subject and action.
+  The new proof grammar leaves existing Ed25519 AUTH and pile writers intact.
+
 - The MAP record is renamed ATTACH throughout code, CLI output and the book;
   stored bytes, the kind marker and signatures are unchanged. See the
   `triblespace-core` and `trible` changelogs.

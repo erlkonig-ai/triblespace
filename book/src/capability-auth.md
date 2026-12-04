@@ -61,6 +61,28 @@ Its anchor `C7116B04EE6DA4BADFDE77D79692AEFF` was minted with `trible genid` on
 or their canonical READ/WRITE capability definitions. Old proof signatures
 cannot be converted to the new wire value without signing the new bytes.
 
+## Offline key-handle proofs
+
+The offline `capability::keyed::KeyedCapabilityProof` verifier also understands
+a separate v6 grammar. Its header holds the grammar handle
+`3BEDF8AD583EF80A16EFA252D0C7304E0F670ABF6633C19665AFE3B432759D81`,
+the same opaque resource, and a `Handle<SigningPublicKey>` root. Each 96-byte
+edge holds a capability definition handle, a delegate key handle and a
+signature handle. The issuer signs the whole preceding prefix through the
+delegate, including earlier signature handles. Each key blob supplies the
+scheme. The root and each visited delegate must be locally resolvable and
+valid. Every visited issuer signature must resolve and verify. An all-zero
+edge is reserved for framing padding. The proof ID hashes the unpadded bytes.
+
+`verify_commit_write_share` checks the keyed COMMIT signature and the
+supporting AUTH prefix for that COMMIT's exact collection, author and WRITE
+action. The caller supplies one root independently selected by the collection's
+WRITE policy. Threshold and alternative policy decisions still belong to the
+collection admission layer. Existing descriptors, v5 stores, network repair
+and ordinary pile writers continue to use their existing formats. A raw v5
+Ed25519 principal and the v6 handle of its key blob are distinct spellings.
+An older proof has to be retained and verified as signed.
+
 ## Invocation and delegation are independent action sets
 
 A capability definition is an immutable SimpleArchive. Its ordinary facts
