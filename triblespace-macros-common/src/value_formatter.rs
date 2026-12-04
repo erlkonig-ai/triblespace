@@ -699,6 +699,29 @@ mod tests {
         });
     }
 
+    // Cargo stamps a unit's dep-info with the time its compile started and
+    // rebuilds the unit when an input is newer. The cache file is an
+    // include_bytes! input of the crate whose expansion publishes it, so it
+    // must never look newer than that crate's compile start.
+    #[test]
+    fn published_artifact_is_not_newer_than_the_compile_that_published_it() {
+        let dir = test_dir();
+        let started = SystemTime::now();
+        let published = cache_wasm_formatter(&dir.0, "formatter", |source, output| {
+            fs::write(source, "source").unwrap();
+            // Past the filesystem's coarse clock, so a fresh mtime is later.
+            thread::sleep(Duration::from_millis(50));
+            fs::write(output, "complete").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let modified = fs::metadata(&published).unwrap().modified().unwrap();
+        assert!(
+            modified <= started,
+            "published mtime {modified:?} is newer than the compile start {started:?}"
+        );
+    }
+
     #[test]
     fn simultaneous_publishers_return_one_complete_artifact() {
         let dir = test_dir();
