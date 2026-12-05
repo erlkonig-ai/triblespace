@@ -52,6 +52,7 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
     pile.commit(legacy, &legacy_key, fragment.clone()).unwrap();
 
     let before = pile.snapshot().unwrap();
+    assert!(before.keyed_commit_collections().is_empty());
     let fingerprint = pile
         .commit_keyed(successor, &author, fragment.clone())
         .unwrap()
@@ -100,8 +101,14 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
     };
     assert_eq!(commit.fingerprint(), fingerprint);
     assert_eq!(commit.public_key(), author_key);
-    // Current integration boundary: explicit keyed selection finds this
-    // raw observation, while the legacy CollectionRead enumeration does not.
+    // The indexed keyed seam discovers both raw claims without broadening
+    // legacy CollectionRead's grammar. Older snapshots keep their own index.
+    let mut keyed_collections = vec![successor.handle(), other.handle()];
+    keyed_collections.sort();
+    let mut found = reopened.keyed_commit_collections();
+    found.sort();
+    assert_eq!(found, keyed_collections);
+    assert!(before.keyed_commit_collections().is_empty());
     let enumerated = crate::collection::CollectionRead::collections(&reopened).unwrap();
     assert!(enumerated.contains(&legacy.handle()));
     assert!(!enumerated.contains(&successor.handle()));

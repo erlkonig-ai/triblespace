@@ -188,6 +188,21 @@ impl PileFileSnapshot {
         Ok(proofs.into_values().collect())
     }
 
+    /// Distinct collection handles named by resident keyed COMMIT frames.
+    ///
+    /// This walks the frozen replay index, not the blob inventory or an admitted
+    /// view. It includes claims with absent descriptors or signing dependencies.
+    /// AUTH resources alone do not introduce collections. Use [`Self::keyed_commits`]
+    /// to decode the distinct claims for each handle; neither operation admits them.
+    pub fn keyed_commit_collections(&self) -> Vec<CollectionHandle> {
+        let mut collections = Vec::new();
+        self.keyed_frames
+            .infixes(&[KeyedFrameKind::Commit as u8], |resource: &[u8; 32]| {
+                collections.push(Inline::new(*resource));
+            });
+        collections
+    }
+
     /// Read distinct keyed COMMIT claims for this exact collection in
     /// fingerprint order. Membership still requires a positive WRITE decision.
     /// Replay indexes the frame locations by collection.

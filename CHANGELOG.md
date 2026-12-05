@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `trible pile collection list` discovers native keyed COMMIT collections
+  alongside legacy references, without admitting their claims. Mixed grammars
+  share one row; `--bytes` includes keyed direct-missing dependencies and uses
+  the existing held inventory. Legacy record selectors remain unchanged.
+
 - Held inventories include keyed COMMIT dependencies and exact-resource,
   rooted keyed AUTH operands, including proof-only and delayed-blob arrivals.
   Hybrid snapshots forward the same keyed evidence. Memory retention keeps

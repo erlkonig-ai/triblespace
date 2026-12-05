@@ -285,8 +285,24 @@ After close and reopen, one Pile snapshot supplies
 `keyed_commits(collection)` and `keyed_proofs(collection.into())` to
 `collection::successor::decide_write`. Sufficient independently rooted
 proofs must name the exact collection and authorize its exact author.
-The reader walks opaque frame offsets on each call. Ordinary legacy
-coverage and Yard reclamation still treat the keyed frames as opaque.
+Replay indexes these frames by kind, resource and frame digest. The narrow
+`keyed_commit_collections()` snapshot method discovers the distinct handles
+named by keyed COMMITs, even when their descriptors or signing dependencies
+are absent. AUTH resources alone do not introduce collection references.
+
+`trible pile collection list` joins these raw claims with legacy references.
+Both grammars naming one collection produce one row, with both record counts.
+Discovery is not WRITE admission: an unsupported claim remains visible while
+its facts stay out of the admitted view. `--bytes` uses the ordinary held
+inventory and includes keyed COMMIT operands in `DIRECT_ABSENT`; that column
+still does not claim to count all missing transitive content. Exact-handle
+selection remains available even without a record or descriptor.
+
+This discovery is confined to listing. Legacy `CollectionRead` record APIs,
+other CLI commands and their migration behavior keep their existing grammar.
+The list's scalar policy renderer does not yet describe successor quorum
+policies and retains its explicit diagnostic. Yard reclamation still treats
+keyed frames as opaque.
 
 ## Application restrictions and resource discovery
 
