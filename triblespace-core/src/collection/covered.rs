@@ -589,18 +589,25 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// Whether a claim the carried memo had accepted is no longer accepted:
     /// its foundation was believed into rows no redecision retracts, so the
     /// caller starts over with [`Self::forget`].
+    ///
+    /// Every collection's evidence is read before any keyed decision
+    /// changes, so a failed read changes none: no collection is marked
+    /// settled over a loss its caller never learns of.
     fn settle_keyed(
         &self,
         memo: &mut Memo,
         writers: &StoreWriters<'_, T>,
         collections: impl IntoIterator<Item = CollectionHandle>,
     ) -> Result<bool, T::RecordsError> {
-        let mut lost = false;
+        let mut evidence = Vec::new();
         for collection in collections {
             if memo.keyed_settled.get(&collection.raw).is_some() {
                 continue;
             }
-            let (commits, proofs) = self.inner.keyed_replay_evidence(collection)?;
+            evidence.push((collection, self.inner.keyed_replay_evidence(collection)?));
+        }
+        let mut lost = false;
+        for (collection, (commits, proofs)) in evidence {
             let accepted: Vec<super::KeyedCommit> = memo
                 .index
                 .accepted_keyed_commits_in(collection)

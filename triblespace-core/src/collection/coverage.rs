@@ -1651,9 +1651,12 @@ impl CoverageIndex {
         collection: CollectionHandle,
         previous: &[super::KeyedCommit],
     ) -> bool {
+        // One lookup per claim: a row is keyed by its collection and the
+        // claim's fingerprint, and holds the claim itself.
         previous.iter().any(|claim| {
-            self.accepted_keyed_commits_in(collection)
-                .all(|still| still != claim)
+            self.accepted_keyed
+                .get(&row_key(collection, Inline::new(claim.fingerprint().raw())))
+                != Some(claim)
         })
     }
 
