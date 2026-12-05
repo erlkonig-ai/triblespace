@@ -25,6 +25,7 @@ mod family_tests {
             mapping: None,
             descriptor_resident: true,
             commits: 0,
+            keyed_commits: 0,
             merges: 0,
             derives: 0,
             attaches: 0,
@@ -919,9 +920,10 @@ fn render_lattice(ui: &mut egui::Ui, frame: &Frame, selected: &mut Option<[u8; 3
             chain.reverse();
             let focus = &collections[index];
             ui.small(format!(
-                "{} · {} commit / {} derive · {} of {} resident · {} merge / {} attach stored{}",
+                "{} · {} commit / {} keyed / {} derive · {} of {} resident · {} merge / {} attach stored{}",
                 focus.label(),
                 focus.commits,
+                focus.keyed_commits,
                 focus.derives,
                 focus.foundations_resident,
                 focus.foundations(),

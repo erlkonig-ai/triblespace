@@ -659,8 +659,11 @@ struct LatticeCollection {
     derives: u64,
     /// ATTACH records naming it: an attached collection's attachments.
     attaches: u64,
-    /// COMMITs and DERIVEs naming it whose payload or mapping output is
-    /// actually here. The shortfall against [`Self::foundations`] is the
+    /// Keyed COMMIT claims naming it, admitted or not. A claim names its
+    /// collection whether or not the descriptor is here.
+    keyed_commits: u64,
+    /// COMMITs, keyed COMMIT claims and DERIVEs naming it whose payload or
+    /// mapping output is actually here. The shortfall against [`Self::foundations`] is the
     /// concrete "what is missing": foundations replication has not delivered
     /// yet.
     ///
@@ -671,8 +674,8 @@ struct LatticeCollection {
     /// nothing any peer will send. Counting them would draw a store holding
     /// every foundation as permanently behind.
     foundations_resident: u64,
-    /// Attestations of this collection that no capability proof admits yet.
-    /// Only COMMITs and DERIVEs wait on a grant: a MERGE needs none, since the
+    /// Attestations of this collection that no capability proof admits yet,
+    /// keyed claims included. Only COMMITs and DERIVEs wait on a grant: a MERGE needs none, since the
     /// host's own are believed as they stand and another key's never are.
     ///
     /// A different absence from `foundations_resident`, and the reason it is
@@ -711,9 +714,11 @@ impl LatticeCollection {
         }
     }
 
-    /// The records that replicate: COMMITs and DERIVEs.
+    /// The records that replicate: COMMITs, keyed COMMIT claims and DERIVEs.
     fn foundations(&self) -> u64 {
-        self.commits.saturating_add(self.derives)
+        self.commits
+            .saturating_add(self.keyed_commits)
+            .saturating_add(self.derives)
     }
 }
 
@@ -755,10 +760,15 @@ impl LatticeCollection {
 /// warm-cache steady state and a first sample after boot will be far worse.
 /// Either way it is seconds to minutes where the rest of a sample is
 /// milliseconds, which is why it is behind a flag rather than always on.
-fn observe_lattice<R: triblespace_core::repo::StoreRead>(
+fn observe_lattice<R>(
     snapshot: &R,
     seeds: impl IntoIterator<Item = [u8; 32]>,
-) -> ReadResult<Vec<LatticeCollection>> {
+) -> ReadResult<Vec<LatticeCollection>>
+where
+    R: triblespace_core::repo::StoreRead
+        + triblespace_core::collection::covered::RecordDelta
+        + triblespace_core::repo::KeyedCommitRead,
+{
     // No blob samples are retained: this view never shows individual blobs,
     // and asking for none keeps the report to the counts actually rendered.
     let local = dashboard::inspect_local(snapshot, 0).map_err(|_| ReadFailure::RefreshPile)?;
@@ -768,7 +778,36 @@ fn observe_lattice<R: triblespace_core::repo::StoreRead>(
         .map(|collection| (collection.collection, collection))
         .collect();
 
-    let mut pending: Vec<[u8; 32]> = evidence.keys().copied().chain(seeds).collect();
+    // Keyed COMMIT claims live beside the legacy records, so `inspect_local`
+    // does not see them. A claim names its collection even when the
+    // descriptor is elsewhere, so the collections holding claims are seeds as
+    // well as counts, as `trible pile collection list` lists them.
+    let mut keyed = std::collections::BTreeMap::<[u8; 32], (u64, u64)>::new();
+    for collection in snapshot.keyed_replay_collections(None) {
+        let claims = snapshot
+            .keyed_commits(collection)
+            .map_err(|_| ReadFailure::RefreshPile)?;
+        if claims.is_empty() {
+            continue;
+        }
+        let mut resident = 0_u64;
+        for claim in &claims {
+            if snapshot
+                .contains_blob(Inline::<Handle<UnknownBlob>>::new(claim.data().raw))
+                .map_err(|_| ReadFailure::RefreshPile)?
+            {
+                resident = resident.saturating_add(1);
+            }
+        }
+        keyed.insert(collection.raw, (claims.len() as u64, resident));
+    }
+
+    let mut pending: Vec<[u8; 32]> = evidence
+        .keys()
+        .copied()
+        .chain(keyed.keys().copied())
+        .chain(seeds)
+        .collect();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     while let Some(raw) = pending.pop() {
@@ -814,6 +853,7 @@ fn observe_lattice<R: triblespace_core::repo::StoreRead>(
             ),
             None => (0, 0, 0, 0, 0),
         };
+        let (keyed_commits, keyed_resident) = keyed.get(&raw).copied().unwrap_or((0, 0));
         out.push(LatticeCollection {
             handle: raw,
             name,
@@ -825,7 +865,8 @@ fn observe_lattice<R: triblespace_core::repo::StoreRead>(
             merges,
             derives,
             attaches,
-            foundations_resident,
+            keyed_commits,
+            foundations_resident: foundations_resident.saturating_add(keyed_resident),
             // Filled below: admission is a question about the whole lattice at
             // once, not about one collection as it is discovered.
             unadmitted: 0,
@@ -848,8 +889,9 @@ fn observe_lattice<R: triblespace_core::repo::StoreRead>(
         .index(&lineage)
         .map_err(|_| ReadFailure::RefreshPile)?;
     for collection in &mut out {
+        let handle = CollectionHandle::new(collection.handle);
         collection.unadmitted =
-            coverage.unadmitted_in(CollectionHandle::new(collection.handle)) as u64;
+            (coverage.unadmitted_in(handle) + coverage.unadmitted_keyed_in(handle)) as u64;
     }
 
     // A stable order: named collections alphabetically, then the rest by
@@ -1842,7 +1884,7 @@ fn render_terminal(frame: &Frame) -> String {
                 count(CollectionKind::Attached),
             );
             out.push_str(
-                "  Resident is COMMIT payloads and DERIVE outputs here over the COMMITs and DERIVEs naming the collection; MERGEs and ATTACHes never replicate and are counted beside it.\n",
+                "  Resident is COMMIT and keyed COMMIT payloads and DERIVE outputs here over the COMMITs, keyed claims and DERIVEs naming the collection; MERGEs and ATTACHes never replicate and are counted beside it.\n",
             );
             // Derived descriptors carry no name of their own, so they sort
             // last; a flat cut then hides every derivation behind the roots,
@@ -1856,10 +1898,11 @@ fn render_terminal(frame: &Frame) -> String {
                 for collection in rows.iter().take(12) {
                     let _ = writeln!(
                         out,
-                        "  {} {} · {} commit / {} derive · {} of {} resident · {} merge / {} attach stored{}",
+                        "  {} {} · {} commit / {} keyed / {} derive · {} of {} resident · {} merge / {} attach stored{}",
                         if collection.descriptor_resident { "+" } else { "?" },
                         collection.label(),
                         collection.commits,
+                        collection.keyed_commits,
                         collection.derives,
                         collection.foundations_resident,
                         collection.foundations(),

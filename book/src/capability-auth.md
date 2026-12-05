@@ -316,7 +316,11 @@ inventory and includes keyed COMMIT operands in `DIRECT_ABSENT`; that column
 still does not claim to count all missing transitive content. Exact-handle
 selection remains available even without a record or descriptor.
 
-This discovery is confined to listing. Legacy `CollectionRead` record APIs,
+This discovery is confined to listing and to the collection lattice of
+`trible pile net dashboard --lattice`. The lattice counts each collection's
+keyed claims as foundations, their resident data in its resident count and
+their unadmitted claims in its backlog; a claim naming a collection whose
+descriptor is elsewhere still adds a row. Legacy `CollectionRead` record APIs,
 other CLI commands and their migration behavior keep their existing grammar.
 The list's scalar policy renderer does not yet describe successor quorum
 policies and retains its explicit diagnostic. Yard reclamation still treats
