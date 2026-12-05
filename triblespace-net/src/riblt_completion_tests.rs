@@ -86,7 +86,7 @@ impl Kind {
         vec![
             Kind::References,
             Kind::Commit(Value::Commit(view)),
-            Kind::Authorization(collection, Value::Proof(proof)),
+            Kind::Authorization(collection, Value::Proof(proof.into())),
         ]
     }
 

@@ -20,6 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anybytes::Bytes;
 use triblespace_core::blob::{Blob, BlobEncoding, TryFromBlob};
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::capability::{CapabilityHandle, QuorumOutcome};
 use triblespace_core::collection::successor::{AdmissionDependency, decide_authenticated_peer};
 use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionHandle};
@@ -84,13 +85,14 @@ pub(crate) fn admits<R: BlobStoreGet>(
     collection: CollectionHandle,
     peer: PeerId,
     write: bool,
+    keyed: &[KeyedCapabilityProof],
 ) -> QuorumOutcome {
     let action = if write { ACTION_WRITE } else { ACTION_READ };
     let reader = WithKey {
         reader,
         key: key(&peer),
     };
-    match decide_authenticated_peer(&reader, collection, Inline::new(peer), action, &[]) {
+    match decide_authenticated_peer(&reader, collection, Inline::new(peer), action, keyed) {
         QuorumOutcome::Met => QuorumOutcome::Met,
         QuorumOutcome::Unmet => QuorumOutcome::Unmet,
         QuorumOutcome::Undefined(missing) => QuorumOutcome::Undefined(

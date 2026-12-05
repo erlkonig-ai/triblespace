@@ -66,6 +66,9 @@ impl Node {
     /// Land what the exchange asked to land, as the host's admission does.
     fn land(&mut self, effects: &Effects) {
         for proof in &effects.land {
+            let Grant::V5(proof) = proof else {
+                panic!("these fixtures grant in v5");
+            };
             self.store.insert_proof(proof.clone()).unwrap();
         }
     }
@@ -88,10 +91,10 @@ fn now() -> Mono {
     crate::clock::mono_now()
 }
 
-fn pending(peer: PeerId, proof: &CapabilityProof) -> GrantEvent {
+fn pending(peer: PeerId, proof: &(impl Clone + Into<Grant>)) -> GrantEvent {
     GrantEvent::Pending {
         peer,
-        proof: proof.clone(),
+        proof: proof.clone().into(),
     }
 }
 
@@ -113,7 +116,7 @@ fn a_pending_grant_lands_only_once_its_descriptor_arrives() {
         "the descriptor is fetched from the sender first: {:?}",
         effects.fetch
     );
-    assert!(bob.grants.waiting().contains(id(&carol), &proof));
+    assert!(bob.grants.waiting().contains(id(&carol), &Grant::from((&proof).clone())));
     assert_eq!(bob.proofs(), 0);
     // A waiting grant names no participant and admits nothing.
     let snapshot = bob.snapshot();
@@ -124,7 +127,7 @@ fn a_pending_grant_lands_only_once_its_descriptor_arrives() {
     bob.put(&descriptor);
     let effects = bob.observe();
     assert_eq!(effects.land, [proof.clone()], "positive control: it lands");
-    assert!(!bob.grants.waiting().contains(id(&carol), &proof));
+    assert!(!bob.grants.waiting().contains(id(&carol), &Grant::from((&proof).clone())));
     bob.land(&effects);
     assert_eq!(bob.proofs(), 1);
 }
@@ -139,13 +142,13 @@ fn a_pending_grant_that_starts_outside_r_s_roots_is_dropped_once_r_arrives() {
     let valid = grant(r, &alice, handle, &bob_key);
     for proof in [&wrong, &valid] {
         assert!(bob.grants.walked(pending(id(&carol), proof), now()).land.is_empty());
-        assert!(bob.grants.waiting().contains(id(&carol), proof));
+        assert!(bob.grants.waiting().contains(id(&carol), &Grant::from((proof).clone())));
     }
     bob.put(&definition);
     bob.put(&descriptor);
     let effects = bob.observe();
     assert_eq!(effects.land, [valid.clone()], "only the rooted one lands");
-    assert!(!bob.grants.waiting().contains(id(&carol), &wrong));
+    assert!(!bob.grants.waiting().contains(id(&carol), &Grant::from((&wrong).clone())));
     assert_eq!(bob.grants.waiting().size().0, 0);
 }
 
@@ -171,11 +174,11 @@ fn pending_grants_are_bounded_per_sender_and_evict_the_oldest() {
         bob.grants.walked(pending(id(&carol), proof), now());
     }
     assert_eq!(bob.grants.waiting().kept(id(&carol)), MAX_PENDING_PER_SENDER);
-    assert!(!bob.grants.waiting().contains(id(&carol), &proofs[0]), "the oldest left");
-    assert!(bob.grants.waiting().contains(id(&carol), &proofs[1]));
-    assert!(bob.grants.waiting().contains(id(&carol), &proofs[MAX_PENDING_PER_SENDER]));
+    assert!(!bob.grants.waiting().contains(id(&carol), &Grant::from((&proofs[0]).clone())), "the oldest left");
+    assert!(bob.grants.waiting().contains(id(&carol), &Grant::from((&proofs[1]).clone())));
+    assert!(bob.grants.waiting().contains(id(&carol), &Grant::from((&proofs[MAX_PENDING_PER_SENDER]).clone())));
     assert_eq!(bob.grants.waiting().kept(id(&dave)), 1, "another sender's share is its own");
-    assert!(bob.grants.waiting().contains(id(&dave), &others));
+    assert!(bob.grants.waiting().contains(id(&dave), &Grant::from((&others).clone())));
 }
 
 /// The total and byte bounds evict the oldest grant of the sender holding
@@ -197,12 +200,12 @@ fn pending_grants_are_bounded_in_all_and_in_bytes() {
     });
     for (index, proof) in proofs[..4].iter().enumerate() {
         let sender = if index % 2 == 0 { id(&carol) } else { id(&dave) };
-        let evicted = pending.insert(sender, proof.clone());
+        let evicted = pending.insert(sender, proof.clone().into());
         assert_eq!(evicted.len(), usize::from(index == 3));
     }
     assert_eq!(pending.size(), (3, 3 * size));
-    assert!(!pending.contains(id(&carol), &proofs[0]), "the oldest of all left");
-    assert!(pending.contains(id(&dave), &proofs[1]));
+    assert!(!pending.contains(id(&carol), &Grant::from((&proofs[0]).clone())), "the oldest of all left");
+    assert!(pending.contains(id(&dave), &Grant::from((&proofs[1]).clone())));
 
     let mut pending = Pending::new(PendingLimits {
         per_sender: 10,
@@ -210,11 +213,11 @@ fn pending_grants_are_bounded_in_all_and_in_bytes() {
         bytes: 2 * size + size / 2,
     });
     for proof in &proofs[..3] {
-        pending.insert(id(&carol), proof.clone());
+        pending.insert(id(&carol), proof.clone().into());
     }
     assert_eq!(pending.size(), (2, 2 * size), "two fit the byte bound, three do not");
-    assert!(!pending.contains(id(&carol), &proofs[0]));
-    assert!(pending.contains(id(&carol), &proofs[2]));
+    assert!(!pending.contains(id(&carol), &Grant::from((&proofs[0]).clone())));
+    assert!(pending.contains(id(&carol), &Grant::from((&proofs[2]).clone())));
 }
 
 #[test]
@@ -232,9 +235,9 @@ fn a_sender_s_pending_grants_leave_with_its_last_connection() {
     bob.grants.walked(pending(id(&carol), &from_carol), now());
     bob.grants.walked(pending(id(&dave), &from_dave), now());
     bob.grants.event(&ReconEvent::Closed(carol_link));
-    assert!(!bob.grants.waiting().contains(id(&carol), &from_carol));
+    assert!(!bob.grants.waiting().contains(id(&carol), &Grant::from((&from_carol).clone())));
     assert!(
-        bob.grants.waiting().contains(id(&dave), &from_dave),
+        bob.grants.waiting().contains(id(&dave), &Grant::from((&from_dave).clone())),
         "positive control: a connected sender's grant stays"
     );
 }
@@ -726,7 +729,7 @@ fn a_confirmed_walk_whose_pending_grant_is_evicted_reopens_without_a_new_listing
         let other = grant(r, &alice, handle, &SigningKey::from_bytes(&seed));
         host.grants.walked(pending(id(&peer), &other), base);
     }
-    assert!(!host.grants.waiting().contains(id(&peer), &first), "evicted");
+    assert!(!host.grants.waiting().contains(id(&peer), &Grant::from((&first).clone())), "evicted");
     let due = host.grants.deadline().expect("a retry is scheduled");
     assert!(due <= after(base, 1));
     assert_eq!(host.grants.retry(due).walks, [(id(&peer), r)]);
@@ -744,7 +747,7 @@ fn a_confirmed_walk_whose_descriptor_fetch_fails_reopens_without_a_new_listing()
     host.grants.walked(ended(&peer, r, confirmed()), base);
     assert_eq!(host.grants.deadline(), None, "control: nothing to retry yet");
     host.grants.fetch_failed(r.raw, base);
-    assert!(!host.grants.waiting().contains(id(&peer), &proof), "given up");
+    assert!(!host.grants.waiting().contains(id(&peer), &Grant::from((&proof).clone())), "given up");
     assert_eq!(host.grants.deadline(), Some(after(base, 1)));
     assert_eq!(host.grants.retry(after(base, 1)).walks, [(id(&peer), r)]);
 }
@@ -995,7 +998,7 @@ fn an_evicted_pending_grant_counts_as_pending_then_as_a_retry() {
         let other = grant(r, &alice, handle, &SigningKey::from_bytes(&seed));
         host.grants.walked(pending(id(&peer), &other), base);
     }
-    assert!(!host.grants.waiting().contains(id(&peer), &first), "evicted");
+    assert!(!host.grants.waiting().contains(id(&peer), &Grant::from((&first).clone())), "evicted");
     let due = host.grants.deadline().expect("a retry is scheduled");
     assert_eq!(host.grants.retry(due).walks, [(id(&peer), r)]);
     host.grants.publish(&health);
@@ -1109,15 +1112,15 @@ fn a_sender_filling_the_pending_bounds_evicts_its_own_oldest() {
         PendingLimits { per_sender: 10, total: 10, bytes: 4 * size },
     ] {
         let mut pending = Pending::new(limits);
-        assert!(pending.insert(id(&dave), proofs[0].clone()).is_empty());
+        assert!(pending.insert(id(&dave), proofs[0].clone().into()).is_empty());
         for proof in &proofs[1..4] {
-            assert!(pending.insert(id(&carol), proof.clone()).is_empty());
+            assert!(pending.insert(id(&carol), proof.clone().into()).is_empty());
         }
-        let evicted = pending.insert(id(&carol), proofs[4].clone());
+        let evicted = pending.insert(id(&carol), proofs[4].clone().into());
         assert_eq!(evicted, [(id(&carol), r)], "{limits:?}");
-        assert!(pending.contains(id(&dave), &proofs[0]), "the small sender keeps its grant");
-        assert!(!pending.contains(id(&carol), &proofs[1]), "the large sender's oldest left");
-        assert!(pending.contains(id(&carol), &proofs[4]), "positive control: the newest waits");
+        assert!(pending.contains(id(&dave), &Grant::from((&proofs[0]).clone())), "the small sender keeps its grant");
+        assert!(!pending.contains(id(&carol), &Grant::from((&proofs[1]).clone())), "the large sender's oldest left");
+        assert!(pending.contains(id(&carol), &Grant::from((&proofs[4]).clone())), "positive control: the newest waits");
         assert_eq!(pending.kept(id(&carol)), 3);
     }
 }
@@ -1642,7 +1645,7 @@ fn a_grant_landed_through_a_peering_has_its_unbound_definition_fetched_and_is_li
         matches!(Gate::new(d.c, false).admit(&snapshot, d.chain.clone()), Gated::Skip),
         "control: without the peering the gate skips it"
     );
-    let Gated::Land(landed) = Gate::new(d.c, true).admit(&snapshot, d.chain.clone()) else {
+    let Gated::Land(Grant::V5(landed)) = Gate::new(d.c, true).admit(&snapshot, d.chain.clone()) else {
         panic!("the peering keeps it, and C's descriptor is resident: it lands");
     };
     bob.store.insert_proof(landed).unwrap();

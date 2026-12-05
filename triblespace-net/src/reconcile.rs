@@ -32,6 +32,7 @@ use triblespace_core::repo::{
     WantStore,
 };
 
+use triblespace_core::repo::{KeyedProofRead, KeyedProofStore};
 use crate::peer::{Peer, PeerSnapshot};
 use crate::protocol::RawHash;
 
@@ -858,12 +859,13 @@ impl Reconciler {
         S: BlobStore
             + CollectionStore
             + CapabilityProofStore
+            + KeyedProofStore
             + WantStore
             + StorageFlush
             + HeldStore
             + Send
             + 'static,
-        S::Snapshot: StoreRead + BlobChildren + HeldRead,
+        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
     {
         if peer.reconciler().mode != self.mode || peer.reconciler().collections != self.collections
         {
@@ -890,7 +892,7 @@ impl Reconciler {
     pub(crate) async fn tick_snapshot<S>(&mut self, snapshot: PeerSnapshot<S>) -> ReconcileStats
     where
         S: BlobStore + HeldStore + Send + 'static,
-        S::Snapshot: StoreRead + BlobChildren + HeldRead,
+        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
     {
         let mut stats = ReconcileStats::default();
         let requests: Vec<WantRequest> = match snapshot
@@ -1971,6 +1973,17 @@ mod tests {
         }
     }
 
+    impl KeyedProofStore for LandingStore {
+        type KeyedInsertError = <MemoryRepo as KeyedProofStore>::KeyedInsertError;
+
+        fn insert_keyed_proof(
+            &mut self,
+            proof: &triblespace_core::capability::keyed::KeyedCapabilityProof,
+        ) -> Result<(), Self::KeyedInsertError> {
+            self.inner.insert_keyed_proof(proof)
+        }
+    }
+
     impl WantStore for LandingStore {
         type WantError = <MemoryRepo as WantStore>::WantError;
 
@@ -2922,12 +2935,13 @@ mod tests {
         S: BlobStore
             + CollectionStore
             + CapabilityProofStore
+            + KeyedProofStore
             + WantStore
             + StorageFlush
             + HeldStore
             + Send
             + 'static,
-        S::Snapshot: StoreRead + BlobChildren + HeldRead,
+        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
     {
         let mut fresh = Reconciler::new()
             .with_replication(ReplicationMode::Shallow, collections)

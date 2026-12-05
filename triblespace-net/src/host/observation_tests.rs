@@ -160,6 +160,19 @@ impl<R: BlobStoreMeta> BlobStoreMeta for CountedSnapshot<R> {
     }
 }
 
+impl<R: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedProofRead
+    for CountedSnapshot<R>
+{
+    type KeyedProofsError = R::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: triblespace_core::capability::CapabilityResource,
+    ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.inner.keyed_proofs(resource)
+    }
+}
+
 impl<R: CapabilityProofRead> CapabilityProofRead for CountedSnapshot<R> {
     type ProofsError = R::ProofsError;
     type ProofIter<'a>

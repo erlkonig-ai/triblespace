@@ -1,5 +1,6 @@
 //! Exact acquisition and local storage, without serving the local inventory.
 
+use triblespace_core::repo::{KeyedProofRead, KeyedProofStore};
 use super::*;
 
 /// A locally writable store with lazy exact-blob acquisition and no pile serving.
@@ -27,12 +28,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     // This field is visible only inside the parent peer module. Production
     // construction below always starts dormant, and no Leech method installs a
@@ -45,12 +47,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     /// Attach lazy exact acquisition without starting a host or serving the
     /// pile. The endpoint authenticates with the ML-DSA-44 `identity`; the
@@ -135,12 +138,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type Snapshot = PeerSnapshot<S>;
     type SnapshotError = PeerSnapshotError<S::SnapshotError>;
@@ -155,12 +159,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type AcquireError = PeerAcquireError;
 
@@ -183,12 +188,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type PutError = S::PutError;
 
@@ -207,12 +213,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type InsertError = <S as CollectionStore>::InsertError;
 
@@ -229,12 +236,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type InsertError = <S as CapabilityProofStore>::InsertError;
 
@@ -246,17 +254,38 @@ where
     }
 }
 
-impl<S> StorageFlush for Leech<S>
+impl<S> KeyedProofStore for Leech<S>
 where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+{
+    type KeyedInsertError = <S as KeyedProofStore>::KeyedInsertError;
+
+    fn insert_keyed_proof(&mut self, proof: &triblespace_core::capability::keyed::KeyedCapabilityProof) -> Result<(), Self::KeyedInsertError> {
+        self.peer.insert_keyed_proof(proof)
+    }
+}
+
+impl<S> StorageFlush for Leech<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedProofStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type Error = <S as StorageFlush>::Error;
 
@@ -270,13 +299,14 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
+        + KeyedProofStore
         + WantStore
         + StorageFlush
         + StorageClose
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
 {
     type Error = <S as StorageClose>::Error;
 

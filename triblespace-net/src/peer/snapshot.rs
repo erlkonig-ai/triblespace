@@ -464,6 +464,20 @@ where
     }
 }
 
+impl<S: SnapshotSource> triblespace_core::repo::KeyedProofRead for PeerSnapshot<S>
+where
+    S::Snapshot: triblespace_core::repo::KeyedProofRead,
+{
+    type KeyedProofsError = <S::Snapshot as triblespace_core::repo::KeyedProofRead>::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: triblespace_core::capability::CapabilityResource,
+    ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.frozen.keyed_proofs(resource)
+    }
+}
+
 impl<S: SnapshotSource> WantRead for PeerSnapshot<S>
 where
     S::Snapshot: WantRead,

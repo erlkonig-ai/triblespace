@@ -240,14 +240,23 @@ pub(crate) struct Peerings<R> {
 /// Whether the authenticated `peer` may READ (or WRITE) C: triblespace-core's
 /// decision on C's exact collection and action ([`crate::peer_keys::admits`]),
 /// with blobs read from `reader`. `peer` is a key handle. v5 credentials it
-/// presents name Ed25519 keys, never a handle, and add nothing.
+/// presents name Ed25519 keys, never a handle, and add nothing. The keyed
+/// proofs are those the collection's observation pinned
+/// ([`CollectionSnapshot::keyed_proofs`]): stored here, whether loaded
+/// locally or acquired by grant gossip, never taken from the request.
 pub(crate) fn admits(
     collection: &CollectionSnapshot,
     reader: &impl BlobStoreGet,
     peer: PeerId,
     write: bool,
 ) -> QuorumOutcome {
-    crate::peer_keys::admits(reader, collection.repair().collection(), peer, write)
+    crate::peer_keys::admits(
+        reader,
+        collection.repair().collection(),
+        peer,
+        write,
+        collection.keyed_proofs(),
+    )
 }
 
 /// This side's flags towards `peer`: it sends exactly when `peer` reads, is

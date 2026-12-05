@@ -29,7 +29,7 @@ use triblespace_core::repo::{
 };
 use triblespace_core::trible::TribleSet;
 
-use crate::grants::{GrantIndex, Junk, Verdict};
+use crate::grants::{Grant, GrantIndex, Junk, Verdict};
 use crate::host::{ActiveCollections, StoreSnapshot};
 use crate::patch_repair::PatchSummary;
 
@@ -205,7 +205,7 @@ fn a_valid_grant_is_indexed_and_a_wrong_root_grant_is_junk() {
     let index = pile.observe();
     assert_eq!(index.verdict(valid.id()), Some(&Verdict::Indexed(r)));
     assert_eq!(index.verdict(wrong_root.id()), Some(&Verdict::Junk(Junk::Root)));
-    assert_eq!(index.get(r, valid.id()), Some(&valid));
+    assert_eq!(index.get(r, valid.id()), Some(&Grant::from(valid.clone())));
     assert_eq!(index.get(r, wrong_root.id()), None);
     assert_eq!(indexed(&index, r), BTreeSet::from([valid.id().raw]));
     assert!(index.participates(r, id(&alice)) && index.participates(r, id(&xavier)));

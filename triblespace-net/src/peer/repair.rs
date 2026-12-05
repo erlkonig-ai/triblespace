@@ -221,6 +221,14 @@ impl<S: CapabilityProofStore> CapabilityProofStore for Repairing<S> {
     }
 }
 
+impl<S: triblespace_core::repo::KeyedProofStore> triblespace_core::repo::KeyedProofStore for Repairing<S> {
+    type KeyedInsertError = S::KeyedInsertError;
+
+    fn insert_keyed_proof(&mut self, proof: &triblespace_core::capability::keyed::KeyedCapabilityProof) -> Result<(), Self::KeyedInsertError> {
+        self.0.insert_keyed_proof(proof)
+    }
+}
+
 impl<S: WantStore> WantStore for Repairing<S> {
     type WantError = S::WantError;
 
@@ -454,6 +462,17 @@ impl<T: CapabilityProofRead> CapabilityProofRead for RepairingSnapshot<T> {
 
     fn proof(&self, id: CapabilityProofId) -> Result<Option<CapabilityProof>, Self::ProofsError> {
         self.0.proof(id)
+    }
+}
+
+impl<T: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedProofRead for RepairingSnapshot<T> {
+    type KeyedProofsError = T::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: triblespace_core::capability::CapabilityResource,
+    ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.0.keyed_proofs(resource)
     }
 }
 

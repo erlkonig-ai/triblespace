@@ -75,7 +75,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info};
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::blob::Blob;
-use triblespace_core::capability::{CapabilityProof, QuorumOutcome};
+use triblespace_core::capability::QuorumOutcome;
 use triblespace_core::collection::{
     CollectionHandle, CollectionRecordView, EncodedCommit, EncodedDerive,
 };
@@ -708,7 +708,7 @@ pub(crate) enum Admit {
     /// A grant this side does not keep: accounted for, never agreed.
     Skip([u8; KEY_BYTES]),
     /// A kept grant whose resource descriptor is not resident here.
-    Pending(CapabilityProof),
+    Pending(crate::grants::Grant),
 }
 
 /// The value under a key of one kind's tree.
@@ -716,7 +716,7 @@ pub(crate) enum Admit {
 pub(crate) enum Value {
     Commit(View<EncodedCommit>),
     Derive(View<EncodedDerive>),
-    Proof(CapabilityProof),
+    Proof(crate::grants::Grant),
     /// A held reference carries no value.
     Handle,
 }
@@ -775,8 +775,11 @@ pub(crate) fn admit_value(
 
 /// The proof a grant walk's VALUE carries under `key`: bytes that are no
 /// proof, or a proof under another proof's id, violate the walk.
-pub(crate) fn decode_proof(key: [u8; KEY_BYTES], bytes: &[u8]) -> anyhow::Result<CapabilityProof> {
-    let proof = CapabilityProof::from_bytes(bytes)?;
+pub(crate) fn decode_proof(
+    key: [u8; KEY_BYTES],
+    bytes: &[u8],
+) -> anyhow::Result<crate::grants::Grant> {
+    let proof = crate::grants::Grant::decode(bytes)?;
     if proof.id().raw != key {
         bail!("a proof under another proof's key");
     }
@@ -2734,6 +2737,13 @@ pub(crate) mod tests {
                     let ok = match event {
                         NetEvent::CollectionRecord(record) => self.store.insert(record).is_ok(),
                         NetEvent::CapabilityProof(proof) => self.store.insert_proof(proof).is_ok(),
+                        NetEvent::KeyedProof(proof) => {
+                            triblespace_core::repo::KeyedProofStore::insert_keyed_proof(
+                                &mut self.store,
+                                &proof,
+                            )
+                            .is_ok()
+                        }
                         NetEvent::Blob(blob) => self.store.put::<UnknownBlob, _>(blob).is_ok(),
                         NetEvent::Held { collection, handle } => {
                             self.store.note_held(
