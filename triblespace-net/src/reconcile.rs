@@ -32,7 +32,7 @@ use triblespace_core::repo::{
     WantStore,
 };
 
-use triblespace_core::repo::{KeyedProofRead, KeyedProofStore};
+use triblespace_core::repo::{KeyedCommitRead, KeyedCommitStore, KeyedProofRead, KeyedProofStore};
 use crate::peer::{Peer, PeerSnapshot};
 use crate::protocol::RawHash;
 
@@ -489,8 +489,13 @@ impl<T: StoreRead> Hydration<T> {
                     let evidence = evidence.get_or_insert_with(|| {
                         lineage
                             .iter()
-                            .flat_map(|&collection| index.awaited_lineage_in(collection))
-                            .map(|handle| handle.raw)
+                            .flat_map(|&collection| {
+                                index
+                                    .awaited_lineage_in(collection)
+                                    .into_iter()
+                                    .map(|handle| handle.raw)
+                                    .chain(keyed_evidence(&index, collection))
+                            })
                             .collect()
                     });
                     if evidence.contains(&handle) {
@@ -536,11 +541,21 @@ impl<T: StoreRead> Hydration<T> {
         // definition it names. Fetching these is what lets it decide. A
         // collection joining the selection asks this even of a snapshot
         // that did not change.
+        //
+        // Keyed claims are read from the same index, every time something
+        // changed: an unadmitted claim waits on exactly the blobs admission
+        // names, and once a proof or operand lands and it is accepted, its
+        // own references join. Nothing about a claim is remembered here.
         if changed || !fresh.is_empty() {
             for &collection in &lineage {
                 for handle in index.awaited_lineage_in(collection) {
                     if self.roots.insert(handle.raw) {
                         added.push(handle.raw);
+                    }
+                }
+                for handle in keyed_hydration_references(&index, collection) {
+                    if self.roots.insert(handle) {
+                        added.push(handle);
                     }
                 }
                 yield_after_turn(&mut turn).await;
@@ -578,6 +593,46 @@ fn hydration_references(
         vec![record.collection().raw]
     };
     references.into_iter()
+}
+
+/// The handles a collection's keyed COMMIT claims contribute to the
+/// hydration roots: what admission still waits to read for the claims it has
+/// not decided, and the references of each claim it accepted. A claim held
+/// back contributes only the blobs admission names; a data node that some
+/// other, accepted claim names is hydrated for that claim, not this one.
+fn keyed_hydration_references(
+    index: &triblespace_core::collection::coverage::CoverageIndex,
+    collection: CollectionHandle,
+) -> Vec<RawHash> {
+    index
+        .awaited_keyed_blobs_in(collection)
+        .into_iter()
+        .map(|handle| handle.raw)
+        .chain(
+            index
+                .accepted_keyed_commits_in(collection)
+                .flat_map(|claim| claim.blob_references())
+                .map(|handle| handle.raw),
+        )
+        .collect()
+}
+
+/// Blobs whose loss withdraws keyed admission: what it waits on, and the key
+/// and signature of each accepted claim.
+fn keyed_evidence(
+    index: &triblespace_core::collection::coverage::CoverageIndex,
+    collection: CollectionHandle,
+) -> Vec<RawHash> {
+    index
+        .awaited_keyed_blobs_in(collection)
+        .into_iter()
+        .map(|handle| handle.raw)
+        .chain(
+            index
+                .accepted_keyed_commits_in(collection)
+                .flat_map(|claim| [claim.public_key().raw, claim.signature().raw]),
+        )
+        .collect()
 }
 
 /// Bytes of pile replayed per [`climb`] step at a daemon's startup. Replay
@@ -859,13 +914,13 @@ impl Reconciler {
         S: BlobStore
             + CollectionStore
             + CapabilityProofStore
-            + KeyedProofStore
+            + KeyedProofStore + KeyedCommitStore
             + WantStore
             + StorageFlush
             + HeldStore
             + Send
             + 'static,
-        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
     {
         if peer.reconciler().mode != self.mode || peer.reconciler().collections != self.collections
         {
@@ -892,7 +947,7 @@ impl Reconciler {
     pub(crate) async fn tick_snapshot<S>(&mut self, snapshot: PeerSnapshot<S>) -> ReconcileStats
     where
         S: BlobStore + HeldStore + Send + 'static,
-        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
     {
         let mut stats = ReconcileStats::default();
         let requests: Vec<WantRequest> = match snapshot
@@ -1984,6 +2039,17 @@ mod tests {
         }
     }
 
+    impl KeyedCommitStore for LandingStore {
+        type KeyedCommitInsertError = <MemoryRepo as KeyedCommitStore>::KeyedCommitInsertError;
+
+        fn insert_keyed_commit(
+            &mut self,
+            commit: &triblespace_core::collection::KeyedCommit,
+        ) -> Result<(), Self::KeyedCommitInsertError> {
+            self.inner.insert_keyed_commit(commit)
+        }
+    }
+
     impl WantStore for LandingStore {
         type WantError = <MemoryRepo as WantStore>::WantError;
 
@@ -2936,13 +3002,13 @@ mod tests {
         S: BlobStore
             + CollectionStore
             + CapabilityProofStore
-            + KeyedProofStore
+            + KeyedProofStore + KeyedCommitStore
             + WantStore
             + StorageFlush
             + HeldStore
             + Send
             + 'static,
-        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+        S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
     {
         let mut fresh = Reconciler::new()
             .with_replication(ReplicationMode::Shallow, collections)

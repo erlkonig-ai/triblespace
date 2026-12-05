@@ -37,7 +37,8 @@ use triblespace_core::repo::memoryrepo::MemoryRepo;
 use triblespace_core::repo::pile::PileFile;
 use triblespace_core::collection::{HeldRead, HeldStore};
 use triblespace_core::repo::{
-    BlobChildren, BlobStore, BlobStorePut, CapabilityProofStore, KeyedProofRead, KeyedProofStore,
+    BlobChildren, BlobStore, BlobStorePut, CapabilityProofStore, KeyedCommitRead, KeyedCommitStore,
+    KeyedProofRead, KeyedProofStore,
     SnapshotSource, StorageFlush, StoreRead, WantStore,
 };
 use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
@@ -103,14 +104,14 @@ trait NodeStore:
     BlobStore
     + CollectionStore
     + CapabilityProofStore
-    + KeyedProofStore
+    + KeyedProofStore + KeyedCommitStore
     + WantStore
     + StorageFlush
     + HeldStore
     + Send
     + 'static
 where
-    Self::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    Self::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
 }
 
@@ -119,13 +120,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
 }
 
@@ -164,7 +165,7 @@ impl Fresh for PileStore {
 /// route, so it reaches only the keys its pile names.
 fn bring_up<T: Transport, S: NodeStore>(harness: Harness<T>, key: &SigningKey, store: S) -> Peer<S>
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     let (sender, receiver, wiring) = host::wire(EndpointId::from_raw(id(key)), key.verifying_key());
     tokio::task::spawn_local(host::run_host(
@@ -190,7 +191,7 @@ async fn until<S: NodeStore>(
     mut done: impl FnMut(&mut [&mut Peer<S>]) -> bool,
 ) -> Duration
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     let started = clock::mono_now();
     for _ in 0..seconds * 10 {
@@ -207,7 +208,7 @@ where
 
 async fn advance<S: NodeStore>(clock: &Arc<VirtualClock>, peers: &mut [&mut Peer<S>], seconds: u64)
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     for _ in 0..seconds * 10 {
         SimNet::step(clock, Duration::from_millis(100)).await;
@@ -226,7 +227,7 @@ struct Node<S> {
 
 impl<S: NodeStore + Fresh> Node<S>
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     fn new(key: &SigningKey, dirs: &mut Vec<tempfile::TempDir>) -> Self {
         let mut store = S::fresh(dirs);
@@ -333,7 +334,7 @@ impl Share {
     }
 
     /// Load the share into `store` locally: its blobs, then the proof.
-    fn load<S: BlobStorePut + KeyedProofStore>(&self, store: &mut S) {
+    fn load<S: BlobStorePut + KeyedProofStore + KeyedCommitStore>(&self, store: &mut S) {
         self.put_into(store);
         store.insert_keyed_proof(&self.proof).unwrap();
     }
@@ -341,7 +342,7 @@ impl Share {
 
 fn holds_keyed<S: NodeStore>(peer: &mut Peer<S>, collection: CollectionHandle, proof: &KeyedCapabilityProof) -> bool
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     peer.snapshot()
         .unwrap()
@@ -352,7 +353,7 @@ where
 
 fn keyed_count<S: NodeStore>(peer: &mut Peer<S>, collection: CollectionHandle) -> usize
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     peer.snapshot()
         .unwrap()
@@ -365,7 +366,7 @@ where
 /// READ admission of `other` was `Met`.
 fn sends_to<S: NodeStore>(peer: &Peer<S>, other: PeerId, collection: CollectionHandle) -> bool
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     peer.health().peerings.iter().any(|peering| {
         peering.peer == other && peering.collection == collection && peering.peered && peering.sends
@@ -375,7 +376,7 @@ where
 /// Whether `peer` receives `collection` from `other`.
 fn receives_from<S: NodeStore>(peer: &Peer<S>, other: PeerId, collection: CollectionHandle) -> bool
 where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     peer.health().peerings.iter().any(|peering| {
         peering.peer == other && peering.collection == collection && peering.peered && peering.receives
@@ -446,7 +447,7 @@ async fn delegated_shares_are_acquired_by_a_cold_receiver<S: NodeStore + Fresh>(
     seed: u64,
     backing: Backing,
 ) where
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     let net = SimNet::new(0x6B65_7900 ^ seed, SimConfig::default());
     let mut dirs = Vec::new();

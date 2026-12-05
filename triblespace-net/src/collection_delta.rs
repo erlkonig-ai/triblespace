@@ -5,7 +5,8 @@
 //! fingerprint ordering, and bounded `current - previous` selection. It deliberately
 //! does not resolve referenced blobs or decide READ/WRITE policy.
 //!
-//! Only foundations replicate: a collection's COMMITs and DERIVEs. A MERGE is
+//! Only foundations replicate: a collection's COMMITs, keyed COMMITs and
+//! DERIVEs. A MERGE is
 //! the signing host's own lattice node; it never enters a record PATCH, is
 //! never encoded for a peer, and a peer's MERGE is refused on decode.
 
@@ -18,16 +19,21 @@ use triblespace_core::collection::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordView, CollectionRecordFingerprint,
     CollectionRecordSelector, RecordDecodeError, RecordViewChanges, EncodedCommit, EncodedDerive,
 };
+use triblespace_core::collection::KeyedCommit;
 use triblespace_core::patch::{Blake3Merkle, Entry as PatchEntry, IdentitySchema, PATCH};
+use triblespace_core::repo::KeyedCommitRead;
 
 use crate::patch_repair::PatchSummary;
 
-/// Two canonical per-kind PATCH roots naming one exact collection.
+/// Three canonical per-kind PATCH roots naming one exact collection.
 #[derive(Clone, Debug)]
 pub struct CollectionRecordPatch {
     collection: CollectionHandle,
     commits: PATCH<32, IdentitySchema, View<EncodedCommit>, Blake3Merkle>,
     derives: PATCH<32, IdentitySchema, View<EncodedDerive>, Blake3Merkle>,
+    /// Signed keyed COMMIT claims by fingerprint, retained as received:
+    /// inclusion is structural, admission is each reader's own decision.
+    keyed: PATCH<32, IdentitySchema, KeyedCommit, Blake3Merkle>,
 }
 
 impl CollectionRecordPatch {
@@ -36,19 +42,67 @@ impl CollectionRecordPatch {
         self.collection
     }
 
-    /// Independent COMMIT and DERIVE summaries, never a synthetic union root.
-    pub fn summaries(&self) -> [PatchSummary; 2] {
-        [PatchSummary::from_patch(&self.commits), PatchSummary::from_patch(&self.derives)]
+    /// Independent COMMIT, DERIVE and keyed COMMIT summaries, never a
+    /// synthetic union root.
+    pub fn summaries(&self) -> [PatchSummary; 3] {
+        [
+            PatchSummary::from_patch(&self.commits),
+            PatchSummary::from_patch(&self.derives),
+            PatchSummary::from_patch(&self.keyed),
+        ]
     }
 
     /// Number of canonical records in this collection overlay.
     pub fn len(&self) -> u64 {
-        self.commits.len() + self.derives.len()
+        self.commits.len() + self.derives.len() + self.keyed.len()
     }
 
     /// Whether this collection overlay has no known records.
     pub fn is_empty(&self) -> bool {
-        self.commits.is_empty() && self.derives.is_empty()
+        self.commits.is_empty() && self.derives.is_empty() && self.keyed.is_empty()
+    }
+
+    /// The immutable keyed COMMIT fingerprint-to-claim relation.
+    pub fn keyed(&self) -> &PATCH<32, IdentitySchema, KeyedCommit, Blake3Merkle> {
+        &self.keyed
+    }
+
+    /// This PATCH with exactly the keyed COMMITs `snapshot` holds for its
+    /// collection. Claims are grow-only, so a prior PATCH whose keys all
+    /// remain is extended and its subtrees kept; otherwise it is rebuilt.
+    pub fn with_keyed_commits<R: KeyedCommitRead>(
+        mut self,
+        snapshot: &R,
+    ) -> Result<Self, CollectionRecordPatchError<R::KeyedCommitsError>> {
+        let claims = snapshot
+            .keyed_commits(self.collection)
+            .map_err(CollectionRecordPatchError::Store)?;
+        let mut current = PATCH::<32, IdentitySchema, (), Blake3Merkle>::new();
+        for claim in &claims {
+            if claim.collection() != self.collection {
+                return Err(CollectionRecordPatchError::Evidence(
+                    CollectionDeltaError::WrongCollection,
+                ));
+            }
+            current.insert(&PatchEntry::new(&claim.fingerprint().raw()));
+        }
+        let kept = self.keyed.iter_ordered().all(|key| current.get(key).is_some());
+        if !kept {
+            self.keyed = PATCH::new();
+        }
+        for claim in claims {
+            let key = claim.fingerprint().raw();
+            match self.keyed.get(&key) {
+                Some(existing) if *existing == claim => {}
+                Some(_) => {
+                    return Err(CollectionRecordPatchError::Evidence(
+                        CollectionDeltaError::FingerprintCollision(claim.fingerprint()),
+                    ))
+                }
+                None => self.keyed.insert(&PatchEntry::with_value(&key, claim)),
+            }
+        }
+        Ok(self)
     }
 
     /// Test oracle only: production readers use kind-directed typed access.
@@ -85,7 +139,7 @@ impl CollectionRecordPatch {
     }
 
     fn empty(collection: CollectionHandle) -> Self {
-        Self { collection, commits: PATCH::new(), derives: PATCH::new() }
+        Self { collection, commits: PATCH::new(), derives: PATCH::new(), keyed: PATCH::new() }
     }
 
     /// Exact bytes are checked before PATCH's key-only equality can shortcut.

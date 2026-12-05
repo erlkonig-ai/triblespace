@@ -32,7 +32,7 @@ use triblespace_core::collection::{
     collection_action_is_admitted_by_descriptor, collection_read_audience_by_policy, descriptor,
 };
 use triblespace_core::patch::{Blake3Merkle, Entry as PatchEntry, IdentitySchema, PATCH};
-use triblespace_core::repo::{BlobStoreGet, CapabilityProofRead};
+use triblespace_core::repo::{BlobStoreGet, CapabilityProofRead, KeyedCommitRead};
 use triblespace_core::trible::TribleSet;
 
 use crate::collection_delta::{
@@ -43,7 +43,7 @@ use crate::patch_repair::PatchSummary;
 const COLLECTION_REPAIR_ROOT_DOMAIN: &[u8] = b"triblespace.collection.repair-overlay\0";
 /// Version 6: records only (foundations, COMMIT and DERIVE). Version 5 also
 /// hashed the authorization evidence, version 3 the held set.
-const COLLECTION_REPAIR_ROOT_VERSION: u32 = 6;
+const COLLECTION_REPAIR_ROOT_VERSION: u32 = 7;
 
 type AuthorizationEvidencePatch = PATCH<64, IdentitySchema, CapabilityProof, Blake3Merkle>;
 
@@ -329,7 +329,7 @@ impl CollectionRepairOverlay {
         CollectionRepairOverlayError<R::RecordsError, R::ProofsError, R::GetError<Infallible>>,
     >
     where
-        R: BlobStoreGet + CapabilityProofRead + CollectionRead,
+        R: BlobStoreGet + CapabilityProofRead + CollectionRead + KeyedCommitRead,
     {
         let authorization_evidence = match previous_authorization {
             Some(evidence) => evidence.clone(),
@@ -352,7 +352,9 @@ impl CollectionRepairOverlay {
         let records = match previous_records {
             Some(records) => records.clone(),
             None => collection_record_patch(snapshot, collection)
-                .map_err(CollectionRepairOverlayError::Records)?,
+                .map_err(CollectionRepairOverlayError::Records)?
+                .with_keyed_commits(snapshot)
+                .map_err(|error| CollectionRepairOverlayError::KeyedCommits(Box::new(error)))?,
         };
         Ok(Self {
             collection,
@@ -370,13 +372,14 @@ impl CollectionRepairOverlay {
 /// Counts participate alongside roots so the digest commits to the same
 /// authenticated component summaries used by PATCH repair. Neither a record,
 /// count, nor component root is disclosed by this value.
-pub fn record_root(collection: CollectionHandle, records: [PatchSummary; 2]) -> [u8; 32] {
+pub fn record_root(collection: CollectionHandle, records: [PatchSummary; 3]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(COLLECTION_REPAIR_ROOT_DOMAIN);
     hasher.update(&COLLECTION_REPAIR_ROOT_VERSION.to_be_bytes());
     hasher.update(&collection.raw);
-    update_summary(&mut hasher, records[0]);
-    update_summary(&mut hasher, records[1]);
+    for summary in records {
+        update_summary(&mut hasher, summary);
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -512,6 +515,8 @@ pub enum CollectionRepairOverlayError<RecordsError, ProofsError, GetError> {
     Proofs(ProofsError),
     /// Canonical evidence construction found a proof-id collision.
     Evidence(CollectionAuthorizationEvidenceError),
+    /// The keyed COMMIT claims could not be read or were inconsistent.
+    KeyedCommits(Box<dyn Error + Send + Sync + 'static>),
 }
 
 impl<RecordsError, ProofsError, GetError> fmt::Display
@@ -527,6 +532,7 @@ where
             Self::Descriptor(source) => source.fmt(formatter),
             Self::Proofs(source) => write!(formatter, "enumerate capability proofs: {source}"),
             Self::Evidence(source) => source.fmt(formatter),
+            Self::KeyedCommits(source) => write!(formatter, "keyed COMMIT claims: {source}"),
         }
     }
 }
@@ -544,6 +550,7 @@ where
             Self::Descriptor(source) => Some(source),
             Self::Proofs(source) => Some(source),
             Self::Evidence(source) => Some(source),
+            Self::KeyedCommits(source) => Some(source.as_ref()),
         }
     }
 }
@@ -565,7 +572,7 @@ pub fn collection_repair_overlay<R>(
     CollectionRepairOverlayError<R::RecordsError, R::ProofsError, R::GetError<Infallible>>,
 >
 where
-    R: BlobStoreGet + CapabilityProofRead + CollectionRead,
+    R: BlobStoreGet + CapabilityProofRead + CollectionRead + KeyedCommitRead,
 {
     CollectionRepairOverlay::observe(snapshot, collection, None, None)
 }

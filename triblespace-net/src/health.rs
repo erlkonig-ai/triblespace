@@ -34,13 +34,14 @@ pub struct RepairFrontier {
     pub wake_root: [u8; 32],
     pub commits: PatchSummary,
     pub derives: PatchSummary,
+    pub keyed: PatchSummary,
 }
 
 impl RepairFrontier {
     /// Equality of the collection's records, independent of caching.
     /// Demand and shallow peers may intentionally retain different bodies.
     pub fn same_evidence(&self, other: &Self) -> bool {
-        self.commits == other.commits && self.derives == other.derives
+        self.commits == other.commits && self.derives == other.derives && self.keyed == other.keyed
     }
 }
 
@@ -50,6 +51,7 @@ impl From<CollectionRepairManifest> for RepairFrontier {
             wake_root: manifest.wake_root,
             commits: manifest.commits,
             derives: manifest.derives,
+            keyed: manifest.keyed,
         }
     }
 }
@@ -89,6 +91,7 @@ impl Ends {
 pub struct Roots {
     pub commits: Option<PatchSummary>,
     pub derives: Option<PatchSummary>,
+    pub keyed: Option<PatchSummary>,
 }
 
 impl Roots {
@@ -96,13 +99,20 @@ impl Roots {
         match kind {
             WalkKind::Commit => self.commits = Some(root),
             WalkKind::Derive => self.derives = Some(root),
+            WalkKind::KeyedCommit => self.keyed = Some(root),
             WalkKind::Authorization | WalkKind::References => {}
         }
     }
 
-    /// Whether both record roots are those of `frontier`.
+    /// Whether the record roots are those of `frontier`. A side holding no
+    /// keyed claim opens no keyed walk, so an empty keyed tree is held
+    /// without one.
     pub fn hold(&self, frontier: &RepairFrontier) -> bool {
-        self.commits == Some(frontier.commits) && self.derives == Some(frontier.derives)
+        self.commits == Some(frontier.commits)
+            && self.derives == Some(frontier.derives)
+            && self
+                .keyed
+                .map_or(frontier.keyed.leaf_count() == 0, |keyed| keyed == frontier.keyed)
     }
 }
 
@@ -175,7 +185,9 @@ impl PeerHealth {
             WalkKind::Commit => 0,
             WalkKind::Derive => 1,
             // Neither held-blob availability nor grants are record health.
-            WalkKind::Authorization | WalkKind::References => return,
+            // Keyed walks run only where claims exist: no fresh-completion
+            // component of their own yet.
+            WalkKind::KeyedCommit | WalkKind::Authorization | WalkKind::References => return,
         };
         self.received_complete_at[component] = (landed && root.is_some()).then_some(at);
     }
@@ -603,6 +615,7 @@ mod tests {
         RepairFrontier {
             wake_root: [byte; 32],
             derives: PatchSummary::new(None, 0).unwrap(),
+            keyed: PatchSummary::new(None, 0).unwrap(),
             commits: PatchSummary::new(Some([byte; 32]), count).unwrap(),
         }
     }

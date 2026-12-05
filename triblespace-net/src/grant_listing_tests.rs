@@ -791,6 +791,7 @@ fn no_records() -> crate::health::RepairFrontier {
         wake_root: [0; 32],
         commits: empty,
         derives: empty,
+        keyed: empty,
     }
 }
 

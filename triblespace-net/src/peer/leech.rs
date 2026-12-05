@@ -1,6 +1,6 @@
 //! Exact acquisition and local storage, without serving the local inventory.
 
-use triblespace_core::repo::{KeyedProofRead, KeyedProofStore};
+use triblespace_core::repo::{KeyedCommitRead, KeyedCommitStore, KeyedProofRead, KeyedProofStore};
 use super::*;
 
 /// A locally writable store with lazy exact-blob acquisition and no pile serving.
@@ -28,13 +28,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     // This field is visible only inside the parent peer module. Production
     // construction below always starts dormant, and no Leech method installs a
@@ -47,13 +47,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     /// Attach lazy exact acquisition without starting a host or serving the
     /// pile. The endpoint authenticates with the ML-DSA-44 `identity`; the
@@ -138,13 +138,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type Snapshot = PeerSnapshot<S>;
     type SnapshotError = PeerSnapshotError<S::SnapshotError>;
@@ -159,13 +159,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type AcquireError = PeerAcquireError;
 
@@ -188,13 +188,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type PutError = S::PutError;
 
@@ -213,13 +213,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type InsertError = <S as CollectionStore>::InsertError;
 
@@ -236,13 +236,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type InsertError = <S as CapabilityProofStore>::InsertError;
 
@@ -259,13 +259,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type KeyedInsertError = <S as KeyedProofStore>::KeyedInsertError;
 
@@ -274,18 +274,38 @@ where
     }
 }
 
-impl<S> StorageFlush for Leech<S>
+impl<S> KeyedCommitStore for Leech<S>
 where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
+{
+    type KeyedCommitInsertError = <S as KeyedCommitStore>::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(&mut self, commit: &triblespace_core::collection::KeyedCommit) -> Result<(), Self::KeyedCommitInsertError> {
+        self.peer.insert_keyed_commit(commit)
+    }
+}
+
+impl<S> StorageFlush for Leech<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedProofStore + KeyedCommitStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type Error = <S as StorageFlush>::Error;
 
@@ -299,14 +319,14 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + StorageClose
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type Error = <S as StorageClose>::Error;
 

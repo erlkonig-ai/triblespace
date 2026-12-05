@@ -1749,6 +1749,11 @@ pub(crate) async fn run<T: Transport, S: Service, R>(
             () = push_due => {
                 for (peer, collection, kind) in schedules.poll(crate::clock::mono_now()) {
                     walks.open(peer, collection, kind);
+                    // Keyed claims ride the COMMIT opportunity; the walks
+                    // start one only where this side holds some.
+                    if kind == crate::walk::WalkKind::Commit {
+                        walks.open(peer, collection, crate::walk::WalkKind::KeyedCommit);
+                    }
                 }
             }
             Some((peer, connected)) = dialled.recv() => peerings.dialled(peer, connected),

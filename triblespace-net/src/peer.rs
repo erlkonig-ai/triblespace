@@ -30,7 +30,7 @@ use triblespace_core::repo::{
     WantStore,
 };
 
-use triblespace_core::repo::{KeyedProofRead, KeyedProofStore};
+use triblespace_core::repo::{KeyedCommitRead, KeyedCommitStore, KeyedProofRead, KeyedProofStore};
 use crate::channel::{MAX_ADMISSION_BRIDGE_BATCHES, NetEvent};
 use crate::host::{self, ActiveCollections, HostStarted, NetReceiver, NetSender, StoreSnapshot};
 use crate::landing::Land;
@@ -355,7 +355,7 @@ struct Publication<T> {
 impl<S> Serving<S>
 where
     S: SnapshotSource,
-    S::Snapshot: StoreRead + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     /// Publish one serving snapshot of `snapshot`, unless nothing it is built
     /// from changed since the last one and nothing was `received`.
@@ -434,8 +434,8 @@ struct Lander<S: SnapshotSource>(Weak<Serving<S>>);
 
 impl<S> Land for Lander<S>
 where
-    S: BlobStore + CollectionStore + CapabilityProofStore + KeyedProofStore + HeldStore + Send + 'static,
-    S::Snapshot: StoreRead + HeldRead + KeyedProofRead,
+    S: BlobStore + CollectionStore + CapabilityProofStore + KeyedProofStore + KeyedCommitStore + HeldStore + Send + 'static,
+    S::Snapshot: StoreRead + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     fn land(&self, events: Vec<NetEvent>) -> Vec<bool> {
         let Some(serving) = self.0.upgrade() else {
@@ -453,6 +453,7 @@ where
                 NetEvent::CollectionRecord(record) => store.insert(record).is_ok(),
                 NetEvent::CapabilityProof(proof) => store.insert_proof(proof).is_ok(),
                 NetEvent::KeyedProof(proof) => store.insert_keyed_proof(&proof).is_ok(),
+                NetEvent::KeyedCommit(claim) => store.insert_keyed_commit(&claim).is_ok(),
                 NetEvent::Blob(blob) => store.put::<UnknownBlob, _>(blob).is_ok(),
                 NetEvent::Held { collection, handle } => {
                     store.note_held(collection, Inline::new(handle));
@@ -506,13 +507,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     store: Arc<Mutex<Option<S>>>,
     sender: NetSender<S::Snapshot>,
@@ -539,13 +540,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     /// Spawn a production host whose endpoint authenticates with the
     /// ML-DSA-44 `identity` and whose pile is configured under `authority`.
@@ -1096,6 +1097,11 @@ where
                             tracing::warn!(%error, "admitting keyed authorization proof failed")
                         }
                     }
+                    NetEvent::KeyedCommit(claim) => {
+                        if let Err(error) = store.insert_keyed_commit(&claim) {
+                            tracing::warn!(%error, "retaining keyed COMMIT claim failed")
+                        }
+                    }
                 }
             }
         }
@@ -1253,13 +1259,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type AcquireError = PeerAcquireError;
 
@@ -1282,13 +1288,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type InsertError = <S as CollectionStore>::InsertError;
 
@@ -1305,13 +1311,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type InsertError = <S as CapabilityProofStore>::InsertError;
 
@@ -1328,13 +1334,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type KeyedInsertError = <S as KeyedProofStore>::KeyedInsertError;
 
@@ -1346,18 +1352,41 @@ where
     }
 }
 
-impl<S> BlobStorePut for Peer<S>
+impl<S> KeyedCommitStore for Peer<S>
 where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
+{
+    type KeyedCommitInsertError = <S as KeyedCommitStore>::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(
+        &mut self,
+        commit: &triblespace_core::collection::KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.store().insert_keyed_commit(commit)
+    }
+}
+
+impl<S> BlobStorePut for Peer<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedProofStore + KeyedCommitStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type PutError = S::PutError;
 
@@ -1376,13 +1405,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type Snapshot = PeerSnapshot<S>;
     type SnapshotError = PeerSnapshotError<S::SnapshotError>;
@@ -1402,13 +1431,13 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type Error = <S as StorageFlush>::Error;
 
@@ -1422,14 +1451,14 @@ where
     S: BlobStore
         + CollectionStore
         + CapabilityProofStore
-        + KeyedProofStore
+        + KeyedProofStore + KeyedCommitStore
         + WantStore
         + StorageFlush
         + StorageClose
         + HeldStore
         + Send
         + 'static,
-    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     type Error = <S as StorageClose>::Error;
 

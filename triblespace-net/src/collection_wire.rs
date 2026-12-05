@@ -20,6 +20,7 @@ pub(crate) struct CollectionRepairManifest {
     pub(crate) wake_root: [u8; 32],
     pub(crate) commits: PatchSummary,
     pub(crate) derives: PatchSummary,
+    pub(crate) keyed: PatchSummary,
 }
 
 pub(crate) fn manifest(overlay: &CollectionRepairOverlay) -> CollectionRepairManifest {
@@ -27,5 +28,6 @@ pub(crate) fn manifest(overlay: &CollectionRepairOverlay) -> CollectionRepairMan
         wake_root: overlay.wake_root(),
         commits: overlay.records().summaries()[0],
         derives: overlay.records().summaries()[1],
+        keyed: overlay.records().summaries()[2],
     }
 }

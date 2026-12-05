@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Signed keyed COMMITs travel between hosts. Each collection's record PATCH
+  has a third, independent keyed COMMIT PATCH in its wake root (version 7),
+  manifest and health frontier, walked as its own kind (wire 4) only by a
+  side that holds a claim. A received claim is checked structurally (length,
+  tag, walked collection, fingerprint equal to its key) and retained through
+  `insert_keyed_commit` on Pile, MemoryRepo and the Covered, ObservedStore
+  and Repairing wrappers; admission stays the reader's. Shallow hydration
+  fetches what keyed admission awaits and the references of accepted claims
+  only. Repairing snapshots forward keyed replay evidence, and a keyed-only
+  append wakes a reader of the collection's foundations.
+
 - Frozen coverage indexes expose exact accepted keyed COMMITs and only the
   missing operands their admission decisions require. Pending proof counts
   stay separate from legacy backlog; detached arrivals and evidence loss

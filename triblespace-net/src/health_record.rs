@@ -618,6 +618,7 @@ mod tests {
             wake_root: [5; 32],
             commits: PatchSummary::new(Some([5; 32]), 10).unwrap(),
             derives: PatchSummary::new(None, 0).unwrap(),
+            keyed: PatchSummary::new(None, 0).unwrap(),
         };
         sample.collections.push(CollectionHealth {
             collection,

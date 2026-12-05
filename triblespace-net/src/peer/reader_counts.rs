@@ -333,6 +333,14 @@ impl<S: triblespace_core::repo::KeyedProofStore> triblespace_core::repo::KeyedPr
     }
 }
 
+impl<S: triblespace_core::repo::KeyedCommitStore> triblespace_core::repo::KeyedCommitStore for Counted<S> {
+    type KeyedCommitInsertError = S::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(&mut self, commit: &triblespace_core::collection::KeyedCommit) -> Result<(), Self::KeyedCommitInsertError> {
+        self.inner.insert_keyed_commit(commit)
+    }
+}
+
 impl<R: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedProofRead for Counted<R> {
     type KeyedProofsError = R::KeyedProofsError;
 
@@ -341,6 +349,17 @@ impl<R: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedPro
         resource: triblespace_core::capability::CapabilityResource,
     ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
         self.inner.keyed_proofs(resource)
+    }
+}
+
+impl<R: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCommitRead for Counted<R> {
+    type KeyedCommitsError = R::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<Vec<triblespace_core::collection::KeyedCommit>, Self::KeyedCommitsError> {
+        self.inner.keyed_commits(collection)
     }
 }
 

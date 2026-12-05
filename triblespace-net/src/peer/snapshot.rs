@@ -478,6 +478,20 @@ where
     }
 }
 
+impl<S: SnapshotSource> triblespace_core::repo::KeyedCommitRead for PeerSnapshot<S>
+where
+    S::Snapshot: triblespace_core::repo::KeyedCommitRead,
+{
+    type KeyedCommitsError = <S::Snapshot as triblespace_core::repo::KeyedCommitRead>::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<Vec<triblespace_core::collection::KeyedCommit>, Self::KeyedCommitsError> {
+        self.frozen.keyed_commits(collection)
+    }
+}
+
 impl<S: SnapshotSource> WantRead for PeerSnapshot<S>
 where
     S::Snapshot: WantRead,

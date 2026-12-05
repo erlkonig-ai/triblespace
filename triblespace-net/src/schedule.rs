@@ -193,7 +193,7 @@ impl Schedules {
                 landed,
             } => (collection, kind, Some(landed)),
         };
-        if !matches!(kind, WalkKind::Commit | WalkKind::Derive) {
+        if !matches!(kind, WalkKind::Commit | WalkKind::Derive | WalkKind::KeyedCommit) {
             return;
         }
         let Some(scheduled) = self.collections.get_mut(&collection.raw) else {

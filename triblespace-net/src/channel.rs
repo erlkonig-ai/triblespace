@@ -30,6 +30,10 @@ pub(crate) enum NetEvent {
     /// here when its grant walk let it land. The store verifies them again
     /// on insertion; the proof confers nothing until admission decides.
     KeyedProof(KeyedCapabilityProof),
+    /// One signed keyed COMMIT claim, structurally checked against its walk
+    /// key and collection. It is retained as received; whether it is
+    /// admitted is decided by each reader against the store.
+    KeyedCommit(triblespace_core::collection::KeyedCommit),
     /// A peer holds the blob in the collection. If it is resident at the
     /// next snapshot, it joins the collection's held set here too.
     Held {
@@ -47,6 +51,7 @@ impl NetEvent {
             Self::CollectionRecord(record) => 1 + record.dense_len(),
             Self::CapabilityProof(proof) => proof.as_bytes().len(),
             Self::KeyedProof(proof) => proof.as_bytes().len(),
+            Self::KeyedCommit(_) => triblespace_core::collection::KEYED_COMMIT_BYTES_LEN,
             Self::Held { .. } => 64,
         }
     }
@@ -71,6 +76,10 @@ impl std::fmt::Debug for NetEvent {
             Self::KeyedProof(proof) => formatter
                 .debug_tuple("KeyedProof")
                 .field(proof)
+                .finish(),
+            Self::KeyedCommit(claim) => formatter
+                .debug_tuple("KeyedCommit")
+                .field(claim)
                 .finish(),
             Self::Held { collection, handle } => formatter
                 .debug_struct("Held")

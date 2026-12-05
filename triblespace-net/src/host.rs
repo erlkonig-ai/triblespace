@@ -47,7 +47,7 @@ use crate::collection_delta::update_collection_record_patch;
 use crate::collection_wire::manifest;
 use crate::connection::{ConnectionTable, RESET_UNKNOWN, ReconEvent, Service};
 use crate::grants::GrantIndex;
-use triblespace_core::repo::KeyedProofRead;
+use triblespace_core::repo::{KeyedCommitRead, KeyedProofRead};
 use crate::health::{CollectionHealth, Health, HealthSnapshot, StoreHealth};
 use crate::landing::{Land, LandSlot};
 use crate::protocol::{
@@ -195,7 +195,7 @@ impl HostStarted {
 /// grant index, Prefix only, so no component cache serves them.
 pub(crate) struct CollectionSnapshot {
     repair: Arc<CollectionRepairOverlay>,
-    caches: [Arc<crate::riblt_cache::Generation>; 3],
+    caches: [Arc<crate::riblt_cache::Generation>; 4],
     /// The store published a held set for the collection. One it has not
     /// published -- untracked, or tracked and not yet settled -- is unknown,
     /// not empty, and no references exchange runs on it either way.
@@ -256,6 +256,7 @@ impl CollectionSnapshot {
             advance(0, WalkKind::Commit)?,
             advance(1, WalkKind::References)?,
             advance(2, WalkKind::Derive)?,
+            advance(3, WalkKind::KeyedCommit)?,
         ];
         Ok(Self {
             repair,
@@ -288,6 +289,7 @@ impl CollectionSnapshot {
             WalkKind::Commit => 0,
             WalkKind::References => 1,
             WalkKind::Derive => 2,
+            WalkKind::KeyedCommit => 3,
             WalkKind::Authorization => unreachable!("grant walks keep no component cache"),
         }]
         .clone()
@@ -357,7 +359,7 @@ impl<R> StoreSnapshot<R> {
         changes: StoreChanges,
     ) -> anyhow::Result<Self>
     where
-        R: StoreRead + HeldRead + KeyedProofRead + Clone,
+        R: StoreRead + HeldRead + KeyedProofRead + KeyedCommitRead + Clone,
     {
         let mut collections = CollectionSnapshotIndex::new();
         let bearer_locators = match (previous_store, previous) {
@@ -448,11 +450,14 @@ impl<R> StoreSnapshot<R> {
                 (Some(before), Some(prior))
                     if relevant.contains(StoreChanges::COLLECTION_RECORDS) =>
                 {
-                    Some(update_collection_record_patch(
-                        &observed,
-                        &ObservedStore::new(before.clone()),
-                        prior.repair.records(),
-                    )?)
+                    Some(
+                        update_collection_record_patch(
+                            &observed,
+                            &ObservedStore::new(before.clone()),
+                            prior.repair.records(),
+                        )?
+                        .with_keyed_commits(&observed)?,
+                    )
                 }
                 _ => None,
             };
