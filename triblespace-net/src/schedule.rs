@@ -235,6 +235,10 @@ impl Schedules {
                 }
                 starts.push((*peer, collection, WalkKind::Commit));
                 starts.push((*peer, collection, WalkKind::Derive));
+                // Keyed claims at the same opportunities, held or not: an
+                // empty keyed tree received is the evidence that the peer
+                // has no claim to deliver.
+                starts.push((*peer, collection, WalkKind::KeyedCommit));
                 if neighbour.full {
                     starts.push((*peer, collection, WalkKind::References));
                 }
@@ -287,7 +291,7 @@ mod tests {
             .collect()
     }
 
-    /// A timer's opportunity exchanges the two record trees with every
+    /// A timer's opportunity exchanges the three record trees with every
     /// neighbour this side sends to or receives from, and the references
     /// tree only with one it replicates the collection in full with. Grants
     /// are not the schedule's: no authorization tree is exchanged. A
@@ -309,6 +313,7 @@ mod tests {
             [
                 (c, WalkKind::Commit),
                 (c, WalkKind::Derive),
+                (c, WalkKind::KeyedCommit),
                 (c, WalkKind::References)
             ]
         );
@@ -322,11 +327,18 @@ mod tests {
         );
         let starts = advance(&mut node, &mut now, Duration::from_secs(4));
         let to_b = to(&starts, B);
-        assert!(!to_b.is_empty() && to_b.len() <= 4, "{to_b:?}");
-        for pair in to_b.chunks(2) {
-            assert_eq!(pair, [(c, WalkKind::Commit), (c, WalkKind::Derive)]);
+        assert!(!to_b.is_empty() && to_b.len() <= 6, "{to_b:?}");
+        for trees in to_b.chunks(3) {
+            assert_eq!(
+                trees,
+                [
+                    (c, WalkKind::Commit),
+                    (c, WalkKind::Derive),
+                    (c, WalkKind::KeyedCommit)
+                ]
+            );
         }
-        assert_eq!(to(&starts, A).len() / 3, to_b.len() / 2);
+        assert_eq!(to(&starts, A).len() / 4, to_b.len() / 3);
     }
 
     #[test]
@@ -422,7 +434,14 @@ mod tests {
             now,
         );
         let starts = advance(&mut node, &mut now, Duration::from_secs(2));
-        assert_eq!(to(&starts, B), [(c, WalkKind::Commit), (c, WalkKind::Derive)]);
+        assert_eq!(
+            to(&starts, B),
+            [
+                (c, WalkKind::Commit),
+                (c, WalkKind::Derive),
+                (c, WalkKind::KeyedCommit)
+            ]
+        );
         // Twelve seconds on, the interval has doubled past the minimum, so
         // a reset would move the deadline. A receive during which the root
         // did not change resets nothing, landed or not, a references receive

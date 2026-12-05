@@ -328,12 +328,8 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         }
         self.selected.get(&collection.raw)?;
         let pinned = self.exchangeable(collection, kind)?;
-        // Keyed claims are pushed by a side that holds some; a side without
-        // any joins an incoming exchange, so collections that never see one
-        // walk exactly as before.
-        if kind == WalkKind::KeyedCommit && pinned.repair().records().keyed().is_empty() {
-            return None;
-        }
+        // Keyed claims walk like DERIVE records, held or not: a receive of
+        // an empty keyed tree is the evidence that none is owed.
         let reader = self.snapshot.as_ref()?.store();
         let sends = self.sends(peer, &pinned, reader);
         let receives = self.receives(peer, &pinned, reader);

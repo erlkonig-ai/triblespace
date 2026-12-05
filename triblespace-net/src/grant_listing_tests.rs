@@ -886,6 +886,7 @@ fn health_reports_the_grant_index_root_and_the_peer_s_listing() {
         pair.pushed(now, WalkKind::Derive, empty.derives, true);
         pair.received(now, WalkKind::Commit, Some(empty.commits), true);
         pair.received(now, WalkKind::Derive, Some(empty.derives), true);
+        pair.received(now, WalkKind::KeyedCommit, Some(empty.keyed), true);
     });
     let age = std::time::Duration::from_secs(180);
     assert_eq!(health.snapshot().pair(c, id(&owner), now, age), PairState::Current);

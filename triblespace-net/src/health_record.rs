@@ -333,10 +333,19 @@ pub fn measurements(
                         grants?.peers.iter().find(|listing| listing.peer == *peer)?.listed
                     });
                     Evidence {
-                        local_records: local.map(|frontier| frontier.commits.leaf_count() + frontier.derives.leaf_count()),
+                        local_records: local.map(|frontier| {
+                            frontier.commits.leaf_count()
+                                + frontier.derives.leaf_count()
+                                + frontier.keyed.leaf_count()
+                        }),
                         local_authorizations: grants.map(|grants| grants.local.leaf_count()),
-                        remote_records: remote
-                            .and_then(|roots| Some(roots.commits?.leaf_count() + roots.derives?.leaf_count())),
+                        remote_records: remote.and_then(|roots| {
+                            Some(
+                                roots.commits?.leaf_count()
+                                    + roots.derives?.leaf_count()
+                                    + roots.keyed?.leaf_count(),
+                            )
+                        }),
                         remote_authorizations: listed.map(|listed| listed.leaf_count()),
                         ..Evidence::default()
                     }

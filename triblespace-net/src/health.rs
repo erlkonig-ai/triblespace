@@ -105,14 +105,13 @@ impl Roots {
     }
 
     /// Whether the record roots are those of `frontier`. A side holding no
-    /// keyed claim opens no keyed walk, so an empty keyed tree is held
-    /// without one.
+    /// keyed claim has none to deliver, so its keyed push is satisfied
+    /// whatever the peer last confirmed; that confirmation stays as
+    /// last-observed evidence.
     pub fn hold(&self, frontier: &RepairFrontier) -> bool {
         self.commits == Some(frontier.commits)
             && self.derives == Some(frontier.derives)
-            && self
-                .keyed
-                .map_or(frontier.keyed.leaf_count() == 0, |keyed| keyed == frontier.keyed)
+            && (frontier.keyed.leaf_count() == 0 || self.keyed == Some(frontier.keyed))
     }
 }
 
@@ -136,9 +135,10 @@ pub struct PeerHealth {
     /// What the peer pushed that landed whole here.
     pub received: Roots,
     /// Latest successful completion of each record receive component
-    /// (COMMIT, DERIVE), cleared on its failure or disconnection. Roots above
-    /// remain last-landed diagnostics, not fresh-completion evidence.
-    received_complete_at: [Option<Mono>; 2],
+    /// (COMMIT, DERIVE, keyed COMMIT), cleared on its failure or
+    /// disconnection. Roots above remain last-landed diagnostics, not
+    /// fresh-completion evidence.
+    received_complete_at: [Option<Mono>; 3],
 }
 
 impl PeerHealth {
@@ -150,7 +150,7 @@ impl PeerHealth {
             confirmed: Roots::default(),
             receives: Ends::default(),
             received: Roots::default(),
-            received_complete_at: [None; 2],
+            received_complete_at: [None; 3],
         }
     }
 
@@ -184,10 +184,11 @@ impl PeerHealth {
         let component = match kind {
             WalkKind::Commit => 0,
             WalkKind::Derive => 1,
+            // Keyed walks run at every opportunity, held claims or not: a
+            // landed empty keyed tree is evidence too.
+            WalkKind::KeyedCommit => 2,
             // Neither held-blob availability nor grants are record health.
-            // Keyed walks run only where claims exist: no fresh-completion
-            // component of their own yet.
-            WalkKind::KeyedCommit | WalkKind::Authorization | WalkKind::References => return,
+            WalkKind::Authorization | WalkKind::References => return,
         };
         self.received_complete_at[component] = (landed && root.is_some()).then_some(at);
     }
@@ -195,7 +196,7 @@ impl PeerHealth {
     pub(crate) fn disconnected(&mut self) {
         // Keep last-confirmed/landed roots as diagnostics, as before. Only
         // receive completion needs fresh evidence on the next connection.
-        self.received_complete_at = [None; 2];
+        self.received_complete_at = [None; 3];
     }
 }
 
@@ -406,8 +407,8 @@ impl HealthSnapshot {
 
     /// Pairwise evidence only: `Current` once, where this side sends, the
     /// peer confirmed the records this side serves now and listed its root
-    /// of C's grants, and, where it receives, each COMMIT/DERIVE receive
-    /// component completed successfully within `max_age` and the peer's
+    /// of C's grants, and, where it receives, each COMMIT/DERIVE/keyed
+    /// receive component completed successfully within `max_age` and the peer's
     /// listed root of C's grants is this side's. Empty components must
     /// complete too; a different kind's success cannot mask failure.
     /// References never establish or invalidate receive-component
