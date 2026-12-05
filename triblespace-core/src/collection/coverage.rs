@@ -1644,6 +1644,19 @@ impl CoverageIndex {
             .map(|(_, claim)| claim)
     }
 
+    /// Whether any of `previous`, keyed claims of `collection` an earlier
+    /// decision accepted, is no longer accepted here.
+    pub(crate) fn lost_keyed_acceptance(
+        &self,
+        collection: CollectionHandle,
+        previous: &[super::KeyedCommit],
+    ) -> bool {
+        previous.iter().any(|claim| {
+            self.accepted_keyed_commits_in(collection)
+                .all(|still| still != claim)
+        })
+    }
+
     /// Missing blobs that could change a keyed admission decision in this
     /// snapshot. A cold collection first needs its descriptor; thereafter
     /// these are exactly the dependencies returned by the WRITE decision.

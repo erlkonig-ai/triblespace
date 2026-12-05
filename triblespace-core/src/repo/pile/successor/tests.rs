@@ -1096,3 +1096,276 @@ fn a_keyed_claim_losing_its_only_admission_support_leaves_the_carried_view() {
 fn an_independently_admitted_copy_of_the_same_data_stays_visible_after_partial_loss() {
     selective_admission_loss(true);
 }
+
+/// A read error injected into one collection's keyed evidence; every other
+/// read passes through unchanged.
+#[derive(Debug)]
+enum InjectedRead<E> {
+    Inner(E),
+    Injected,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for InjectedRead<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inner(error) => error.fmt(f),
+            Self::Injected => f.write_str("injected keyed evidence read failure"),
+        }
+    }
+}
+
+impl<E: std::error::Error> std::error::Error for InjectedRead<E> {}
+
+/// A snapshot whose keyed evidence read for `fail` returns an error.
+struct FailingKeyed<T> {
+    inner: T,
+    fail: CollectionHandle,
+}
+
+impl<T: crate::collection::CollectionRead> crate::collection::CollectionRead for FailingKeyed<T> {
+    type RecordsError = InjectedRead<T::RecordsError>;
+    type RecordIter<'a>
+        = Box<dyn Iterator<Item = Result<crate::collection::CollectionRecord, Self::RecordsError>> + 'a>
+    where
+        Self: 'a;
+
+    fn records<'a>(&'a self) -> Result<Self::RecordIter<'a>, Self::RecordsError> {
+        let records = self.inner.records().map_err(InjectedRead::Inner)?;
+        Ok(Box::new(
+            records.map(|record| record.map_err(InjectedRead::Inner)),
+        ))
+    }
+
+    fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
+        self.inner.collections().map_err(InjectedRead::Inner)
+    }
+
+    fn select_records(
+        &self,
+        selectors: &BTreeSet<CollectionRecordSelector>,
+    ) -> Result<Vec<crate::collection::CollectionRecord>, Self::RecordsError> {
+        self.inner
+            .select_records(selectors)
+            .map_err(InjectedRead::Inner)
+    }
+}
+
+impl<T: crate::collection::covered::RecordDelta> crate::collection::covered::RecordDelta
+    for FailingKeyed<T>
+{
+    fn for_each_record_since(
+        &self,
+        since: Option<&Self>,
+        each: &mut dyn FnMut(&crate::collection::CollectionRecord),
+    ) {
+        self.inner
+            .for_each_record_since(since.map(|since| &since.inner), each)
+    }
+
+    fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+        self.inner
+            .keyed_replay_collections(before.map(|before| &before.inner))
+    }
+
+    fn keyed_replay_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
+        if collection == self.fail {
+            return Err(InjectedRead::Injected);
+        }
+        self.inner
+            .keyed_replay_evidence(collection)
+            .map_err(InjectedRead::Inner)
+    }
+}
+
+impl<T: BlobStoreGet> BlobStoreGet for FailingKeyed<T> {
+    type GetError<E: std::error::Error + Send + Sync + 'static> = T::GetError<E>;
+
+    fn get<V, S>(
+        &self,
+        handle: Inline<Handle<S>>,
+    ) -> Result<V, Self::GetError<<V as crate::blob::TryFromBlob<S>>::Error>>
+    where
+        S: crate::blob::BlobEncoding + 'static,
+        V: crate::blob::TryFromBlob<S>,
+        Handle<S>: crate::inline::InlineEncoding,
+    {
+        self.inner.get(handle)
+    }
+}
+
+impl<T: crate::repo::CapabilityProofRead> crate::repo::CapabilityProofRead for FailingKeyed<T> {
+    type ProofsError = T::ProofsError;
+    type ProofIter<'a>
+        = T::ProofIter<'a>
+    where
+        Self: 'a;
+
+    fn proofs<'a>(&'a self) -> Result<Self::ProofIter<'a>, Self::ProofsError> {
+        self.inner.proofs()
+    }
+}
+
+/// A re-decision that learns one collection lost a keyed acceptance and then
+/// fails to read another collection's keyed evidence must not leave the
+/// first marked decided. A later successful read of the same observation
+/// must equal a fresh view, not expose the lost claim's foundation.
+#[test]
+fn a_failed_keyed_read_after_a_lost_acceptance_leaves_no_stale_foundation() {
+    use crate::blob::encodings::UnknownBlob;
+    use crate::collection::covered::Covered;
+    use crate::collection::CoverageRead;
+    use crate::repo::hybridstore::HybridStore;
+    use crate::repo::memoryrepo::MemoryRepo;
+    use crate::repo::{BlobStoreKeep, BlobStoreList};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("failed-read-after-loss.pile");
+    std::fs::File::create(&path).unwrap();
+    let root = Signer::ml_dsa_44_from_seed(&[41; 32]).unwrap();
+    let author = Signer::ml_dsa_44_from_seed(&[42; 32]).unwrap();
+    let mut records = super::super::Pile::open(&path).unwrap();
+    let mut registered = Vec::new();
+    for name in ["lossy or failing one", "lossy or failing two"] {
+        registered.push(
+            records
+                .register_collection::<SimpleArchive>(
+                    descriptor::named_with_policies::<SimpleArchive>(
+                        name,
+                        quorum_binding(
+                            entity! { capability_action: ACTION_WRITE },
+                            [root.public_key()],
+                            1,
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap(),
+        );
+    }
+    // The lineage is read in handle order: the loss must be decided before
+    // the failing read.
+    registered.sort_by_key(|collection| collection.handle().raw);
+    let (lossy, failing) = (registered[0], registered[1]);
+    records
+        .put::<SigningPublicKey, _>(author.public_key())
+        .unwrap();
+    let mut lossy_support = None;
+    for collection in [lossy, failing] {
+        let (proof, signature) = KeyedCapabilityProof::new(
+            collection.handle().into(),
+            &root,
+            write_capability(),
+            author.public_key().get_handle(),
+        )
+        .unwrap();
+        if collection.handle() == lossy.handle() {
+            lossy_support = Some(signature.get_handle());
+        }
+        records.put::<SigningSignature, _>(signature).unwrap();
+        records.insert_keyed_proof(&proof).unwrap();
+    }
+    let lossy_support = lossy_support.unwrap();
+    let fragment = entity! { metadata::name: "payload whose admission is lost" };
+    let expected = fragment.facts().clone();
+    records
+        .commit_keyed(lossy, &author, fragment)
+        .unwrap();
+    records
+        .commit_keyed(failing, &author, entity! { metadata::name: "unread payload" })
+        .unwrap();
+
+    let mut hybrid = Covered::new(HybridStore::new(MemoryRepo::default(), records));
+    let source = hybrid.records.snapshot().unwrap();
+    for blob in source.blobs() {
+        let blob = blob.unwrap();
+        let bytes: Blob<UnknownBlob> = source.get(blob.handle).unwrap();
+        hybrid.put::<UnknownBlob, _>(bytes).unwrap();
+    }
+    let lossy_scope = BTreeSet::from([lossy.handle()]);
+    let both = BTreeSet::from([lossy.handle(), failing.handle()]);
+    let admitted = hybrid.snapshot().unwrap();
+    assert_eq!(
+        admitted
+            .collection(lossy)
+            .unwrap()
+            .view::<TribleSet>()
+            .unwrap(),
+        expected,
+        "admitted before the loss"
+    );
+    assert_eq!(
+        admitted
+            .index(&lossy_scope)
+            .unwrap()
+            .accepted_keyed_commits_in(lossy.handle())
+            .count(),
+        1
+    );
+
+    // Lose exactly the signature admitting the claim in `lossy`.
+    let resident: Vec<Inline<Handle<UnknownBlob>>> = hybrid
+        .blobs
+        .snapshot()
+        .unwrap()
+        .blobs()
+        .map(|blob| blob.unwrap().handle)
+        .filter(|handle| handle.raw != lossy_support.raw)
+        .collect();
+    hybrid.blobs.keep(resident);
+    let lost = hybrid.snapshot().unwrap();
+
+    // One read of this observation fails on `failing`'s keyed evidence.
+    let flaky = lost.sharing_memo(FailingKeyed {
+        inner: lost.inner().clone(),
+        fail: failing.handle(),
+    });
+    assert!(
+        matches!(flaky.index(&both), Err(InjectedRead::Injected)),
+        "the injected read failure surfaces"
+    );
+    drop(flaky);
+
+    // A later read of the same observation succeeds.
+    let lost_view = lost
+        .collection(lossy)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+    let lost_support: Vec<_> = lost
+        .index(&lossy_scope)
+        .unwrap()
+        .published()
+        .frontier_support(lossy.handle())
+        .0
+        .iter_ordered()
+        .copied()
+        .collect();
+
+    let mut fresh = Covered::new(hybrid.into_inner());
+    let fresh_snapshot = fresh.snapshot().unwrap();
+    let fresh_view = fresh_snapshot
+        .collection(lossy)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+    assert_eq!(fresh_view, TribleSet::new(), "fresh control");
+    assert_eq!(lost_view, fresh_view, "the read after the failure equals a fresh view");
+    assert_eq!(
+        lost_support,
+        fresh_snapshot
+            .index(&lossy_scope)
+            .unwrap()
+            .published()
+            .frontier_support(lossy.handle())
+            .0
+            .iter_ordered()
+            .copied()
+            .collect::<Vec<_>>(),
+        "published coverage after the failure equals a fresh one"
+    );
+    drop((admitted, lost, fresh_snapshot));
+    fresh.into_inner().records.close().unwrap();
+}

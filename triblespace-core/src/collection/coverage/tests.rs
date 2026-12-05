@@ -1381,3 +1381,42 @@ fn a_host_join_nobody_has_decided_is_no_producer() {
     assert!(!index.has_fresh());
     assert_eq!(index.stored_joins(), 2);
 }
+
+/// The keyed loss check after a re-decision that lost nothing, at two sizes.
+/// Measurement, not a gate: run it explicitly in release with
+/// `--ignored --nocapture`. Linear cost scales about tenfold from 1k to 10k
+/// accepted claims; a scan per previous claim scales about a hundredfold.
+#[test]
+#[ignore = "timing measurement; run explicitly in release"]
+fn the_no_loss_keyed_check_scales_linearly_with_accepted_claims() {
+    use crate::capability::QuorumOutcome;
+    use crate::collection::KeyedCommit;
+    let author = crate::signing::Signer::ml_dsa_44_from_seed(&[71; 32]).unwrap();
+    let into = collection(72);
+    let claims: Vec<KeyedCommit> = (0..10_000u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_be_bytes());
+            KeyedCommit::sign(&author, into, Inline::new(raw), empty_metadata_handle())
+                .unwrap()
+                .0
+        })
+        .collect();
+    let mut seconds = Vec::new();
+    for size in [1_000usize, 10_000] {
+        let mut index = CoverageIndex::with_host(None);
+        for claim in &claims[..size] {
+            index.observe_keyed_commit(claim, QuorumOutcome::Met);
+        }
+        let previous: Vec<KeyedCommit> = index.accepted_keyed_commits_in(into).copied().collect();
+        assert_eq!(previous.len(), size);
+        let start = std::time::Instant::now();
+        assert!(!index.lost_keyed_acceptance(into, &previous), "nothing was lost");
+        let elapsed = start.elapsed().as_secs_f64();
+        println!("no-loss keyed check, {size} accepted claims: {elapsed:.6} s");
+        seconds.push(elapsed);
+    }
+    let ratio = seconds[1] / seconds[0];
+    println!("10k / 1k: {ratio:.1}");
+    assert!(ratio < 30.0, "no-loss check scales superlinearly: {ratio:.1}x for 10x claims");
+}

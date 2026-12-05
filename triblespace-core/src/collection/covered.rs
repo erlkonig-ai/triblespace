@@ -570,6 +570,20 @@ impl<T> CoveredSnapshot<T> {
     }
 }
 
+#[cfg(test)]
+impl<T> CoveredSnapshot<T> {
+    /// A view over `inner` sharing this snapshot's memo, as a later read of
+    /// the same observation would. Lets a test make one read fail.
+    pub(crate) fn sharing_memo<U>(&self, inner: U) -> CoveredSnapshot<U> {
+        CoveredSnapshot {
+            inner,
+            memo: std::sync::Arc::clone(&self.memo),
+            held: std::sync::Arc::clone(&self.held),
+            locators: std::sync::Arc::default(),
+        }
+    }
+}
+
 impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// Redecide the keyed claims of `collections` not yet settled here.
     /// Whether a claim the carried memo had accepted is no longer accepted:
@@ -612,11 +626,7 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                 };
                 memo.index.observe_keyed_commit(&commit, decision);
             }
-            lost |= accepted.iter().any(|claim| {
-                memo.index
-                    .accepted_keyed_commits_in(collection)
-                    .all(|still| still != claim)
-            });
+            lost |= memo.index.lost_keyed_acceptance(collection, &accepted);
             memo.keyed_settled.insert(&Entry::new(&collection.raw));
         }
         Ok(lost)
