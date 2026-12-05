@@ -173,6 +173,19 @@ impl<R: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedPro
     }
 }
 
+impl<R: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCommitRead
+    for CountedSnapshot<R>
+{
+    type KeyedCommitsError = R::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<Vec<triblespace_core::collection::KeyedCommit>, Self::KeyedCommitsError> {
+        self.inner.keyed_commits(collection)
+    }
+}
+
 impl<R: CapabilityProofRead> CapabilityProofRead for CountedSnapshot<R> {
     type ProofsError = R::ProofsError;
     type ProofIter<'a>

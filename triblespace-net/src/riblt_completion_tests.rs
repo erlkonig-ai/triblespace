@@ -117,6 +117,7 @@ fn remove_one(tree: &mut Tree, key: Key) {
     match tree {
         Tree::Commit(patch) => patch.remove(&key),
         Tree::Derive(patch) => patch.remove(&key),
+        Tree::KeyedCommit(patch) => patch.remove(&key),
         Tree::Authorization(collection, patch) => patch.remove(&absolute_key(collection, key)),
         Tree::References(patch) => patch.remove(&key),
     }

@@ -2222,6 +2222,7 @@ pub(crate) mod tests {
                 .get(CollectionRecordFingerprint::from_raw(key))
                 .map(|record| encode_record(collection, record).unwrap())
                 .unwrap(),
+            WalkKind::KeyedCommit => overlay.repair().records().keyed().get(&key).unwrap().to_bytes().to_vec(),
             WalkKind::Authorization => panic!("grants are walked from the grant index"),
             WalkKind::References => panic!("held references carry no values"),
         }
