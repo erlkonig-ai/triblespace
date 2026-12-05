@@ -913,3 +913,186 @@ fn keyed_admission_inventory_tracks_exact_cold_operands_and_claims() {
     reopened.close().unwrap();
     source.close().unwrap();
 }
+
+/// Partial loss of one claim's admission support in a carried Covered view:
+/// the claim's payload and the collection's descriptor stay resident, only
+/// the signature of the proof that admitted its author goes. The Covered
+/// view must equal a fresh view over the same store, an independently
+/// admitted claim over the same data keeps that data visible, and an older
+/// frozen snapshot keeps its own answer.
+fn selective_admission_loss(independent: bool) {
+    use crate::blob::encodings::UnknownBlob;
+    use crate::collection::covered::Covered;
+    use crate::collection::CoverageRead;
+    use crate::repo::hybridstore::HybridStore;
+    use crate::repo::memoryrepo::MemoryRepo;
+    use crate::repo::{BlobStoreKeep, BlobStoreList};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("selective-loss.pile");
+    std::fs::File::create(&path).unwrap();
+    let root = Signer::ml_dsa_44_from_seed(&[31; 32]).unwrap();
+    let lost_author = Signer::ml_dsa_44_from_seed(&[32; 32]).unwrap();
+    let kept_author = Signer::ml_dsa_44_from_seed(&[33; 32]).unwrap();
+    let mut records = super::super::Pile::open(&path).unwrap();
+    let collection = records
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "selective loss",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [root.public_key()],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let mut proof_signatures = Vec::new();
+    for author in [&lost_author, &kept_author] {
+        records
+            .put::<SigningPublicKey, _>(author.public_key())
+            .unwrap();
+        let (proof, signature) = KeyedCapabilityProof::new(
+            collection.handle().into(),
+            &root,
+            write_capability(),
+            author.public_key().get_handle(),
+        )
+        .unwrap();
+        proof_signatures.push(signature.get_handle());
+        records
+            .put::<SigningSignature, _>(signature)
+            .unwrap();
+        records.insert_keyed_proof(&proof).unwrap();
+    }
+    let lost_support = proof_signatures[0];
+    let fragment = entity! { metadata::name: "selectively supported payload" };
+    let expected = fragment.facts().clone();
+    let lost_claim = records
+        .commit_keyed(collection, &lost_author, fragment.clone())
+        .unwrap();
+    let kept_claim = independent.then(|| {
+        records
+            .commit_keyed(collection, &kept_author, fragment.clone())
+            .unwrap()
+    });
+    if let Some(kept_claim) = kept_claim {
+        assert_eq!(kept_claim.data(), lost_claim.data(), "one payload, two claims");
+    }
+
+    let mut hybrid = Covered::new(HybridStore::new(MemoryRepo::default(), records));
+    let source = hybrid.records.snapshot().unwrap();
+    for blob in source.blobs() {
+        let blob = blob.unwrap();
+        let bytes: Blob<UnknownBlob> = source.get(blob.handle).unwrap();
+        hybrid.put::<UnknownBlob, _>(bytes).unwrap();
+    }
+    let scope = BTreeSet::from([collection.handle()]);
+    let admitted = hybrid.snapshot().unwrap();
+    let admitted_view = admitted
+        .collection(collection)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+    assert_eq!(admitted_view, expected, "both claims admitted before the loss");
+    let admitted_claims = admitted
+        .index(&scope)
+        .unwrap()
+        .accepted_keyed_commits_in(collection.handle())
+        .count();
+    assert_eq!(admitted_claims, 1 + usize::from(independent));
+
+    // Lose exactly the signature of the proof admitting `lost_author`.
+    let resident: Vec<Inline<Handle<UnknownBlob>>> = hybrid
+        .blobs
+        .snapshot()
+        .unwrap()
+        .blobs()
+        .map(|blob| blob.unwrap().handle)
+        .filter(|handle| handle.raw != lost_support.raw)
+        .collect();
+    hybrid.blobs.keep(resident);
+    let lost = hybrid.snapshot().unwrap();
+    assert_eq!(lost.changes_since(&admitted), StoreChanges::BLOBS);
+    assert!(!lost.contains_blob(Inline::<Handle<UnknownBlob>>::new(lost_support.raw)).unwrap());
+    assert!(lost.contains_blob(Inline::<Handle<UnknownBlob>>::new(lost_claim.data().raw)).unwrap(), "payload stays");
+    assert!(lost.contains_blob(Inline::<Handle<UnknownBlob>>::new(collection.handle().raw)).unwrap(), "descriptor stays");
+    let lost_index = lost.index(&scope).unwrap();
+    assert_eq!(
+        lost_index
+            .accepted_keyed_commits_in(collection.handle())
+            .copied()
+            .collect::<Vec<_>>(),
+        kept_claim.into_iter().collect::<Vec<_>>(),
+        "only the claim whose support stays resident is accepted"
+    );
+    let lost_view = lost
+        .collection(collection)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+
+    // A fresh Covered over the very same store contents.
+    let mut fresh = Covered::new(hybrid.into_inner());
+    let fresh_snapshot = fresh.snapshot().unwrap();
+    let fresh_view = fresh_snapshot
+        .collection(collection)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+    assert_eq!(
+        fresh_view,
+        if independent { expected.clone() } else { TribleSet::new() },
+        "fresh control"
+    );
+    assert_eq!(lost_view, fresh_view, "carried view equals a fresh view");
+    assert_eq!(
+        lost.index(&scope)
+            .unwrap()
+            .published()
+            .frontier_support(collection.handle())
+            .0
+            .iter_ordered()
+            .copied()
+            .collect::<Vec<_>>(),
+        fresh_snapshot
+            .index(&scope)
+            .unwrap()
+            .published()
+            .frontier_support(collection.handle())
+            .0
+            .iter_ordered()
+            .copied()
+            .collect::<Vec<_>>(),
+        "carried published coverage equals a fresh one"
+    );
+
+    // The older frozen observation keeps its own answer.
+    assert_eq!(
+        admitted
+            .collection(collection)
+            .unwrap()
+            .view::<TribleSet>()
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        admitted
+            .index(&scope)
+            .unwrap()
+            .accepted_keyed_commits_in(collection.handle())
+            .count(),
+        admitted_claims
+    );
+    drop((admitted, lost, fresh_snapshot));
+    fresh.into_inner().records.close().unwrap();
+}
+
+#[test]
+fn a_keyed_claim_losing_its_only_admission_support_leaves_the_carried_view() {
+    selective_admission_loss(false);
+}
+
+#[test]
+fn an_independently_admitted_copy_of_the_same_data_stays_visible_after_partial_loss() {
+    selective_admission_loss(true);
+}
