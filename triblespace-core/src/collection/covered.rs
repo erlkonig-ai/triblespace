@@ -571,19 +571,30 @@ impl<T> CoveredSnapshot<T> {
 }
 
 impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
+    /// Redecide the keyed claims of `collections` not yet settled here.
+    /// Whether a claim the carried memo had accepted is no longer accepted:
+    /// its foundation was believed into rows no redecision retracts, so the
+    /// caller starts over with [`Self::forget`].
     fn settle_keyed(
         &self,
         memo: &mut Memo,
         writers: &StoreWriters<'_, T>,
         collections: impl IntoIterator<Item = CollectionHandle>,
-    ) -> Result<(), T::RecordsError> {
+    ) -> Result<bool, T::RecordsError> {
+        let mut lost = false;
         for collection in collections {
             if memo.keyed_settled.get(&collection.raw).is_some() {
                 continue;
             }
             let (commits, proofs) = self.inner.keyed_replay_evidence(collection)?;
+            let accepted: Vec<super::KeyedCommit> = memo
+                .index
+                .accepted_keyed_commits_in(collection)
+                .copied()
+                .collect();
             memo.index.clear_keyed_in(collection);
             if commits.is_empty() {
+                lost |= !accepted.is_empty();
                 continue;
             }
             let source = writers.source(collection);
@@ -601,9 +612,25 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                 };
                 memo.index.observe_keyed_commit(&commit, decision);
             }
+            lost |= accepted.iter().any(|claim| {
+                memo.index
+                    .accepted_keyed_commits_in(collection)
+                    .all(|still| still != claim)
+            });
             memo.keyed_settled.insert(&Entry::new(&collection.raw));
         }
-        Ok(())
+        Ok(lost)
+    }
+
+    /// Drop everything this snapshot's memo carried, keeping its host, so
+    /// every lineage is decided again from this snapshot alone, exactly as
+    /// a fresh view of it would be. Only a lost acceptance needs this; older
+    /// snapshots keep their own memos and results.
+    fn forget(memo: &mut Memo) {
+        *memo = Memo {
+            index: CoverageIndex::with_host(memo.index.host()),
+            ..Memo::default()
+        };
     }
 
     /// Offer every record of `collections` this memo has not seen to the
@@ -628,7 +655,13 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
         }
         let writers = StoreWriters::new(&self.inner);
         memo.index.settle_collections(&writers, collections);
-        self.settle_keyed(memo, &writers, collections.iter().copied())
+        if self.settle_keyed(memo, &writers, collections.iter().copied())? {
+            // Nothing was accepted after forgetting, so nothing can be lost
+            // on the second pass.
+            Self::forget(memo);
+            return self.settle_lineage(memo, collections);
+        }
+        Ok(())
     }
 
     /// The whole index for this prefix, every collection decided -- the eager
@@ -638,6 +671,15 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// call site.)
     pub fn coverage_index(&self) -> CoverageIndex {
         let mut memo = self.memo.lock().expect("coverage memo is not poisoned");
+        while self.settle_everything(&mut memo) {
+            Self::forget(&mut memo);
+        }
+        memo.index.clone()
+    }
+
+    /// Decide every collection of this prefix into `memo`; whether a keyed
+    /// acceptance the memo carried was lost (see [`Self::settle_keyed`]).
+    fn settle_everything(&self, memo: &mut Memo) -> bool {
         let mut all = BTreeSet::new();
         if let Ok(records) = self.inner.records() {
             for record in records.flatten() {
@@ -652,10 +694,13 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
         memo.index.settle(&writers, std::iter::empty(), false);
         // As with the legacy diagnostic enumeration, ordinary scoped reads
         // report malformed selected evidence through their fallible API.
+        let mut lost = false;
         for collection in self.inner.keyed_replay_collections(None) {
-            let _ = self.settle_keyed(&mut memo, &writers, [collection]);
+            lost |= self
+                .settle_keyed(memo, &writers, [collection])
+                .unwrap_or(false);
         }
-        memo.index.clone()
+        lost
     }
 
     /// The published half of the whole index: which foundation commits each
