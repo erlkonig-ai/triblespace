@@ -40,7 +40,6 @@ use triblespace_core::prelude::{TribleSet, entity};
 use triblespace_core::repo::pile::{Pile, PileFile};
 use triblespace_core::repo::{
     BlobStoreGet, BlobStorePut, KeyedCommitRead, KeyedCommitStore, KeyedProofStore, SnapshotSource,
-    StorageClose,
 };
 use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
 use triblespace_core::trible::Fragment;

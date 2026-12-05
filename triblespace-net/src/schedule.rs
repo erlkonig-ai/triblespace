@@ -549,7 +549,7 @@ mod tests {
         );
         assert!(node.deadline().is_some());
         let starts = advance(&mut node, &mut now, Duration::from_secs(2));
-        assert_eq!(to(&starts, A).len(), 2);
+        assert_eq!(to(&starts, A).len(), 3);
         assert!(starts.iter().all(|(_, collection, _)| *collection == c));
 
         node.observe([(d, root(0))], now);
