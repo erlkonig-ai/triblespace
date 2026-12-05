@@ -544,3 +544,101 @@ fn a_requested_read_only_mirror_supplies_third_party_history_one_way() {
         assert!(!holds(&mut mirror, &[own]), "the peer's data is not pushed either");
     });
 }
+
+/// The same read-only mirror delivers the payload too when the peer's pull
+/// asks for it: the peer selects C for Shallow replication, so its hydration
+/// wants every COMMIT's data, and the mirror, which never chose the peer and
+/// replicates C only on demand, serves the author's data blob. Unsolicited
+/// writes stay out: the peer's own record and data do not reach the mirror.
+#[test]
+fn a_requested_read_only_mirror_delivers_the_payload_of_third_party_history() {
+    run(async |clock| {
+        let net = SimNet::new(0xCACE_0042, SimConfig::default());
+        let (author, mirror_key, peer_key) = (key(194), key(195), key(196));
+        let (mirror_id, peer_id) = (
+            triblespace_net::transport::sim::peer_id(&mirror_key),
+            triblespace_net::transport::sim::peer_id(&peer_key),
+        );
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(author.verifying_key()),
+        );
+        let mut stores = [MemoryRepo::default(), MemoryRepo::default()];
+        let mut handles = Vec::new();
+        for (store, signer) in stores.iter_mut().zip([&mirror_key, &peer_key]) {
+            let collection =
+                roots::hold(store, "third-party-payload", policy.clone(), &[&mirror_key], &[]);
+            let config = store
+                .collection(
+                    CONFIG_COLLECTION_NAME,
+                    private_policy(signer.verifying_key()),
+                )
+                .unwrap();
+            write_sync_selection(store, config, signer, collection, true).unwrap();
+            handles.push(collection);
+        }
+        assert_eq!(handles[0], handles[1]);
+        let collection = handles[0];
+        let [mut mirror_store, mut peer_store] = stores;
+        let authored = commit(&mut mirror_store, &author, collection, 1);
+        let own = commit(&mut peer_store, &peer_key, collection, 2);
+        let mut mirror = host(net.join(&mirror_key), &mirror_key, mirror_store);
+        let mut peer = host(net.join(&peer_key), &peer_key, peer_store);
+        mirror.activate_collection(collection);
+        peer.activate_collection(collection);
+        peer.set_replication(ReplicationMode::Shallow, [collection]);
+        let mut delivered = false;
+        let mut last = None;
+        for _ in 0..600 {
+            if records(&mut peer, collection) == 2 && holds(&mut peer, &[authored]) {
+                delivered = true;
+                break;
+            }
+            let mut pass = Box::pin(peer.reconcile());
+            let stats = loop {
+                tokio::select! {
+                    stats = &mut pass => break stats,
+                    () = SimNet::step(&clock, Duration::from_millis(100)) => {}
+                }
+            };
+            drop(pass);
+            last = Some(stats);
+            SimNet::step(&clock, Duration::from_millis(100)).await;
+        }
+        assert!(
+            delivered,
+            "the author's record and data did not both reach the peer: records {} data {} \
+             last pass {last:?} peer {:?} mirror {:?}",
+            records(&mut peer, collection),
+            holds(&mut peer, &[authored]),
+            peer.health().peerings,
+            mirror.health().peerings
+        );
+        let expected = {
+            let mut bytes = triblespace_net::transport::sim::peer_id(&author).to_vec();
+            bytes.extend_from_slice(&1u64.to_be_bytes());
+            bytes
+        };
+        assert_eq!(
+            peer.try_local(authored).as_deref(),
+            Some(expected.as_slice()),
+            "the payload is resident and readable at the peer"
+        );
+        let find = |host: &Peer<MemoryRepo>, other| {
+            host.health()
+                .peerings
+                .iter()
+                .find(|peering| peering.collection == collection && peering.peer == other)
+                .cloned()
+                .unwrap_or_else(|| panic!("no peering: {:?}", host.health().peerings))
+        };
+        let (at_peer, at_mirror) = (find(&peer, mirror_id), find(&mirror, peer_id));
+        assert!(at_peer.receives && !at_peer.sends, "{at_peer:?}");
+        assert!(at_mirror.sends && !at_mirror.receives, "{at_mirror:?}");
+        assert_eq!(records(&mut mirror, collection), 1);
+        assert!(
+            !holds(&mut mirror, &[own]),
+            "the peer's unsolicited data stays out of the mirror's raw storage"
+        );
+    });
+}
