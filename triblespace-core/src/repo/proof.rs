@@ -186,9 +186,9 @@ mod tests {
     use super::*;
     use crate::collection::observed_store::ObservedStore;
     use crate::collection::write_capability;
+    use crate::inline::Inline;
     use crate::repo::memoryrepo::MemoryRepo;
     use crate::repo::pile::Pile;
-    use crate::inline::Inline;
     use crate::repo::{BlobStorePut, SnapshotSource, StoreChanges, StoreSnapshot};
     use crate::signing::{Signer, SigningPublicKey, SigningSignature};
 
@@ -261,9 +261,14 @@ mod tests {
         let collection: CollectionHandle = Inline::new([7; 32]);
         let other: CollectionHandle = Inline::new([8; 32]);
         let claim = |collection| {
-            KeyedCommit::sign(&author, collection, Inline::new([9; 32]), Inline::new([10; 32]))
-                .unwrap()
-                .0
+            KeyedCommit::sign(
+                &author,
+                collection,
+                Inline::new([9; 32]),
+                Inline::new([10; 32]),
+            )
+            .unwrap()
+            .0
         };
         let (commit, elsewhere) = (claim(collection), claim(other));
 
@@ -329,8 +334,14 @@ mod tests {
         // The claims are frames: a reopened pile reads both back.
         let mut pile = Pile::open(&path).unwrap();
         let snapshot = pile.snapshot().unwrap();
-        assert_eq!(snapshot.keyed_commits(Inline::new([7; 32])).unwrap().len(), 1);
-        assert_eq!(snapshot.keyed_commits(Inline::new([8; 32])).unwrap().len(), 1);
+        assert_eq!(
+            snapshot.keyed_commits(Inline::new([7; 32])).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            snapshot.keyed_commits(Inline::new([8; 32])).unwrap().len(),
+            1
+        );
         drop(snapshot);
         pile.close().unwrap();
     }

@@ -6,16 +6,16 @@
 
 use std::path::Path;
 
-use triblespace_core::blob::{Blob, IntoBlob};
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::blob::{Blob, IntoBlob};
+use triblespace_core::capability::capability_action;
 use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::collection::covered::Covered;
 use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
-    ACTION_WRITE, Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt, CoverageRead,
-    KeyedCommit, descriptor, write_capability,
+    ACTION_WRITE, Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt,
+    CoverageRead, KeyedCommit, descriptor, write_capability,
 };
-use triblespace_core::capability::capability_action;
 use triblespace_core::metadata;
 use triblespace_core::prelude::{TribleSet, entity};
 use triblespace_core::repo::pile::PileFile;
@@ -46,11 +46,10 @@ fn write_pile(path: &Path) -> (Collection<SimpleArchive>, KeyedCommit, TribleSet
         1,
     )
     .unwrap();
-    let collection = pile
-        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
-            "keyed custody",
-            binding,
-        ))
+    let collection =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("keyed custody", binding),
+        )
         .unwrap();
     let fragment = payload();
     let expected = fragment.facts().clone();
@@ -73,7 +72,10 @@ fn write_pile(path: &Path) -> (Collection<SimpleArchive>, KeyedCommit, TribleSet
 
 /// What a snapshot of `store` admits for `collection`: the accepted keyed
 /// claims, the unadmitted count, and the collection's fact view.
-fn observe<S>(mut store: Covered<S>, collection: Collection<SimpleArchive>) -> (Vec<KeyedCommit>, usize, TribleSet)
+fn observe<S>(
+    mut store: Covered<S>,
+    collection: Collection<SimpleArchive>,
+) -> (Vec<KeyedCommit>, usize, TribleSet)
 where
     S: SnapshotSource,
     Covered<S>: SnapshotSource + StorageClose,
@@ -104,7 +106,11 @@ fn resident_keyed_commit_is_admitted_through_the_custody_store() {
 
     // Control: the plain covered pile admits the claim and shows its facts.
     let plain = observe(Covered::new(PileFile::open(&path).unwrap()), collection);
-    assert_eq!(plain, (vec![claim], 0, expected.clone()), "plain Covered<PileFile>");
+    assert_eq!(
+        plain,
+        (vec![claim], 0, expected.clone()),
+        "plain Covered<PileFile>"
+    );
 
     // The custody wrapping, opened twice, closed between.
     for open in 0..2 {

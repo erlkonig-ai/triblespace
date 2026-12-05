@@ -51,7 +51,9 @@ use triblespace_core::inline::Inline;
 use triblespace_core::metadata;
 use triblespace_core::prelude::*;
 use triblespace_core::repo::pile::Pile;
-use triblespace_core::repo::{BlobStoreGet, BlobStorePut, KeyedCommitRead, KeyedProofStore, SnapshotSource};
+use triblespace_core::repo::{
+    BlobStoreGet, BlobStorePut, KeyedCommitRead, KeyedProofStore, SnapshotSource,
+};
 use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
 use triblespace_core::trible::Fragment;
 
@@ -136,7 +138,9 @@ fn seen(path: &Path, collection: triblespace_core::collection::Collection<Simple
     let mut pile = Pile::open(path).unwrap();
     let snapshot = pile.snapshot().unwrap();
     let handle = collection.handle();
-    let index = snapshot.index(&std::collections::BTreeSet::from([handle])).unwrap();
+    let index = snapshot
+        .index(&std::collections::BTreeSet::from([handle]))
+        .unwrap();
     let accepted: Vec<KeyedCommit> = index.accepted_keyed_commits_in(handle).copied().collect();
     let payload = accepted.first().and_then(|claim| {
         BlobStoreGet::get::<Bytes, UnknownBlob>(&snapshot, Inline::new(claim.data().raw)).ok()
@@ -145,7 +149,11 @@ fn seen(path: &Path, collection: triblespace_core::collection::Collection<Simple
         stored: snapshot.keyed_commits(handle).unwrap(),
         accepted,
         unadmitted: index.unadmitted_keyed_in(handle),
-        view: snapshot.collection(collection).unwrap().view::<TribleSet>().unwrap(),
+        view: snapshot
+            .collection(collection)
+            .unwrap()
+            .view::<TribleSet>()
+            .unwrap(),
         payload,
     };
     drop(index);
@@ -264,7 +272,11 @@ fn a_keyed_commit_and_its_payload_cross_the_relay_to_a_cold_reader() {
     let data: Blob<SimpleArchive> = expected.clone().to_blob();
     assert_eq!(claim.data().raw, data.get_handle().raw);
     let writer_seen = seen(&writer_pile, collection);
-    assert_eq!(writer_seen.accepted, vec![claim], "the writer admits its claim");
+    assert_eq!(
+        writer_seen.accepted,
+        vec![claim],
+        "the writer admits its claim"
+    );
     let writer_bytes = writer_seen.payload.expect("the writer holds the payload");
     assert!(expected.len() > 256 && writer_bytes.len() > 4096);
 
@@ -422,7 +434,9 @@ mark_retention_days = 30
         "the reader homes on the given relay only"
     );
     assert!(
-        paths.iter().any(|line| line.contains("remote=Relay(") && line.contains("direct=false")),
+        paths
+            .iter()
+            .any(|line| line.contains("remote=Relay(") && line.contains("direct=false")),
         "the reader reached the writer through the relay"
     );
     assert!(

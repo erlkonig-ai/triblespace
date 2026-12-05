@@ -384,7 +384,9 @@ impl<S: SnapshotSource + KeyedProofStore> KeyedProofStore for Covered<S> {
     }
 }
 
-impl<S: SnapshotSource + crate::repo::KeyedCommitStore> crate::repo::KeyedCommitStore for Covered<S> {
+impl<S: SnapshotSource + crate::repo::KeyedCommitStore> crate::repo::KeyedCommitStore
+    for Covered<S>
+{
     type KeyedCommitInsertError = S::KeyedCommitInsertError;
 
     fn insert_keyed_commit(

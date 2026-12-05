@@ -37,8 +37,8 @@ use triblespace_core::metadata;
 use triblespace_core::prelude::{TribleSet, entity};
 use triblespace_core::repo::pile::{Pile, PileFile};
 use triblespace_core::repo::{
-    BlobStoreGet, BlobStorePut, KeyedCommitRead, KeyedCommitStore, KeyedProofStore,
-    SnapshotSource, StorageClose,
+    BlobStoreGet, BlobStorePut, KeyedCommitRead, KeyedCommitStore, KeyedProofStore, SnapshotSource,
+    StorageClose,
 };
 use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
 use triblespace_core::trible::Fragment;
@@ -100,7 +100,12 @@ fn open(path: &Path) -> PileStore {
 }
 
 /// A host for `store` on `net`, first dialling `daemon`.
-fn bring_up(net: &SimNet, key: &SigningKey, store: PileStore, daemon: Option<[u8; 32]>) -> Peer<PileStore> {
+fn bring_up(
+    net: &SimNet,
+    key: &SigningKey,
+    store: PileStore,
+    daemon: Option<[u8; 32]>,
+) -> Peer<PileStore> {
     let (sender, receiver, wiring) = host::wire(EndpointId::from_raw(id(key)), key.verifying_key());
     tokio::task::spawn_local(host::run_host(
         net.join(key),
@@ -178,11 +183,20 @@ impl Fixture {
         )
         .unwrap();
         let descriptor = named_with_policies::<SimpleArchive>("keyed transport", read + write);
-        Self { writer, reader, root, author, descriptor }
+        Self {
+            writer,
+            reader,
+            root,
+            author,
+            descriptor,
+        }
     }
 
     /// The author's WRITE proof from the root, with its signature blob.
-    fn proof(&self, collection: CollectionHandle) -> (KeyedCapabilityProof, Blob<SigningSignature>) {
+    fn proof(
+        &self,
+        collection: CollectionHandle,
+    ) -> (KeyedCapabilityProof, Blob<SigningSignature>) {
         KeyedCapabilityProof::new(
             collection.into(),
             &self.root,
@@ -226,24 +240,36 @@ fn seen(peer: &mut Peer<PileStore>, collection: Collection<SimpleArchive>) -> Se
         stored: snapshot.keyed_commits(handle).unwrap(),
         accepted: index.accepted_keyed_commits_in(handle).copied().collect(),
         unadmitted: index.unadmitted_keyed_in(handle),
-        view: snapshot.collection(collection).unwrap().view::<TribleSet>().unwrap(),
+        view: snapshot
+            .collection(collection)
+            .unwrap()
+            .view::<TribleSet>()
+            .unwrap(),
     }
 }
 
 /// The same, read from a pile reopened cold at `path`.
-fn seen_reopened(path: &Path, collection: Collection<SimpleArchive>) -> (Seen, Option<Bytes>, KeyedCommit) {
+fn seen_reopened(
+    path: &Path,
+    collection: Collection<SimpleArchive>,
+) -> (Seen, Option<Bytes>, KeyedCommit) {
     let mut store = open(path);
     let snapshot = store.snapshot().unwrap();
     let handle = collection.handle();
     let index = snapshot.index(&BTreeSet::from([handle])).unwrap();
     let accepted: Vec<KeyedCommit> = index.accepted_keyed_commits_in(handle).copied().collect();
     let claim = accepted[0];
-    let bytes = BlobStoreGet::get::<Bytes, UnknownBlob>(&snapshot, Inline::new(claim.data().raw)).ok();
+    let bytes =
+        BlobStoreGet::get::<Bytes, UnknownBlob>(&snapshot, Inline::new(claim.data().raw)).ok();
     let seen = Seen {
         stored: snapshot.keyed_commits(handle).unwrap(),
         accepted,
         unadmitted: index.unadmitted_keyed_in(handle),
-        view: snapshot.collection(collection).unwrap().view::<TribleSet>().unwrap(),
+        view: snapshot
+            .collection(collection)
+            .unwrap()
+            .view::<TribleSet>()
+            .unwrap(),
     };
     drop(index);
     drop(snapshot);
@@ -282,7 +308,10 @@ fn a_cold_reader_admits_a_keyed_commit_and_reads_its_payload_byte_for_byte() {
     run(async |clock| {
         let fixture = Fixture::new();
         let dir = tempfile::tempdir().unwrap();
-        let (writer_path, reader_path) = (dir.path().join("writer.pile"), dir.path().join("reader.pile"));
+        let (writer_path, reader_path) = (
+            dir.path().join("writer.pile"),
+            dir.path().join("reader.pile"),
+        );
 
         // The writer: the claim, its proof and every operand, plus the
         // controls -- an unauthorized signer's claim over its own data, and
@@ -290,17 +319,31 @@ fn a_cold_reader_admits_a_keyed_commit_and_reads_its_payload_byte_for_byte() {
         let (mut pile, collection) = fixture.pile(&writer_path, &fixture.writer);
         let fragment = payload("keyed");
         let expected = fragment.facts().clone();
-        let claim = pile.commit_keyed(collection, &fixture.author, fragment).unwrap();
+        let claim = pile
+            .commit_keyed(collection, &fixture.author, fragment)
+            .unwrap();
         let (proof, signature) = fixture.proof(collection.handle());
         pile.put::<SigningSignature, _>(signature).unwrap();
         pile.insert_keyed_proof(&proof).unwrap();
         let intruder = offline(0x75);
-        let elsewhere = pile.commit_keyed(collection, &intruder, payload("intruder")).unwrap();
-        let foreign_metadata = pile
-            .put::<SimpleArchive, _>(entity! { metadata::name: "intruder metadata" }.facts().clone().to_blob())
+        let elsewhere = pile
+            .commit_keyed(collection, &intruder, payload("intruder"))
             .unwrap();
-        let (sharing, key, sharing_signature) =
-            KeyedCommit::sign(&intruder, collection.handle(), claim.data(), foreign_metadata).unwrap();
+        let foreign_metadata = pile
+            .put::<SimpleArchive, _>(
+                entity! { metadata::name: "intruder metadata" }
+                    .facts()
+                    .clone()
+                    .to_blob(),
+            )
+            .unwrap();
+        let (sharing, key, sharing_signature) = KeyedCommit::sign(
+            &intruder,
+            collection.handle(),
+            claim.data(),
+            foreign_metadata,
+        )
+        .unwrap();
         pile.put::<SigningPublicKey, _>(key).unwrap();
         pile.put::<SigningSignature, _>(sharing_signature).unwrap();
         pile.insert_keyed_commit(&sharing).unwrap();
@@ -316,19 +359,38 @@ fn a_cold_reader_admits_a_keyed_commit_and_reads_its_payload_byte_for_byte() {
 
         let net = SimNet::new(0x6B63_0001, SimConfig::default());
         let mut writer = bring_up(&net, &fixture.writer, open(&writer_path), None);
-        let mut reader = bring_up(&net, &fixture.reader, open(&reader_path), Some(id(&fixture.writer)));
+        let mut reader = bring_up(
+            &net,
+            &fixture.reader,
+            open(&reader_path),
+            Some(id(&fixture.writer)),
+        );
         let cold = seen(&mut reader, collection);
-        assert!(cold.stored.is_empty() && cold.accepted.is_empty(), "the reader starts cold");
+        assert!(
+            cold.stored.is_empty() && cold.accepted.is_empty(),
+            "the reader starts cold"
+        );
         assert!(reader.try_local(claim.data().raw).is_none());
-        let writer_bytes = writer.try_local(claim.data().raw).expect("the writer holds its payload");
+        let writer_bytes = writer
+            .try_local(claim.data().raw)
+            .expect("the writer holds its payload");
         for peer in [&mut writer, &mut reader] {
             peer.activate_collection(collection.handle());
         }
 
         let mut reconciler = reconciler(collection.handle());
-        until(&clock, &mut reconciler, &mut reader, &mut writer, 240, "admitted payload", |reader| {
-            !seen(reader, collection).accepted.is_empty() && reader.try_local(claim.data().raw).is_some()
-        })
+        until(
+            &clock,
+            &mut reconciler,
+            &mut reader,
+            &mut writer,
+            240,
+            "admitted payload",
+            |reader| {
+                !seen(reader, collection).accepted.is_empty()
+                    && reader.try_local(claim.data().raw).is_some()
+            },
+        )
         .await;
         // Later passes add nothing: a repeated walk retains the claims once.
         for _ in 0..5 {
@@ -342,11 +404,19 @@ fn a_cold_reader_admits_a_keyed_commit_and_reads_its_payload_byte_for_byte() {
         let mut sent = vec![claim, elsewhere, sharing];
         sent.sort();
         assert_eq!(stored, sent, "every claim crossed, each once, structurally");
-        assert_eq!(now.accepted, vec![claim], "only the authorized claim is accepted");
+        assert_eq!(
+            now.accepted,
+            vec![claim],
+            "only the authorized claim is accepted"
+        );
         assert_eq!(now.unadmitted, 2, "the intruder's claims stay unadmitted");
         assert_eq!(now.view, expected, "the reader's view is the payload");
         let reader_bytes = reader.try_local(claim.data().raw).unwrap();
-        assert_eq!(&reader_bytes[..], &writer_bytes[..], "payload byte for byte");
+        assert_eq!(
+            &reader_bytes[..],
+            &writer_bytes[..],
+            "payload byte for byte"
+        );
         assert!(
             reader.try_local(elsewhere.data().raw).is_none(),
             "a data node only an unadmitted claim names is not hydrated"
@@ -366,7 +436,11 @@ fn a_cold_reader_admits_a_keyed_commit_and_reads_its_payload_byte_for_byte() {
         assert_eq!(reopened.unadmitted, 2);
         assert_eq!(reopened.stored.len(), 3);
         assert_eq!(reopened.view, expected);
-        assert_eq!(&bytes.unwrap()[..], &writer_bytes[..], "reopened payload byte for byte");
+        assert_eq!(
+            &bytes.unwrap()[..],
+            &writer_bytes[..],
+            "reopened payload byte for byte"
+        );
         println!(
             "keyed transport witness: claim {} payload {} bytes, {} facts",
             hex(claim.fingerprint().raw()),
@@ -384,33 +458,54 @@ fn payload_before_claim_and_proof_after_claim_stay_unadmitted_until_the_proof_la
     run(async |clock| {
         let fixture = Fixture::new();
         let dir = tempfile::tempdir().unwrap();
-        let (writer_path, reader_path) = (dir.path().join("writer.pile"), dir.path().join("reader.pile"));
+        let (writer_path, reader_path) = (
+            dir.path().join("writer.pile"),
+            dir.path().join("reader.pile"),
+        );
         let (mut pile, collection) = fixture.pile(&writer_path, &fixture.writer);
         let fragment = payload("late");
         let expected = fragment.facts().clone();
-        let claim = pile.commit_keyed(collection, &fixture.author, fragment).unwrap();
+        let claim = pile
+            .commit_keyed(collection, &fixture.author, fragment)
+            .unwrap();
         pile.close().unwrap();
 
         // The reader already holds the payload's blobs, from elsewhere.
         let (mut pile, _) = fixture.pile(&reader_path, &fixture.reader);
-        let data = pile.put::<SimpleArchive, _>(expected.clone().to_blob()).unwrap();
+        let data = pile
+            .put::<SimpleArchive, _>(expected.clone().to_blob())
+            .unwrap();
         assert_eq!(data.raw, claim.data().raw);
         pile.close().unwrap();
 
         let net = SimNet::new(0x6B63_0002, SimConfig::default());
         let mut writer = bring_up(&net, &fixture.writer, open(&writer_path), None);
-        let mut reader = bring_up(&net, &fixture.reader, open(&reader_path), Some(id(&fixture.writer)));
+        let mut reader = bring_up(
+            &net,
+            &fixture.reader,
+            open(&reader_path),
+            Some(id(&fixture.writer)),
+        );
         let before = seen(&mut reader, collection);
         assert!(before.stored.is_empty() && before.accepted.is_empty());
-        assert!(before.view.is_empty(), "a resident payload no claim names is no view");
+        assert!(
+            before.view.is_empty(),
+            "a resident payload no claim names is no view"
+        );
         for peer in [&mut writer, &mut reader] {
             peer.activate_collection(collection.handle());
         }
 
         let mut reconciler = reconciler(collection.handle());
-        until(&clock, &mut reconciler, &mut reader, &mut writer, 240, "the claim", |reader| {
-            seen(reader, collection).stored == [claim]
-        })
+        until(
+            &clock,
+            &mut reconciler,
+            &mut reader,
+            &mut writer,
+            240,
+            "the claim",
+            |reader| seen(reader, collection).stored == [claim],
+        )
         .await;
         for _ in 0..10 {
             reconcile_once(&clock, &mut reconciler, &mut reader, &mut writer).await;
@@ -419,15 +514,24 @@ fn payload_before_claim_and_proof_after_claim_stay_unadmitted_until_the_proof_la
         let held = seen(&mut reader, collection);
         assert!(held.accepted.is_empty(), "no proof yet: not accepted");
         assert_eq!(held.unadmitted, 1, "held back, waiting");
-        assert!(held.view.is_empty(), "a resident payload of an unadmitted claim is no view");
+        assert!(
+            held.view.is_empty(),
+            "a resident payload of an unadmitted claim is no view"
+        );
 
         // The proof lands at the writer, and reaches the reader by gossip.
         let (proof, signature) = fixture.proof(collection.handle());
         writer.put::<SigningSignature, _>(signature).unwrap();
         writer.insert_keyed_proof(&proof).unwrap();
-        until(&clock, &mut reconciler, &mut reader, &mut writer, 240, "admission", |reader| {
-            seen(reader, collection).accepted == [claim]
-        })
+        until(
+            &clock,
+            &mut reconciler,
+            &mut reader,
+            &mut writer,
+            240,
+            "admission",
+            |reader| seen(reader, collection).accepted == [claim],
+        )
         .await;
         let admitted = seen(&mut reader, collection);
         assert_eq!(admitted.unadmitted, 0);
@@ -438,5 +542,8 @@ fn payload_before_claim_and_proof_after_claim_stay_unadmitted_until_the_proof_la
 }
 
 fn hex(bytes: [u8; 32]) -> String {
-    bytes[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
