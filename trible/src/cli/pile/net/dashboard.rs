@@ -3680,4 +3680,90 @@ mod tests {
         assert!(reader.setup_warnings.is_empty());
         reader.close().unwrap();
     }
+
+    /// Keyed COMMIT claims are foundations too. A successor collection with
+    /// one admitted and one unadmitted claim, and a claim naming a collection
+    /// whose descriptor is not here, must show their claims in the stored and
+    /// resident totals and their unadmitted claims in the backlog, the same
+    /// way legacy COMMITs are shown.
+    #[test]
+    fn keyed_claims_count_as_foundations_in_the_lattice() {
+        use triblespace_core::capability::capability_action;
+        use triblespace_core::capability::keyed::KeyedCapabilityProof;
+        use triblespace_core::collection::successor::quorum_binding;
+        use triblespace_core::collection::{
+            descriptor, write_capability, KeyedCommit, ACTION_WRITE,
+        };
+        use triblespace_core::repo::{KeyedCommitStore, KeyedProofStore};
+        use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+        let mut store = MemoryRepo::default();
+        let root = Signer::ml_dsa_44_from_seed(&[51; 32]).unwrap();
+        let admitted = Signer::ml_dsa_44_from_seed(&[52; 32]).unwrap();
+        let unadmitted = Signer::ml_dsa_44_from_seed(&[53; 32]).unwrap();
+        let successor = store
+            .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+                "successor",
+                quorum_binding(
+                    entity! { capability_action: ACTION_WRITE },
+                    [root.public_key()],
+                    1,
+                )
+                .unwrap(),
+            ))
+            .unwrap()
+            .handle();
+        // A collection named only by a claim: its descriptor is elsewhere.
+        let elsewhere: CollectionHandle = Inline::new([54; 32]);
+        // A proof is verified on insert, against key blobs already stored.
+        store.put::<SigningPublicKey, _>(root.public_key()).unwrap();
+        store
+            .put::<SigningPublicKey, _>(admitted.public_key())
+            .unwrap();
+        let (proof, signature) = KeyedCapabilityProof::new(
+            successor.into(),
+            &root,
+            write_capability(),
+            admitted.public_key().get_handle(),
+        )
+        .unwrap();
+        store.put::<SigningSignature, _>(signature).unwrap();
+        store.insert_keyed_proof(&proof).unwrap();
+        for (collection, author, name) in [
+            (successor, &admitted, "admitted claim"),
+            (successor, &unadmitted, "unadmitted claim"),
+            (elsewhere, &admitted, "claim without a descriptor here"),
+        ] {
+            let payload: Blob<SimpleArchive> =
+                entity! { metadata::name: name }.facts().clone().to_blob();
+            let data =
+                Handle::<SimpleArchive>::to_hash(store.put::<SimpleArchive, _>(payload).unwrap());
+            let (commit, key, signature) =
+                KeyedCommit::sign(author, collection, data, empty_metadata_handle()).unwrap();
+            store.put::<SigningPublicKey, _>(key).unwrap();
+            store.put::<SigningSignature, _>(signature).unwrap();
+            store.insert_keyed_commit(&commit).unwrap();
+        }
+        let snapshot = store.snapshot().unwrap();
+        let lattice = observe_lattice(&snapshot, []).unwrap();
+        let row = lattice
+            .iter()
+            .find(|collection| collection.handle == successor.raw)
+            .expect("the successor collection is projected");
+        assert!(row.descriptor_resident);
+        assert_eq!(row.foundations(), 2, "both stored claims are foundations");
+        assert_eq!(row.foundations_resident, 2, "both claims' data is here");
+        assert_eq!(row.unadmitted, 1, "the claim no proof admits is backlog");
+        let hole = lattice
+            .iter()
+            .find(|collection| collection.handle == elsewhere.raw)
+            .expect("a collection named only by a keyed claim is projected");
+        assert!(!hole.descriptor_resident);
+        assert_eq!(hole.foundations(), 1);
+        assert_eq!(hole.foundations_resident, 1);
+        assert_eq!(
+            hole.unadmitted, 1,
+            "no descriptor here, so nothing admits it"
+        );
+    }
 }
