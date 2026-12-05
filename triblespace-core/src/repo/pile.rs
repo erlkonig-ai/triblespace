@@ -3531,8 +3531,15 @@ impl super::StoreSnapshot for PileFileSnapshot {
                 native_changed |= !self
                     .collection_records
                     .shares_selected(&previous.collection_records, &selector);
-                if let CollectionRecordSelector::Collection(collection) = selector {
-                    changes = changes.union(self.keyed_coverage_changes(previous, collection));
+                match selector {
+                    CollectionRecordSelector::Collection(collection) => {
+                        changes = changes.union(self.keyed_coverage_changes(previous, collection));
+                    }
+                    // Keyed claims are foundations of their collection too.
+                    CollectionRecordSelector::Foundations(collection) => {
+                        native_changed |= self.keyed_commits_changed(previous, collection);
+                    }
+                    _ => {}
                 }
             }
             native_changed

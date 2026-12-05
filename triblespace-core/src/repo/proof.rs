@@ -132,6 +132,55 @@ impl<S: KeyedProofStore + ?Sized> KeyedProofStore for &mut S {
     }
 }
 
+/// Read the keyed COMMIT claims an immutable observation holds for one exact
+/// collection. Holding a claim is not admitting it: admission verifies the
+/// signature and the WRITE quorum against resident evidence.
+pub trait KeyedCommitRead {
+    type KeyedCommitsError: Error + Send + Sync + 'static;
+
+    /// Return distinct canonical claims in fingerprint order. An empty result
+    /// means the observation holds none for `collection`.
+    fn keyed_commits(
+        &self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<Vec<crate::collection::KeyedCommit>, Self::KeyedCommitsError>;
+}
+
+impl<R: KeyedCommitRead + ?Sized> KeyedCommitRead for &R {
+    type KeyedCommitsError = R::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<Vec<crate::collection::KeyedCommit>, Self::KeyedCommitsError> {
+        (**self).keyed_commits(collection)
+    }
+}
+
+/// Retain a received keyed COMMIT exactly as signed. Nothing is verified
+/// here: the claim's key and signature may arrive later, and admission
+/// decides it against whatever evidence is resident. Re-inserting the same
+/// claim is a set no-op.
+pub trait KeyedCommitStore {
+    type KeyedCommitInsertError: Error + Send + Sync + 'static;
+
+    fn insert_keyed_commit(
+        &mut self,
+        commit: &crate::collection::KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError>;
+}
+
+impl<S: KeyedCommitStore + ?Sized> KeyedCommitStore for &mut S {
+    type KeyedCommitInsertError = S::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(
+        &mut self,
+        commit: &crate::collection::KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        (**self).insert_keyed_commit(commit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +188,7 @@ mod tests {
     use crate::collection::write_capability;
     use crate::repo::memoryrepo::MemoryRepo;
     use crate::repo::pile::Pile;
+    use crate::inline::Inline;
     use crate::repo::{BlobStorePut, SnapshotSource, StoreChanges, StoreSnapshot};
     use crate::signing::{Signer, SigningPublicKey, SigningSignature};
 
@@ -194,6 +244,100 @@ mod tests {
         let repeated = observed.snapshot().unwrap();
         assert_eq!(repeated.changes_since(&after), StoreChanges::NONE);
         assert_eq!(repeated.keyed_proofs(resource).unwrap(), [proof]);
+    }
+
+    /// A received keyed claim is retained exactly once, wakes a reader of its
+    /// collection's foundations, and is scoped replay evidence. `selective`
+    /// backends also leave a reader of another collection asleep.
+    fn check_keyed_commit_insert<S>(store: &mut S, selective: bool)
+    where
+        S: KeyedCommitStore + SnapshotSource,
+        S::Snapshot: KeyedCommitRead + StoreSnapshot + crate::collection::covered::RecordDelta,
+    {
+        use crate::collection::covered::RecordDelta;
+        use crate::collection::{CollectionHandle, KeyedCommit};
+
+        let author = Signer::ml_dsa_44_from_seed(&[3; 32]).unwrap();
+        let collection: CollectionHandle = Inline::new([7; 32]);
+        let other: CollectionHandle = Inline::new([8; 32]);
+        let claim = |collection| {
+            KeyedCommit::sign(&author, collection, Inline::new([9; 32]), Inline::new([10; 32]))
+                .unwrap()
+                .0
+        };
+        let (commit, elsewhere) = (claim(collection), claim(other));
+
+        let mut observed = ObservedStore::new(&mut *store);
+        let before = observed.snapshot().unwrap();
+        assert!(KeyedCommitRead::keyed_commits(&before, collection)
+            .unwrap()
+            .is_empty());
+        let dependencies = before.dependencies();
+
+        observed.insert_keyed_commit(&commit).unwrap();
+        let after = observed.snapshot().unwrap();
+        assert_eq!(
+            after.changes_since(&before),
+            StoreChanges::COLLECTION_RECORDS
+        );
+        assert_eq!(
+            after.changes_for(&before, &dependencies),
+            StoreChanges::COLLECTION_RECORDS,
+            "a keyed-only append wakes a reader of the collection's foundations"
+        );
+        assert_eq!(after.keyed_commits(collection).unwrap(), [commit]);
+        assert!(after.keyed_commits(other).unwrap().is_empty());
+        assert!(before.keyed_commits(collection).unwrap().is_empty());
+
+        observed.insert_keyed_commit(&commit).unwrap();
+        let repeated = observed.snapshot().unwrap();
+        assert_eq!(repeated.changes_since(&after), StoreChanges::NONE);
+        assert_eq!(repeated.keyed_commits(collection).unwrap(), [commit]);
+
+        observed.insert_keyed_commit(&elsewhere).unwrap();
+        let later = observed.snapshot().unwrap();
+        if selective {
+            assert_eq!(
+                later.changes_for(&repeated, &dependencies),
+                StoreChanges::NONE,
+                "another collection's claim does not wake this reader"
+            );
+        }
+        assert_eq!(later.keyed_commits(collection).unwrap(), [commit]);
+        assert_eq!(later.keyed_commits(other).unwrap(), [elsewhere]);
+        drop((before, after, repeated, later, observed));
+
+        let snapshot = store.snapshot().unwrap();
+        let (claims, proofs) = snapshot.keyed_replay_evidence(collection).unwrap();
+        assert_eq!((claims, proofs.len()), (vec![commit], 0));
+        let mut changed = snapshot.keyed_replay_collections(None);
+        changed.sort();
+        changed.dedup();
+        let mut expected = vec![collection, other];
+        expected.sort();
+        assert_eq!(changed, expected);
+    }
+
+    #[test]
+    fn keyed_commit_insert_is_exact_idempotent_and_wakes_foundations_on_pile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyed-commit-insert.pile");
+        std::fs::File::create(&path).unwrap();
+        let mut pile = Pile::open(&path).unwrap();
+        check_keyed_commit_insert(&mut pile, true);
+        pile.close().unwrap();
+        // The claims are frames: a reopened pile reads both back.
+        let mut pile = Pile::open(&path).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        assert_eq!(snapshot.keyed_commits(Inline::new([7; 32])).unwrap().len(), 1);
+        assert_eq!(snapshot.keyed_commits(Inline::new([8; 32])).unwrap().len(), 1);
+        drop(snapshot);
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn keyed_commit_insert_is_exact_and_idempotent_on_memory_repo() {
+        check_keyed_commit_insert(&mut MemoryRepo::default(), false);
     }
 
     #[test]

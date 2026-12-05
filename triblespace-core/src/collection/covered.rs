@@ -384,6 +384,17 @@ impl<S: SnapshotSource + KeyedProofStore> KeyedProofStore for Covered<S> {
     }
 }
 
+impl<S: SnapshotSource + crate::repo::KeyedCommitStore> crate::repo::KeyedCommitStore for Covered<S> {
+    type KeyedCommitInsertError = S::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(
+        &mut self,
+        commit: &KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.inner.insert_keyed_commit(commit)
+    }
+}
+
 impl<S: SnapshotSource + WantStore> WantStore for Covered<S> {
     type WantError = S::WantError;
 
@@ -888,6 +899,17 @@ impl<T: KeyedProofRead> KeyedProofRead for CoveredSnapshot<T> {
         resource: CapabilityResource,
     ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
         self.inner.keyed_proofs(resource)
+    }
+}
+
+impl<T: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for CoveredSnapshot<T> {
+    type KeyedCommitsError = T::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<Vec<KeyedCommit>, Self::KeyedCommitsError> {
+        self.inner.keyed_commits(collection)
     }
 }
 

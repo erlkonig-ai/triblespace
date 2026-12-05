@@ -229,6 +229,19 @@ impl<S: triblespace_core::repo::KeyedProofStore> triblespace_core::repo::KeyedPr
     }
 }
 
+impl<S: triblespace_core::repo::KeyedCommitStore> triblespace_core::repo::KeyedCommitStore
+    for Repairing<S>
+{
+    type KeyedCommitInsertError = S::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(
+        &mut self,
+        commit: &triblespace_core::collection::KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.0.insert_keyed_commit(commit)
+    }
+}
+
 impl<S: WantStore> WantStore for Repairing<S> {
     type WantError = S::WantError;
 
@@ -322,6 +335,20 @@ impl<T: RecordDelta> RecordDelta for RepairingSnapshot<T> {
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         self.0
             .for_each_record_since(since.map(|since| &since.0), each)
+    }
+
+    fn keyed_replay_collections(
+        &self,
+        before: Option<&Self>,
+    ) -> Vec<triblespace_core::collection::CollectionHandle> {
+        self.0.keyed_replay_collections(before.map(|before| &before.0))
+    }
+
+    fn keyed_replay_evidence(
+        &self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<triblespace_core::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
+        self.0.keyed_replay_evidence(collection)
     }
 }
 
@@ -473,6 +500,19 @@ impl<T: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedPro
         resource: triblespace_core::capability::CapabilityResource,
     ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
         self.0.keyed_proofs(resource)
+    }
+}
+
+impl<T: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCommitRead
+    for RepairingSnapshot<T>
+{
+    type KeyedCommitsError = T::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<Vec<triblespace_core::collection::KeyedCommit>, Self::KeyedCommitsError> {
+        self.0.keyed_commits(collection)
     }
 }
 

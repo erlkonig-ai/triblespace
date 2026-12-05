@@ -146,6 +146,17 @@ impl<S: KeyedProofStore> KeyedProofStore for ObservedStore<S> {
     }
 }
 
+impl<S: crate::repo::KeyedCommitStore> crate::repo::KeyedCommitStore for ObservedStore<S> {
+    type KeyedCommitInsertError = S::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(
+        &mut self,
+        commit: &super::KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.inner.insert_keyed_commit(commit)
+    }
+}
+
 impl<S: AsyncBlobStoreAcquire> AsyncBlobStoreAcquire for ObservedStore<S> {
     type AcquireError = S::AcquireError;
 
@@ -423,6 +434,24 @@ impl<R: KeyedProofRead> KeyedProofRead for ObservedStore<R> {
             .expect("store dependency tracker is not poisoned")
             .capability_proofs = true;
         self.inner.keyed_proofs(resource)
+    }
+}
+
+// Keyed claims are foundations of their collection: reading them is an
+// interest in that collection's foundations, as a selected record read is.
+impl<R: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for ObservedStore<R> {
+    type KeyedCommitsError = R::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: super::CollectionHandle,
+    ) -> Result<Vec<super::KeyedCommit>, Self::KeyedCommitsError> {
+        self.tracker
+            .lock()
+            .expect("store dependency tracker is not poisoned")
+            .records
+            .insert(super::CollectionRecordSelector::Foundations(collection));
+        self.inner.keyed_commits(collection)
     }
 }
 

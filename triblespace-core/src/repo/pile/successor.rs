@@ -145,6 +145,13 @@ impl PileFile {
         self.append_successor_body(proof.as_bytes())
     }
 
+    /// Retain a keyed COMMIT signed elsewhere, exactly as received. Its
+    /// signature is not checked here; admission decides it. An exact repeated
+    /// claim is a set no-op.
+    pub fn insert_keyed_commit(&mut self, commit: &KeyedCommit) -> Result<(), SuccessorWriteError> {
+        self.append_successor_body(&commit.to_bytes())
+    }
+
     fn append_successor_body(&mut self, body: &[u8]) -> Result<(), SuccessorWriteError> {
         let blocks = envelope_blocks_for_prefixed_payload(FRAME_KIND_OFFSET, body.len())
             .expect("canonical keyed record length is bounded");
@@ -259,6 +266,14 @@ impl PileFileSnapshot {
             .shares_prefix(&before.keyed_frames, &[kind as u8])
     }
 
+    /// Whether `collection`'s keyed COMMIT claims differ from `before`'s.
+    pub(super) fn keyed_commits_changed(&self, before: &Self, collection: CollectionHandle) -> bool {
+        !self.keyed_frames.shares_prefix(
+            &before.keyed_frames,
+            &KeyedFrameKind::Commit.prefix(&collection.raw),
+        )
+    }
+
     pub(super) fn keyed_coverage_changes(
         &self,
         before: &Self,
@@ -340,6 +355,22 @@ impl KeyedProofStore for PileFile {
         proof: &KeyedCapabilityProof,
     ) -> Result<(), Self::KeyedInsertError> {
         PileFile::insert_keyed_proof(self, proof)
+    }
+}
+
+impl crate::repo::KeyedCommitStore for PileFile {
+    type KeyedCommitInsertError = SuccessorWriteError;
+
+    fn insert_keyed_commit(&mut self, commit: &KeyedCommit) -> Result<(), Self::KeyedCommitInsertError> {
+        PileFile::insert_keyed_commit(self, commit)
+    }
+}
+
+impl crate::repo::KeyedCommitRead for PileFileSnapshot {
+    type KeyedCommitsError = ReadError;
+
+    fn keyed_commits(&self, collection: CollectionHandle) -> Result<Vec<KeyedCommit>, ReadError> {
+        PileFileSnapshot::keyed_commits(self, collection)
     }
 }
 
