@@ -85,7 +85,10 @@
 //! metadata. Those exist to decide whether an attestation may be believed;
 //! once that is decided, nothing downstream has a use for them. Holding
 //! records here would be the reified-record habit wearing an index for a
-//! costume.
+//! costume. Keyed admission also exposes the exact accepted claims, because
+//! their detached metadata must not acquire authority from data-node coverage.
+//! That snapshot observation is separate from the legacy reduction and owner
+//! relation.
 //!
 //! # Attestations that cannot be applied yet
 //!
@@ -109,7 +112,9 @@ use std::collections::BTreeSet;
 
 use ed25519_dalek::VerifyingKey;
 
+use crate::blob::encodings::UnknownBlob;
 use crate::inline::encodings::ed25519::ED25519PublicKey;
+use crate::inline::encodings::hash::Handle;
 use crate::inline::Inline;
 use crate::patch::{Blake3Merkle, Entry, IdentitySchema, PATCH};
 use crate::repo::{BlobStoreGet, CapabilityProofRead};
@@ -821,6 +826,14 @@ pub struct CoverageIndex {
     /// Kept apart from the published joins, so a reader of a collection
     /// nobody has settled is never shown a join nobody has believed.
     fresh_joins: Joins,
+    // Collection || exact signed claim fingerprint. The value is determined
+    // by the key, so PATCH key equality also compares the exposed claims.
+    accepted_keyed: PATCH<64, IdentitySchema, super::KeyedCommit>,
+    // Collection || unadmitted claim fingerprint, including missing proofs
+    // which do not yet name any missing blob.
+    unadmitted_keyed: PATCH<64, IdentitySchema>,
+    // Collection || missing blob, taken only from current admission decisions.
+    awaiting_keyed: PATCH<64, IdentitySchema>,
 }
 
 /// The keys of one collection's parked attestations in a waiter map.
@@ -1540,17 +1553,100 @@ impl CoverageIndex {
         }
     }
 
-    /// Reduce a successor claim whose signature and WRITE quorum were just
-    /// checked against this snapshot. Key handles remain in the signed record
-    /// and never enter the legacy Ed25519 owner relation.
-    pub(crate) fn believe_keyed_commit(&mut self, commit: &super::KeyedCommit) {
-        self.believe(
-            commit.collection(),
-            Attestation::Foundation {
-                data: commit.data(),
-            },
-            None,
-        );
+    /// Exact keyed COMMITs whose signatures and WRITE quorums this frozen
+    /// index admitted, in fingerprint order. Each claim exposes its own data
+    /// and metadata; coverage membership of its data alone is not admission
+    /// of another signer or another metadata claim on that node.
+    pub fn accepted_keyed_commits_in(
+        &self,
+        collection: CollectionHandle,
+    ) -> impl Iterator<Item = &super::KeyedCommit> {
+        self.accepted_keyed
+            .iter_entries_ordered()
+            .filter(move |(key, _)| key[..32] == collection.raw)
+            .map(|(_, claim)| claim)
+    }
+
+    /// Missing blobs that could change a keyed admission decision in this
+    /// snapshot. A cold collection first needs its descriptor; thereafter
+    /// these are exactly the dependencies returned by the WRITE decision.
+    /// Unadmitted payload and metadata are never acquisition roots here.
+    /// A proof can still be missing when this set is empty.
+    pub fn awaited_keyed_blobs_in(
+        &self,
+        collection: CollectionHandle,
+    ) -> std::collections::BTreeSet<Inline<Handle<UnknownBlob>>> {
+        self.awaiting_keyed
+            .iter_ordered()
+            .filter(|key| key[..32] == collection.raw)
+            .map(|key| Inline::new(segment(key, 32)))
+            .collect()
+    }
+
+    /// Keyed claims not admitted in this snapshot, including claims awaiting
+    /// proof evidence rather than a named blob. Separate from legacy backlog.
+    pub fn unadmitted_keyed_in(&self, collection: CollectionHandle) -> usize {
+        self.unadmitted_keyed
+            .iter_ordered()
+            .filter(|key| key[..32] == collection.raw)
+            .count()
+    }
+
+    // A changed snapshot redecides its keyed claims against its own evidence.
+    // Replace that collection's observation, never accumulate old dependencies
+    // or accepted receipts into a decision made with less resident evidence.
+    pub(crate) fn clear_keyed_in(&mut self, collection: CollectionHandle) {
+        fn clear<V>(tree: &mut PATCH<64, IdentitySchema, V>, c: CollectionHandle) {
+            let keys: Vec<_> = tree
+                .iter_ordered()
+                .filter(|key| key[..32] == c.raw)
+                .copied()
+                .collect();
+            for key in keys {
+                tree.remove(&key);
+            }
+        }
+        clear(&mut self.accepted_keyed, collection);
+        clear(&mut self.unadmitted_keyed, collection);
+        clear(&mut self.awaiting_keyed, collection);
+    }
+
+    pub(crate) fn observe_keyed_commit(
+        &mut self,
+        commit: &super::KeyedCommit,
+        decision: QuorumOutcome<super::successor::AdmissionDependency>,
+    ) {
+        use super::successor::AdmissionDependency;
+        let collection = commit.collection();
+        let key = row_key(collection, Inline::new(commit.fingerprint().raw()));
+        match decision {
+            QuorumOutcome::Met => {
+                self.accepted_keyed
+                    .insert(&Entry::with_value(&key, *commit));
+                // Key handles never enter the legacy Ed25519 owner relation.
+                self.believe(
+                    collection,
+                    Attestation::Foundation {
+                        data: commit.data(),
+                    },
+                    None,
+                );
+            }
+            QuorumOutcome::Unmet => self.unadmitted_keyed.insert(&Entry::new(&key)),
+            QuorumOutcome::Undefined(dependencies) => {
+                self.unadmitted_keyed.insert(&Entry::new(&key));
+                for dependency in dependencies {
+                    let raw = match dependency {
+                        AdmissionDependency::Descriptor(h) => h.raw,
+                        AdmissionDependency::Definition(h) => h.raw,
+                        AdmissionDependency::Key(h) => h.raw,
+                        AdmissionDependency::Signature(h) => h.raw,
+                    };
+                    self.awaiting_keyed
+                        .insert(&Entry::new(&row_key(collection, Inline::new(raw))));
+                }
+            }
+        }
     }
 
     /// Note whether one join is still waiting for an input.

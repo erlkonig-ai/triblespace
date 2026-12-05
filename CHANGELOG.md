@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Frozen coverage indexes expose exact accepted keyed COMMITs and only the
+  missing operands their admission decisions require. Pending proof counts
+  stay separate from legacy backlog; detached arrivals and evidence loss
+  update newer snapshots without changing older observations.
+
 - `trible pile collection list` discovers native keyed COMMIT collections
   alongside legacy references, without admitting their claims. Mixed grammars
   share one row; `--bytes` includes keyed direct-missing dependencies and uses

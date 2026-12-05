@@ -373,9 +373,10 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
 fn hybrid_held_and_admission_follow_proof_only_and_detached_blob_arrivals() {
     use crate::blob::encodings::UnknownBlob;
     use crate::collection::covered::{Covered, RecordDelta};
+    use crate::collection::CoverageRead;
     use crate::repo::hybridstore::HybridStore;
     use crate::repo::memoryrepo::MemoryRepo;
-    use crate::repo::BlobStoreList;
+    use crate::repo::{BlobStoreKeep, BlobStoreList};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record-side.pile");
@@ -598,6 +599,19 @@ fn hybrid_held_and_admission_follow_proof_only_and_detached_blob_arrivals() {
         .view::<TribleSet>()
         .unwrap()
         .is_empty());
+    let scope = BTreeSet::from([collection.handle()]);
+    let pending_index = pending.index(&scope).unwrap();
+    assert_eq!(pending_index.unadmitted_keyed_in(collection.handle()), 1);
+    assert_eq!(
+        pending_index.awaited_keyed_blobs_in(collection.handle()),
+        BTreeSet::from([Inline::<Handle<UnknownBlob>>::new(claim.signature().raw)])
+    );
+    assert_eq!(
+        pending_index
+            .accepted_keyed_commits_in(collection.handle())
+            .count(),
+        0
+    );
     let signature: Blob<SigningSignature> = source.get(claim.signature()).unwrap();
     hybrid.put::<SigningSignature, _>(signature).unwrap();
     hybrid.snapshot().unwrap();
@@ -624,6 +638,278 @@ fn hybrid_held_and_admission_follow_proof_only_and_detached_blob_arrivals() {
         .view::<TribleSet>()
         .unwrap()
         .is_empty());
+    let admitted_index = admitted.index(&scope).unwrap();
+    assert_eq!(
+        admitted_index
+            .accepted_keyed_commits_in(collection.handle())
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![claim]
+    );
+    assert_eq!(admitted_index.unadmitted_keyed_in(collection.handle()), 0);
+    assert!(admitted_index
+        .awaited_keyed_blobs_in(collection.handle())
+        .is_empty());
+
+    // No blob-side records pin these operands. The record half stays identical.
+    hybrid
+        .blobs
+        .keep(std::iter::empty::<Inline<Handle<UnknownBlob>>>());
+    let lost = hybrid.snapshot().unwrap();
+    assert_eq!(lost.changes_since(&admitted), StoreChanges::BLOBS);
+    let lost_index = lost.index(&scope).unwrap();
+    assert_eq!(
+        lost_index
+            .accepted_keyed_commits_in(collection.handle())
+            .count(),
+        0
+    );
+    assert_eq!(lost_index.unadmitted_keyed_in(collection.handle()), 1);
+    assert_eq!(
+        lost_index.awaited_keyed_blobs_in(collection.handle()),
+        BTreeSet::from([Inline::<Handle<UnknownBlob>>::new(collection.handle().raw)])
+    );
+    assert_eq!(admitted.index(&scope).unwrap(), admitted_index);
+    assert_eq!(pending.index(&scope).unwrap(), pending_index);
     drop(work);
     hybrid.into_inner().records.close().unwrap();
+}
+
+#[test]
+fn keyed_admission_inventory_tracks_exact_cold_operands_and_claims() {
+    use crate::blob::encodings::UnknownBlob;
+    use crate::collection::{coverage::CoverageIndex, CoverageRead};
+    use crate::repo::BlobStoreList;
+
+    fn observe(pile: &mut super::super::Pile, c: CollectionHandle) -> CoverageIndex {
+        pile.snapshot()
+            .unwrap()
+            .index(&BTreeSet::from([c]))
+            .unwrap()
+    }
+    fn copy_blob(pile: &mut super::super::Pile, source: &impl BlobStoreGet, raw: [u8; 32]) {
+        let blob: Blob<UnknownBlob> = source.get(Inline::new(raw)).ok().unwrap();
+        pile.put::<UnknownBlob, _>(blob).unwrap();
+    }
+    fn pending(index: &CoverageIndex, c: CollectionHandle) -> BTreeSet<[u8; 32]> {
+        index
+            .awaited_keyed_blobs_in(c)
+            .into_iter()
+            .map(|h| h.raw)
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source.pile");
+    let sink_path = dir.path().join("sink.pile");
+    std::fs::File::create(&source_path).unwrap();
+    std::fs::File::create(&sink_path).unwrap();
+    let host = SigningKey::from_bytes(&[71; 32]);
+    let mut source = super::super::Pile::open_as(&source_path, host.verifying_key()).unwrap();
+    let mut sink = super::super::Pile::open_as(&sink_path, host.verifying_key()).unwrap();
+    let roots = [
+        Signer::ml_dsa_44_from_seed(&[72; 32]).unwrap(),
+        Signer::ml_dsa_44_from_seed(&[73; 32]).unwrap(),
+    ];
+    let author = Signer::ml_dsa_44_from_seed(&[74; 32]).unwrap();
+    let outsider = Signer::ml_dsa_44_from_seed(&[75; 32]).unwrap();
+    let collection = source
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "cold keyed inventory",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                roots.iter().map(Signer::public_key),
+                2,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let other = source
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "foreign keyed inventory",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                roots.iter().map(Signer::public_key),
+                2,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let claim = source
+        .commit_keyed(
+            collection,
+            &author,
+            entity! { metadata::name: "accepted payload" },
+        )
+        .unwrap();
+    let foreign = source
+        .commit_keyed(
+            other,
+            &author,
+            entity! { metadata::name: "foreign payload" },
+        )
+        .unwrap();
+    let definition = write_capability();
+    let proofs: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            KeyedCapabilityProof::new(
+                collection.handle().into(),
+                root,
+                write_capability(),
+                author.public_key().get_handle(),
+            )
+            .unwrap()
+        })
+        .collect();
+    for (proof, signature) in &proofs {
+        source
+            .put::<SigningSignature, _>(signature.clone())
+            .unwrap();
+        source.insert_keyed_proof(proof).unwrap();
+    }
+    let foreign_proof = KeyedCapabilityProof::new(
+        other.handle().into(),
+        &roots[0],
+        write_capability(),
+        author.public_key().get_handle(),
+    )
+    .unwrap();
+    source
+        .put::<SigningSignature, _>(foreign_proof.1.clone())
+        .unwrap();
+    let source_view = source.snapshot().unwrap();
+    sink.append_successor_body(&claim.to_bytes()).unwrap();
+    sink.append_successor_body(&foreign.to_bytes()).unwrap();
+    let old_snapshot = sink.snapshot().unwrap();
+    let c = collection.handle();
+    let cold = old_snapshot.index(&BTreeSet::from([c])).unwrap();
+    assert_eq!(cold.unadmitted_keyed_in(c), 1);
+    assert_eq!(pending(&cold, c), BTreeSet::from([c.raw]));
+    assert_eq!(cold.accepted_keyed_commits_in(c).count(), 0);
+
+    copy_blob(&mut sink, &source_view, c.raw);
+    assert_eq!(
+        pending(&observe(&mut sink, c), c),
+        BTreeSet::from([claim.public_key().raw])
+    );
+    copy_blob(&mut sink, &source_view, claim.public_key().raw);
+    assert_eq!(
+        pending(&observe(&mut sink, c), c),
+        BTreeSet::from([claim.signature().raw])
+    );
+    copy_blob(&mut sink, &source_view, claim.signature().raw);
+
+    let missing_definition = observe(&mut sink, c);
+    assert_eq!(
+        pending(&missing_definition, c),
+        BTreeSet::from([definition.raw])
+    );
+    copy_blob(&mut sink, &source_view, definition.raw);
+    let no_proof = observe(&mut sink, c);
+    assert_eq!(no_proof.unadmitted_keyed_in(c), 1);
+    assert!(pending(&no_proof, c).is_empty());
+
+    // Evidence from another resource neither admits nor asks for its operands.
+    sink.append_successor_body(foreign_proof.0.as_bytes())
+        .unwrap();
+    let wrong = observe(&mut sink, c);
+    assert!(pending(&wrong, c).is_empty());
+    assert_eq!(wrong.accepted_keyed_commits_in(c).count(), 0);
+
+    for (i, (proof, _)) in proofs.iter().enumerate() {
+        sink.append_successor_body(proof.as_bytes()).unwrap();
+        let allowed: BTreeSet<_> = proof.blob_references().map(|h| h.raw).collect();
+        let mut rounds = 0;
+        loop {
+            let index = observe(&mut sink, c);
+            let waiting = pending(&index, c);
+            if waiting.is_empty() {
+                break;
+            }
+            assert!(waiting.is_subset(&allowed));
+            assert!(!waiting.contains(&claim.data().raw));
+            assert!(!waiting.contains(&claim.metadata().raw));
+            for h in waiting {
+                copy_blob(&mut sink, &source_view, h);
+            }
+            rounds += 1;
+            assert!(rounds <= 8, "the finite proof operand chain must drain");
+        }
+        assert!(rounds > 0, "proof operands really arrived detached");
+        let index = observe(&mut sink, c);
+        assert_eq!(
+            index.accepted_keyed_commits_in(c).count(),
+            usize::from(i == 1)
+        );
+        assert_eq!(index.unadmitted_keyed_in(c), usize::from(i == 0));
+    }
+    let accepted = observe(&mut sink, c);
+    assert_eq!(
+        accepted
+            .accepted_keyed_commits_in(c)
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![claim]
+    );
+    assert!(
+        !sink
+            .snapshot()
+            .unwrap()
+            .contains_blob(Inline::<Handle<UnknownBlob>>::new(claim.data().raw))
+            .unwrap(),
+        "admission did not fetch payload"
+    );
+
+    // A second claim for that exact node is not admitted by node membership.
+    let metadata = source
+        .put::<SimpleArchive, _>(
+            entity! { metadata::name: "outsider metadata" }
+                .facts()
+                .clone(),
+        )
+        .unwrap();
+    // Two authorized claims can share a data node while naming different
+    // metadata. Preserve both, and deduplicate only exact repeated claims.
+    let (alternate, _, signature) = KeyedCommit::sign(&author, c, claim.data(), metadata).unwrap();
+    sink.put::<SigningSignature, _>(signature).unwrap();
+    sink.append_successor_body(&alternate.to_bytes()).unwrap();
+    sink.append_successor_body(&alternate.to_bytes()).unwrap();
+    let mut admitted_claims = vec![claim, alternate];
+    admitted_claims.sort_by_key(|claim| claim.fingerprint().raw());
+    let (inert, key, signature) = KeyedCommit::sign(&outsider, c, claim.data(), metadata).unwrap();
+    sink.put::<SigningPublicKey, _>(key).unwrap();
+    sink.put::<SigningSignature, _>(signature).unwrap();
+    sink.append_successor_body(&inert.to_bytes()).unwrap();
+    let mixed = observe(&mut sink, c);
+    assert_eq!(mixed.unadmitted_keyed_in(c), 1);
+    assert!(pending(&mixed, c).is_empty());
+    assert_eq!(
+        mixed
+            .accepted_keyed_commits_in(c)
+            .copied()
+            .collect::<Vec<_>>(),
+        admitted_claims
+    );
+    assert!(mixed.published().of(c, claim.data()).is_some());
+    assert_eq!(
+        old_snapshot.index(&BTreeSet::from([c])).unwrap(),
+        cold,
+        "later evidence never changes an older view"
+    );
+    assert_eq!(accepted.unadmitted_keyed_in(c), 0);
+    sink.close().unwrap();
+    let mut reopened = super::super::Pile::open_as(&sink_path, host.verifying_key()).unwrap();
+    let replayed = observe(&mut reopened, c);
+    assert_eq!(
+        replayed
+            .accepted_keyed_commits_in(c)
+            .copied()
+            .collect::<Vec<_>>(),
+        admitted_claims
+    );
+    assert_eq!(replayed.unadmitted_keyed_in(c), 1);
+    assert!(pending(&replayed, c).is_empty());
+    reopened.close().unwrap();
+    source.close().unwrap();
 }

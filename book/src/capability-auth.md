@@ -290,6 +290,24 @@ Replay indexes these frames by kind, resource and frame digest. The narrow
 named by keyed COMMITs, even when their descriptors or signing dependencies
 are absent. AUTH resources alone do not introduce collection references.
 
+`CoverageRead::index` exposes that snapshot's decisions through
+`accepted_keyed_commits_in(collection)`, in signed-claim fingerprint order.
+Use each accepted claim's own `data()` and `metadata()` as acquisition roots.
+An admitted data node does not authorize another claim with a different signer
+or metadata on the same node.
+
+For an unadmitted claim, `awaited_keyed_blobs_in(collection)` names only the
+currently missing authority or verification operands. A cold collection first
+needs its descriptor. Once it is known to be a root, the operands come directly
+from `decide_write`: descriptors, capability definitions, key blobs or detached
+signatures. Neither unadmitted data nor metadata is requested through this
+surface. `unadmitted_keyed_in(collection)` counts held-back claims, including
+those awaiting proof evidence with no named missing blob. New proof or blob
+observations redecide the claims on a new snapshot; lost operands also replace
+the keyed observation. An older snapshot and its index keep their own results.
+Legacy backlog and lineage accessors retain their existing meaning. These Core
+observations supply acquisition inputs; they do not themselves fetch bytes.
+
 `trible pile collection list` joins these raw claims with legacy references.
 Both grammars naming one collection produce one row, with both record counts.
 Discovery is not WRITE admission: an unsupported claim remains visible while

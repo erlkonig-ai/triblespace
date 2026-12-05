@@ -569,17 +569,24 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                 continue;
             }
             let (commits, proofs) = self.inner.keyed_replay_evidence(collection)?;
+            memo.index.clear_keyed_in(collection);
             if commits.is_empty() {
                 continue;
             }
-            if writers.source(collection) == SourceResolution::Root {
-                for commit in commits {
-                    if super::successor::decide_write(&self.inner, collection, &commit, &proofs)
-                        == crate::capability::QuorumOutcome::Met
-                    {
-                        memo.index.believe_keyed_commit(&commit);
+            let source = writers.source(collection);
+            for commit in commits {
+                use super::successor::{decide_write, AdmissionDependency};
+                use crate::capability::QuorumOutcome;
+                let decision = match source {
+                    SourceResolution::Root => {
+                        decide_write(&self.inner, collection, &commit, &proofs)
                     }
-                }
+                    SourceResolution::Missing(handle) => {
+                        QuorumOutcome::Undefined(vec![AdmissionDependency::Descriptor(handle)])
+                    }
+                    _ => QuorumOutcome::Unmet,
+                };
+                memo.index.observe_keyed_commit(&commit, decision);
             }
             memo.keyed_settled.insert(&Entry::new(&collection.raw));
         }
