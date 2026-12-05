@@ -106,6 +106,14 @@ pub struct PeerConfig {
     /// nothing: a peer found this way is still authenticated by TLS against
     /// its handle and admitted per collection like any other.
     pub handle_directory: Option<HandleDirectoryConfig>,
+    /// The relays this endpoint homes on and is reached through, all of them
+    /// forked relays that speak the key-handle protocol (stock relays refuse
+    /// it). Empty (the default everywhere today) turns relays off: no n0
+    /// relay map is used, and the endpoint is reached only on direct paths.
+    ///
+    /// An internet-facing node needs at least one: without a relay it has no
+    /// relayed path and no QUIC address discovery.
+    pub relays: Vec<iroh_base::RelayUrl>,
 }
 
 /// Where the endpoint looks peers up by handle, and whether it puts its own
@@ -3234,26 +3242,6 @@ mod tests {
         }
         assert_ne!(choices[0], choices[1]);
     }
-}
-
-/// Production relay defaults with trailing-dot hostnames normalized for HTTP
-/// intermediaries that reject absolute-FQDN Host headers.
-pub(crate) fn dot_stripped_default_relay_map() -> iroh::RelayMap {
-    let original = iroh::defaults::prod::default_relay_map();
-    let urls: Vec<String> = original
-        .urls::<Vec<_>>()
-        .into_iter()
-        .map(|relay| {
-            let mut url: url::Url = relay.into();
-            if let Some(host) = url.host_str().and_then(|host| host.strip_suffix('.')) {
-                let host = host.to_owned();
-                let _ = url.set_host(Some(&host));
-            }
-            url.to_string()
-        })
-        .collect();
-    iroh::RelayMap::try_from_iter(urls.iter().map(String::as_str))
-        .expect("default relay URLs remain valid after hostname normalization")
 }
 
 #[cfg(test)]

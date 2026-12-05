@@ -306,6 +306,7 @@ async fn whole_peer(
             bind: None,
             // Attached on `ep` already, by the same function `bind` uses.
             handle_directory: None,
+            relays: Vec::new(),
         },
         wiring,
     ));

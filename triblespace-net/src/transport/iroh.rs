@@ -398,24 +398,44 @@ pub fn transport_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     })
 }
 
+/// The relay mode for the configured relays: exactly those, or none at all.
+///
+/// Stock n0 relays refuse the fork's handle protocol, so n0's map is never a
+/// fallback: with no relay configured, relays are off. The relays carry no QUIC
+/// address discovery: our relay doesn't serve it (its UDP port stays closed),
+/// and a bare URL would otherwise ask for it.
+pub(crate) fn relay_mode(relays: &[iroh::RelayUrl]) -> iroh::RelayMode {
+    if relays.is_empty() {
+        iroh::RelayMode::Disabled
+    } else {
+        iroh::RelayMode::Custom(
+            relays
+                .iter()
+                .map(|url| iroh::RelayConfig::new(url.clone(), None))
+                .collect(),
+        )
+    }
+}
+
 /// Start from the same reachability policy everywhere: an ML-DSA-44 identity,
-/// the hybrid key-exchange provider, the relay map, and no pkarr.
+/// the hybrid key-exchange provider, the configured relays, and no pkarr.
 ///
 /// The fork refuses pkarr publishing (pkarr names an endpoint by raw Ed25519
 /// key, and ids here are key handles), so this starts from iroh's minimal
 /// preset rather than N0. LAN peers are found by mDNS ([`bind_n0_endpoint`]).
-/// Stock n0 relays refuse the fork's handle protocol, so relay reachability
-/// needs a forked relay in this map: a cutover dependency, not wired here.
+/// Relay certificates are checked against the system roots.
 ///
 /// Authorization and inventory-reconciliation semantics are layered above this builder;
 /// neither a direct address nor relay reachability grants an operation.
-fn n0_endpoint_builder(identity: iroh::MlDsa44SecretKey) -> iroh::endpoint::Builder {
-    let relay_map = crate::host::dot_stripped_default_relay_map();
+fn n0_endpoint_builder(
+    identity: iroh::MlDsa44SecretKey,
+    relays: &[iroh::RelayUrl],
+) -> iroh::endpoint::Builder {
     iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .crypto_provider(transport_crypto_provider())
         .identity(identity)
         .ca_tls_config(iroh::tls::CaTlsConfig::system())
-        .relay_mode(iroh::RelayMode::Custom(relay_map))
+        .relay_mode(relay_mode(relays))
 }
 
 /// Build the production transport: bind the ordinary iroh endpoint, register
@@ -427,7 +447,7 @@ pub async fn bind(
     identity: iroh::MlDsa44SecretKey,
     config: &PeerConfig,
 ) -> anyhow::Result<Harness<IrohTransport>> {
-    let mut builder = n0_endpoint_builder(identity);
+    let mut builder = n0_endpoint_builder(identity, &config.relays);
     if let Some(addr) = config.bind {
         // Exactly this socket: the default wildcard sockets are dropped.
         builder = builder
@@ -509,6 +529,44 @@ mod tests {
             .bind()
             .await
             .unwrap()
+    }
+
+    /// No relay given: relays are off, not n0's.
+    #[test]
+    fn no_relay_given_means_relays_disabled() {
+        assert!(matches!(relay_mode(&[]), iroh::RelayMode::Disabled));
+    }
+
+    /// Relays given: exactly those, nothing of n0's map.
+    #[test]
+    fn the_given_relays_and_only_those() {
+        let ours: Vec<iroh::RelayUrl> = ["https://relay-a.example.org", "https://relay-b.example.org"]
+            .iter()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        let iroh::RelayMode::Custom(map) = relay_mode(&ours) else {
+            panic!("given relays are a custom map");
+        };
+        let mut urls = map.urls::<Vec<_>>();
+        urls.sort();
+        assert_eq!(urls, ours);
+    }
+
+    /// Given relays do not ask for QUIC address discovery: our relay serves no QAD
+    /// endpoint, and its UDP port stays closed.
+    #[test]
+    fn given_relays_ask_for_no_quic_address_discovery() {
+        let ours: Vec<iroh::RelayUrl> = ["https://relay-a.example.org", "https://relay-b.example.org"]
+            .iter()
+            .map(|u| u.parse().unwrap())
+            .collect();
+        let iroh::RelayMode::Custom(map) = relay_mode(&ours) else {
+            panic!("given relays are a custom map");
+        };
+        for url in &ours {
+            let relay = map.get(url).expect("each given relay is in the map");
+            assert!(relay.quic.is_none(), "{url} asks for QAD: {:?}", relay.quic);
+        }
     }
 
     /// A dial by key goes where the transport learned the key listens: the
@@ -624,7 +682,7 @@ mod tests {
 
     /// The production builder, as `bind` starts from it.
     async fn kx_production(byte: u8) -> iroh::Endpoint {
-        kx_loopback(n0_endpoint_builder(ml(byte))).await
+        kx_loopback(n0_endpoint_builder(ml(byte), &[])).await
     }
 
     /// An endpoint as every deployed peer before this change builds it:

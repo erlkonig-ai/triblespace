@@ -416,6 +416,7 @@ fn peer_config(daemon: Option<EndpointId>) -> PeerConfig {
         provider_publication_budget: None,
         bind: None,
         handle_directory: None,
+        relays: Vec::new(),
     }
 }
 

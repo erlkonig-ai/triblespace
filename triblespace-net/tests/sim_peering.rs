@@ -136,6 +136,7 @@ fn bring_up_with_publication_budget(
             provider_publication_budget,
             bind: None,
             handle_directory: None,
+            relays: Vec::new(),
         },
         wiring,
     ));
