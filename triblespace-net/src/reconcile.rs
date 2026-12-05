@@ -17,11 +17,12 @@ use std::time::Duration;
 use anybytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
 use triblespace_core::blob::encodings::UnknownBlob;
+use triblespace_core::collection::coverage::Coverage;
 use triblespace_core::collection::covered::{Covered, CoveredSnapshot};
 use triblespace_core::collection::held::HeldSource;
 use triblespace_core::collection::{
-    CollectionHandle, CollectionRecordSelector, CollectionStore, HeldRead, HeldStore,
-    RecordViewChanges,
+    CollectionHandle, CollectionRecord, CollectionRecordSelector, CollectionStore, HeldRead,
+    HeldStore, RecordViewChanges,
 };
 use triblespace_core::inline::Inline;
 use triblespace_core::patch::{Entry as PatchEntry, IdentitySchema, PATCH};
@@ -40,8 +41,9 @@ pub enum ReplicationMode {
     /// Repair records and service explicit WANTs, without implicit blob demand.
     #[default]
     Demand,
-    /// Obtain every direct reference of the selected collections' foundations:
-    /// descriptor, COMMIT data and metadata, and DERIVE outputs.
+    /// Obtain the direct references of the selected collections' admitted
+    /// foundations (COMMIT data and metadata, DERIVE outputs), and the
+    /// descriptor and policy definitions admission reads to decide them.
     Shallow,
     /// Also hold what a Full neighbour holds in each selected collection:
     /// its pushed references tree ([`crate::walk`]) names it, and what is
@@ -55,6 +57,12 @@ pub struct ReplicationStats {
     /// Distinct direct handles named by the selected records in this observation.
     pub roots: usize,
     /// Direct roots not yet resident. Speculative misses are not roots.
+    ///
+    /// These are the roots this tick named. A record's payloads are named
+    /// only once admission believes it, and admission may first need a
+    /// descriptor or policy definition this tick fetches; then the payloads
+    /// are named, and counted here, on a later tick. So zero means nothing
+    /// named is outstanding, not that the selection is fully hydrated.
     pub pending: usize,
     /// Blobs fetched and locally landed for hydration during this tick.
     pub acquired: usize,
@@ -210,7 +218,8 @@ pub struct Reconciler {
 /// collection the memo has not answered for yet is read whole, as an advance
 /// from its empty view. Anything the evidence cannot express as pure addition
 /// -- a semantic record removal, a replaced or truncated source, a failed
-/// enumeration, a collection leaving the selection -- resets the memo to empty
+/// enumeration, a collection leaving the selection, a descriptor or policy
+/// definition admission waits on leaving the blob view -- resets the memo to empty
 /// and advances it again, through the same steps, to the current snapshot.
 ///
 /// So there is one way to reach an answer, and a caller decides only how big
@@ -220,6 +229,22 @@ pub struct Reconciler {
 /// each an append to the last, fed here in order. A prefix is only a partial
 /// pile, so a root it names but does not yet hold is missing exactly as it
 /// would be at the tail.
+///
+/// Which references are roots takes admission as an input. A selected
+/// foundation always names its descriptor; its other references are roots
+/// only once the snapshot's coverage index believes it, and the descriptor
+/// or policy definition blobs that index waits on to decide a record are
+/// roots too. Hydration still decides nothing about admission; it is local
+/// acquisition policy, now one that fetches what admission accepted and
+/// what admission needs to read. A record held back is reconsidered from
+/// the store: when proofs changed and the previous snapshot's index held
+/// some of the collection's records waiting on a proof, or when a blob that
+/// index waited on landed, the collection is read whole again against the
+/// current coverage. Nothing is kept on the side, so after a reopen the
+/// advance from empty reads the reopened store's admission. A lineage blob
+/// once named stays a root after it lands, like every root, so a climb may
+/// name a definition that one big step, deciding everything at once, never
+/// waited on; the missing roots are the same either way.
 ///
 /// A root is held when the snapshot's blob index has it ([`resident`]). No
 /// payload is read or hashed here: the handle a store indexes was computed
@@ -366,6 +391,19 @@ impl<T: StoreRead> Hydration<T> {
         }
         let mut turn = crate::clock::mono_now();
         let mut added = Vec::new();
+        // Admission is an input here, not a decision made here: the store's
+        // coverage index has decided which records it believes, and this
+        // reads that answer for the snapshot being answered.
+        let lineage: BTreeSet<CollectionHandle> = collections
+            .iter_ordered()
+            .map(|raw| Inline::new(*raw))
+            .collect();
+        let index = snapshot.index(&lineage).map_err(NotAnAppend::Failed)?;
+        let coverage = index.published();
+        let mut changed = self.snapshot.is_none();
+        // Collections answered before whose admission may have moved: a record
+        // the previous snapshot held back may be believed now.
+        let mut reconsider = Vec::new();
         if let Some(previous) = &self.snapshot {
             let selectors: BTreeSet<_> = self
                 .collections
@@ -375,9 +413,11 @@ impl<T: StoreRead> Hydration<T> {
             let read_set = StoreDependencies {
                 records: selectors.iter().copied().collect(),
                 all_blobs: true,
+                capability_proofs: true,
                 ..StoreDependencies::default()
             };
             let changes = snapshot.changes_for(previous, &read_set);
+            changed = !changes.is_empty();
             if changes.contains(StoreChanges::COLLECTION_RECORDS) && !selectors.is_empty() {
                 let views = match snapshot
                     .select_record_view_changes(previous, &selectors)
@@ -391,10 +431,36 @@ impl<T: StoreRead> Hydration<T> {
                     }
                 };
                 for view in views {
-                    for handle in view.to_record().blob_references() {
-                        if self.roots.insert(handle.raw) {
-                            added.push(handle.raw);
+                    for handle in hydration_references(&view.to_record(), coverage) {
+                        if self.roots.insert(handle) {
+                            added.push(handle);
                         }
+                    }
+                    yield_after_turn(&mut turn).await;
+                }
+            }
+            if changes.contains(StoreChanges::CAPABILITY_PROOFS)
+                || changes.contains(StoreChanges::BLOBS)
+            {
+                // What the previous snapshot held back, and on what. Read
+                // from that frozen snapshot, so a reopen, which starts from
+                // empty, needs nothing this process kept.
+                let answered: BTreeSet<CollectionHandle> = self
+                    .collections
+                    .iter_ordered()
+                    .map(|raw| Inline::new(*raw))
+                    .collect();
+                let held_back = previous.index(&answered).map_err(NotAnAppend::Failed)?;
+                for &collection in &answered {
+                    let proof = changes.contains(StoreChanges::CAPABILITY_PROOFS)
+                        && held_back.unadmitted_in(collection) > 0;
+                    let lineage = changes.contains(StoreChanges::BLOBS)
+                        && held_back
+                            .awaited_lineage_in(collection)
+                            .into_iter()
+                            .any(|handle| resident(snapshot, handle.raw));
+                    if proof || lineage {
+                        reconsider.push(collection);
                     }
                     yield_after_turn(&mut turn).await;
                 }
@@ -409,11 +475,26 @@ impl<T: StoreRead> Hydration<T> {
                     yield_after_turn(&mut turn).await;
                 }
                 // What was here before and is not now; empty for an append-only pile.
+                let mut evidence: Option<BTreeSet<RawHash>> = None;
                 for gone in previous.blobs_diff(snapshot) {
                     let Ok(gone) = gone else {
                         return Err(NotAnAppend::Reset);
                     };
                     let handle = gone.handle.raw;
+                    // Admission evidence that left takes its belief with it:
+                    // records it decided are held back again, and their
+                    // payloads stop being roots. Roots only grow here, so
+                    // that is not an append.
+                    let evidence = evidence.get_or_insert_with(|| {
+                        lineage
+                            .iter()
+                            .flat_map(|&collection| index.awaited_lineage_in(collection))
+                            .map(|handle| handle.raw)
+                            .collect()
+                    });
+                    if evidence.contains(&handle) {
+                        return Err(NotAnAppend::Reset);
+                    }
                     if self.roots.contains(&handle)
                         && !self.missing.contains(&handle)
                         && !resident(snapshot, handle)
@@ -425,21 +506,38 @@ impl<T: StoreRead> Hydration<T> {
             }
         }
         // Collections not answered for before are read whole: their view in
-        // the previous answer was empty. One indexed read per collection;
-        // COMMIT signatures are checked once, before physical union.
+        // the previous answer was empty. So is a collection whose admission
+        // moved: its records were already read, but some were held back, and
+        // the coverage index keeps which nodes it believes, not which records
+        // it once refused. One indexed read per collection; COMMIT signatures
+        // are checked once, before physical union.
         let fresh = collections.difference(&self.collections);
-        for raw in fresh.iter_ordered() {
-            let selectors =
-                BTreeSet::from([CollectionRecordSelector::Foundations(Inline::new(*raw))]);
+        let whole = fresh
+            .iter_ordered()
+            .map(|raw| Inline::new(*raw))
+            .chain(reconsider);
+        for collection in whole {
+            let selectors = BTreeSet::from([CollectionRecordSelector::Foundations(collection)]);
             let views = snapshot
                 .select_record_views(&selectors)
                 .map_err(NotAnAppend::Failed)?;
             yield_after_turn(&mut turn).await;
             for view in views {
-                // Records are trusted local evidence; foreign signatures were
-                // checked at ingress. WRITE admission does not govern
-                // structural ownership.
-                for handle in view.to_record().blob_references() {
+                for handle in hydration_references(&view.to_record(), coverage) {
+                    if self.roots.insert(handle) {
+                        added.push(handle);
+                    }
+                }
+                yield_after_turn(&mut turn).await;
+            }
+        }
+        // What admission still waits to read: a descriptor or a policy
+        // definition it names. Fetching these is what lets it decide. A
+        // collection joining the selection asks this even of a snapshot
+        // that did not change.
+        if changed || !fresh.is_empty() {
+            for &collection in &lineage {
+                for handle in index.awaited_lineage_in(collection) {
                     if self.roots.insert(handle.raw) {
                         added.push(handle.raw);
                     }
@@ -457,6 +555,28 @@ impl<T: StoreRead> Hydration<T> {
         self.snapshot = Some(snapshot.clone());
         Ok(())
     }
+}
+
+/// The handles one selected foundation contributes to the hydration roots.
+///
+/// Its descriptor always: admission reads it, so it is fetched before
+/// anything can be decided. Its other references only once the store's
+/// coverage believes this exact record ([`Coverage::believes_foundation`]):
+/// per record, per signer and per kind, so another signer's belief in the
+/// same node, or the same signer's belief through the other record kind,
+/// does not carry it. Which records are believed is the coverage index's
+/// decision; this only reads it, so hydration stays a local acquisition
+/// policy that takes admission as an input.
+fn hydration_references(
+    record: &CollectionRecord,
+    coverage: &Coverage,
+) -> impl Iterator<Item = RawHash> {
+    let references: Vec<RawHash> = if coverage.believes_foundation(record) {
+        record.blob_references().map(|handle| handle.raw).collect()
+    } else {
+        vec![record.collection().raw]
+    };
+    references.into_iter()
 }
 
 /// Bytes of pile replayed per [`climb`] step at a daemon's startup. Replay
@@ -595,9 +715,15 @@ impl Reconciler {
     /// Select collection hydration explicitly, independently of READ grants or
     /// Peer activation. This does not activate a collection or publish a WANT.
     ///
-    /// Signature-valid but WRITE-inert COMMITs and DERIVEs contribute direct
-    /// references; a MERGE never replicates and contributes none. Obtaining
-    /// their bytes does not admit their semantic claims. Changing this
+    /// In Shallow, a selected foundation contributes its descriptor, and its
+    /// other direct references only once the store's coverage believes it:
+    /// a WRITE-inert COMMIT or DERIVE costs this side its 224-byte record and
+    /// nothing more until a proof admits its signer, and then the next tick
+    /// fetches its blobs. The blobs admission itself reads (the descriptor,
+    /// a policy definition it names) are fetched so that it can decide.
+    /// This is still local acquisition policy, not admission: it reads the
+    /// store's decision and never makes one, and obtaining bytes admits
+    /// nothing. A MERGE never replicates and contributes none. Changing this
     /// selection forgets only process-local traversal state, never stored
     /// data or demand.
     pub fn with_replication(
@@ -1130,15 +1256,20 @@ mod tests {
         assert!(reconciler.states[&root].first_root_attempt);
     }
 
-    /// Hydration roots are the foundations' direct references: descriptor,
-    /// commit data and metadata, and derive outputs -- never a MERGE's inputs
-    /// or result.
+    /// Hydration roots are a selected foundation's descriptor, and its other
+    /// direct references once the store's coverage believes it: COMMIT data
+    /// and metadata, DERIVE outputs -- never a MERGE's inputs or result.
+    /// Here the COMMIT is admitted (READ and WRITE are open), the MERGE is
+    /// another key's and the DERIVE is written into a root collection, which
+    /// no DERIVE is a foundation of; so only the COMMIT's references are
+    /// roots. This replaces the eager rule, under which the DERIVE's output
+    /// was a root too and no descriptor was consulted.
     #[tokio::test]
-    async fn hydration_roots_are_foundation_references_without_loading_descriptors() {
+    async fn hydration_roots_are_the_descriptor_and_the_references_of_believed_foundations() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let collection = Inline::new([1; 32]);
-        let other = Inline::new([9; 32]);
         let mut store = MemoryRepo::default();
+        let collection = open_collection(&mut store, "foundations");
+        let other = open_collection(&mut store, "other");
         for record in [
             CollectionRecord::Commit(CollectionCommit::sign(
                 &key,
@@ -1148,7 +1279,7 @@ mod tests {
             )),
             CollectionRecord::Merge(
                 CollectionMerge::sign(
-                    &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                    &ed25519_dalek::SigningKey::from_bytes(&[8; 32]),
                     collection,
                     (4..12).map(|byte| Inline::new([byte; 32])),
                     Inline::new([6; 32]),
@@ -1156,7 +1287,7 @@ mod tests {
                 .unwrap(),
             ),
             CollectionRecord::Derive(CollectionDerive::sign(
-                &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                &key,
                 collection,
                 triblespace_core::collection::SourceLocator::of([6; 32]),
                 Inline::new([7; 32]),
@@ -1174,7 +1305,7 @@ mod tests {
         let selected = Hydration::new().advance(&snapshot, &[collection]).await;
         assert_eq!(
             selected.unwrap().roots,
-            [1, 2, 3, 7].map(|byte| [byte; 32]).into_iter().collect(),
+            BTreeSet::from([collection.raw, [2; 32], [3; 32]]),
         );
         let unknown = Hydration::new()
             .advance(&snapshot, &[Inline::new([12; 32])])
@@ -1182,6 +1313,555 @@ mod tests {
         assert!(unknown.unwrap().roots.is_empty());
     }
 
+    /// A root collection anyone may read and write, so every signed COMMIT
+    /// of it is admitted. Its descriptor is a real one in `store`.
+    fn open_collection<S: BlobStorePut + CollectionStore>(
+        store: &mut S,
+        name: &str,
+    ) -> CollectionHandle {
+        use triblespace_core::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
+        store
+            .collection(
+                name,
+                CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open),
+            )
+            .unwrap()
+            .handle()
+    }
+
+    /// A collection whose READ and WRITE are `root`'s alone, so a COMMIT
+    /// another key signs is WRITE-inert until a proof admits that key.
+    fn governed<S: BlobStorePut + CollectionStore>(
+        store: &mut S,
+        name: &str,
+        root: &SigningKey,
+    ) -> CollectionHandle {
+        use triblespace_core::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
+        let direct = AdmissionPolicy::direct(root.verifying_key());
+        store
+            .collection(name, CollectionPolicy::new(direct.clone(), direct))
+            .unwrap()
+            .handle()
+    }
+
+    /// `signer`'s COMMIT of `collection` over `data`, with `metadata`.
+    fn signed_commit(
+        signer: &SigningKey,
+        collection: CollectionHandle,
+        data: RawHash,
+        metadata: RawHash,
+    ) -> CollectionRecord {
+        CollectionRecord::Commit(CollectionCommit::sign(
+            signer,
+            collection,
+            Inline::new(data),
+            Inline::new(metadata),
+        ))
+    }
+
+    fn write_grant(
+        root: &SigningKey,
+        subject: &SigningKey,
+        collection: CollectionHandle,
+    ) -> CapabilityProof {
+        CapabilityProof::new(
+            triblespace_core::capability::CapabilityResource::from(collection),
+            root,
+            triblespace_core::collection::write_capability(),
+            subject.verifying_key(),
+        )
+    }
+
+    /// Shallow fetches a record's blobs only once that record is admitted:
+    /// an inert COMMIT contributes its descriptor, which admission reads, and
+    /// nothing else. A proof that arrives later admits it, and the next
+    /// advance of the same memo names its data and metadata.
+    #[tokio::test]
+    async fn an_inert_record_names_its_blobs_only_once_a_later_proof_admits_it() {
+        let owner = SigningKey::from_bytes(&[31; 32]);
+        let inert = SigningKey::from_bytes(&[32; 32]);
+        let mut store = MemoryRepo::default();
+        let collection = governed(&mut store, "inert hydration", &owner);
+        let (admitted_data, admitted_metadata) = ([41; 32], [42; 32]);
+        let (inert_data, inert_metadata) = ([43; 32], [44; 32]);
+        store
+            .insert(signed_commit(
+                &owner,
+                collection,
+                admitted_data,
+                admitted_metadata,
+            ))
+            .unwrap();
+        store
+            .insert(signed_commit(
+                &inert,
+                collection,
+                inert_data,
+                inert_metadata,
+            ))
+            .unwrap();
+        let hydration = Hydration::new()
+            .advance(&store.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(
+            hydration.roots,
+            BTreeSet::from([collection.raw, admitted_data, admitted_metadata]),
+            "the admitted writer's blobs and the descriptor; nothing of the inert COMMIT",
+        );
+        assert_eq!(
+            hydration.missing,
+            BTreeSet::from([admitted_data, admitted_metadata])
+        );
+
+        store
+            .insert_proof(write_grant(&owner, &inert, collection))
+            .unwrap();
+        let hydration = hydration
+            .advance(&store.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(
+            hydration.roots,
+            BTreeSet::from([
+                collection.raw,
+                admitted_data,
+                admitted_metadata,
+                inert_data,
+                inert_metadata,
+            ]),
+            "the later proof admits the COMMIT, and its blobs become roots",
+        );
+        assert_eq!(
+            hydration.missing,
+            BTreeSet::from([admitted_data, admitted_metadata, inert_data, inert_metadata])
+        );
+    }
+
+    /// Admission is per signer: a node one admitted writer already produced
+    /// does not carry another signer's distinct references with it. B's
+    /// COMMIT over A's data names its own metadata, which stays unfetched
+    /// until a proof admits B; then the same memo names it.
+    #[tokio::test]
+    async fn a_second_signer_on_an_owned_node_adds_its_references_only_once_admitted() {
+        let owner = SigningKey::from_bytes(&[51; 32]);
+        let second = SigningKey::from_bytes(&[52; 32]);
+        let mut store = MemoryRepo::default();
+        let collection = governed(&mut store, "two signers", &owner);
+        let (data, owner_metadata, second_metadata) = ([53; 32], [54; 32], [55; 32]);
+        store
+            .insert(signed_commit(&owner, collection, data, owner_metadata))
+            .unwrap();
+        store
+            .insert(signed_commit(&second, collection, data, second_metadata))
+            .unwrap();
+        let hydration = Hydration::new()
+            .advance(&store.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(
+            hydration.roots,
+            BTreeSet::from([collection.raw, data, owner_metadata]),
+            "the shared data is owned through the owner; the second signer's metadata is not",
+        );
+
+        store
+            .insert_proof(write_grant(&owner, &second, collection))
+            .unwrap();
+        let hydration = hydration
+            .advance(&store.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(
+            hydration.roots,
+            BTreeSet::from([collection.raw, data, owner_metadata, second_metadata]),
+            "the proof admits the second signer, whose node was already owned",
+        );
+        assert_eq!(
+            hydration.missing,
+            BTreeSet::from([data, owner_metadata, second_metadata])
+        );
+    }
+
+    /// A derived collection of SimpleArchive over SimpleArchive, so a test
+    /// can hold DERIVEs that admission believes. Nothing maps through it.
+    struct Mirror;
+
+    impl triblespace_core::collection::DeriveMapping for Mirror {
+        type Source = triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+        type Target = triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+
+        fn fragment(&self) -> triblespace_core::trible::Fragment {
+            use triblespace_core::collection::records::{
+                KIND_COLLECTION_MAPPING, mapping_algorithm,
+            };
+            use triblespace_core::metadata;
+            triblespace_core::macros::entity! {
+                metadata::tag: KIND_COLLECTION_MAPPING,
+                mapping_algorithm*: triblespace_core::macros::entity! {
+                    metadata::tag: metadata::KIND_COLLECTION_MAPPING_ALGORITHM,
+                    metadata::name: "hydration test mirror",
+                },
+            }
+        }
+
+        fn bind(
+            _: &triblespace_core::trible::Fragment,
+            _: &triblespace_core::trible::Fragment,
+        ) -> Result<Self, triblespace_core::collection::CollectionOperationError> {
+            Ok(Self)
+        }
+
+        fn map<R: StoreRead>(
+            &self,
+            source: &Blob<Self::Source>,
+            _: &R,
+        ) -> Result<Blob<Self::Target>, triblespace_core::collection::CollectionOperationError>
+        {
+            Ok(source.clone())
+        }
+    }
+
+    /// Payload eligibility is per record and per kind, not per owned node.
+    /// In a derived collection a DERIVE is a foundation and a COMMIT is not.
+    /// So when one admitted signer writes both over the same node, the
+    /// DERIVE's output hydrates and the COMMIT's own metadata does not, even
+    /// though that signer owns the node the COMMIT names.
+    #[tokio::test]
+    async fn in_a_derived_collection_a_commit_over_a_derived_node_names_no_blobs() {
+        use triblespace_core::collection::{
+            AdmissionPolicy, CollectionPolicy, CollectionStoreExt, SourceLocator,
+        };
+        let signer = SigningKey::from_bytes(&[61; 32]);
+        let mut store = MemoryRepo::default();
+        let open = || CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+        let source = store.collection("mirrored source", open()).unwrap();
+        let derived = store.derive_with(source, Mirror, open()).unwrap().handle();
+        let (output, commit_metadata) = ([62; 32], [63; 32]);
+        store
+            .insert(CollectionRecord::Derive(CollectionDerive::sign(
+                &signer,
+                derived,
+                SourceLocator::of([64; 32]),
+                Inline::new(output),
+            )))
+            .unwrap();
+        store
+            .insert(signed_commit(&signer, derived, output, commit_metadata))
+            .unwrap();
+        let hydration = Hydration::new()
+            .advance(&store.snapshot().unwrap(), &[derived])
+            .await
+            .unwrap();
+        assert_eq!(
+            hydration.roots,
+            BTreeSet::from([derived.raw, output]),
+            "the DERIVE's output; never the colliding COMMIT's metadata",
+        );
+        assert_eq!(hydration.missing, BTreeSet::from([output]));
+    }
+
+    /// Admission is read from the store, never from a list this process
+    /// kept: a proof written while nothing was running admits the record on
+    /// the next open.
+    #[tokio::test]
+    async fn a_proof_written_before_a_reopen_admits_the_record_from_the_store() {
+        let owner = SigningKey::from_bytes(&[33; 32]);
+        let inert = SigningKey::from_bytes(&[34; 32]);
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let mut pile = Pile::open(path.path()).unwrap();
+        let collection = governed(&mut pile, "reopened", &owner);
+        let (data, metadata) = ([45; 32], [46; 32]);
+        pile.insert(signed_commit(&inert, collection, data, metadata))
+            .unwrap();
+        pile.close().unwrap();
+
+        let mut pile = Pile::open(path.path()).unwrap();
+        let before = Hydration::new()
+            .advance(&pile.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(before.roots, BTreeSet::from([collection.raw]));
+        pile.insert_proof(write_grant(&owner, &inert, collection))
+            .unwrap();
+        pile.close().unwrap();
+
+        let mut pile = Pile::open(path.path()).unwrap();
+        let after = Hydration::new()
+            .advance(&pile.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(
+            after.roots,
+            BTreeSet::from([collection.raw, data, metadata])
+        );
+        assert_eq!(after.missing, BTreeSet::from([data, metadata]));
+        pile.close().unwrap();
+    }
+
+    /// Copy every blob `from` holds into `to`.
+    fn copy_blobs(from: &mut MemoryRepo, to: &mut MemoryRepo) {
+        let snapshot = from.snapshot().unwrap();
+        for info in snapshot.blobs() {
+            let handle = info.unwrap().handle;
+            let bytes: Bytes = snapshot.get::<Bytes, UnknownBlob>(handle).unwrap();
+            to.put::<UnknownBlob, _>(bytes).unwrap();
+        }
+    }
+
+    /// The blobs admission reads are hydrated before admission can be
+    /// decided: a record whose descriptor is not resident names the
+    /// descriptor alone, and its own blobs once the descriptor lands.
+    #[tokio::test]
+    async fn a_record_waits_for_its_descriptor_which_is_a_root() {
+        let owner = SigningKey::from_bytes(&[35; 32]);
+        let mut origin = MemoryRepo::default();
+        let collection = governed(&mut origin, "undescribed", &owner);
+        let (data, metadata) = ([47; 32], [48; 32]);
+        let mut store = MemoryRepo::default();
+        store
+            .insert(signed_commit(&owner, collection, data, metadata))
+            .unwrap();
+        let hydration = Hydration::new()
+            .advance(&store.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(hydration.roots, BTreeSet::from([collection.raw]));
+        assert_eq!(hydration.missing, BTreeSet::from([collection.raw]));
+
+        copy_blobs(&mut origin, &mut store);
+        let hydration = hydration
+            .advance(&store.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        assert_eq!(
+            hydration.roots,
+            BTreeSet::from([collection.raw, data, metadata])
+        );
+        assert_eq!(hydration.missing, BTreeSet::from([data, metadata]));
+    }
+
+    /// The capability definitions a descriptor's policies name are read by
+    /// admission too: with the descriptor resident and its definitions not,
+    /// the blobs the coverage index waits on are roots, all from the
+    /// descriptor's closure, and the record's own blobs are not yet.
+    #[tokio::test]
+    async fn the_policy_definitions_admission_reads_are_roots_before_the_records_blobs() {
+        use triblespace_core::collection::CoverageRead;
+        let owner = SigningKey::from_bytes(&[36; 32]);
+        let mut origin = MemoryRepo::default();
+        let collection = governed(&mut origin, "undefined", &owner);
+        let descriptor: Bytes = origin
+            .snapshot()
+            .unwrap()
+            .get::<Bytes, UnknownBlob>(collection.transmute())
+            .unwrap();
+        let closure: BTreeSet<RawHash> = origin
+            .snapshot()
+            .unwrap()
+            .blobs()
+            .map(|info| info.unwrap().handle.raw)
+            .collect();
+        let (data, metadata) = ([49; 32], [50; 32]);
+        let mut store = MemoryRepo::default();
+        store.put::<UnknownBlob, _>(descriptor).unwrap();
+        store
+            .insert(signed_commit(&owner, collection, data, metadata))
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let awaited: BTreeSet<RawHash> = snapshot
+            .index(&BTreeSet::from([collection]))
+            .unwrap()
+            .awaited_lineage_in(collection)
+            .into_iter()
+            .map(|handle| handle.raw)
+            .collect();
+        assert!(!awaited.is_empty(), "admission waits on a definition");
+        assert!(
+            awaited.is_subset(&closure) && !awaited.contains(&collection.raw),
+            "what admission waits on is a definition the descriptor carries",
+        );
+        let hydration = Hydration::new()
+            .advance(&snapshot, &[collection])
+            .await
+            .unwrap();
+        let mut expected = awaited.clone();
+        expected.insert(collection.raw);
+        assert_eq!(hydration.roots, expected);
+        assert_eq!(hydration.missing, awaited);
+
+        copy_blobs(&mut origin, &mut store);
+        let hydration = hydration
+            .advance(&store.snapshot().unwrap(), &[collection])
+            .await
+            .unwrap();
+        expected.extend([data, metadata]);
+        assert_eq!(hydration.roots, expected);
+        assert_eq!(hydration.missing, BTreeSet::from([data, metadata]));
+    }
+
+    /// A collection that joins the selection on an unchanged snapshot asks
+    /// for what admission waits on for it, as a fresh advance does: B's
+    /// descriptor is resident and its policy definition is not, and the memo
+    /// that answered A alone (which holds no record, so admission waits on
+    /// nothing for it), grown to A and B on the same snapshot, asks for the
+    /// definition. A further quiet advance changes nothing.
+    #[tokio::test]
+    async fn a_collection_joining_on_an_unchanged_snapshot_names_its_awaited_lineage() {
+        use triblespace_core::collection::CoverageRead;
+        let owner = SigningKey::from_bytes(&[37; 32]);
+        let mut origin = MemoryRepo::default();
+        let b = governed(&mut origin, "joins later", &owner);
+        let descriptor: Bytes = origin
+            .snapshot()
+            .unwrap()
+            .get::<Bytes, UnknownBlob>(b.transmute())
+            .unwrap();
+        // A holds no record, so admission waits on nothing for it, and
+        // nothing B's admission reads is in the store under test.
+        let mut a_origin = MemoryRepo::default();
+        let a = open_collection(&mut a_origin, "answered first");
+        let mut store = MemoryRepo::default();
+        store.put::<UnknownBlob, _>(descriptor).unwrap();
+        store
+            .insert(signed_commit(&owner, b, [57; 32], [58; 32]))
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let index = snapshot.index(&BTreeSet::from([a, b])).unwrap();
+        assert!(
+            index.awaited_lineage_in(a).is_empty(),
+            "admission waits on nothing for A"
+        );
+        let awaited: BTreeSet<RawHash> = index
+            .awaited_lineage_in(b)
+            .into_iter()
+            .map(|handle| handle.raw)
+            .collect();
+        assert!(
+            !awaited.is_empty(),
+            "admission waits on B's policy definition"
+        );
+        let fresh = Hydration::new().advance(&snapshot, &[a, b]).await.unwrap();
+        assert!(
+            awaited.is_subset(&fresh.missing),
+            "a fresh advance asks for what admission waits on"
+        );
+
+        let grown = Hydration::new()
+            .advance(&snapshot, &[a])
+            .await
+            .unwrap()
+            .advance(&snapshot, &[a, b])
+            .await
+            .unwrap();
+        assert_eq!(
+            grown.missing, fresh.missing,
+            "the grown memo asks for what a fresh advance asks for",
+        );
+        let quiet = grown.advance(&snapshot, &[a, b]).await.unwrap();
+        assert_eq!(
+            quiet.missing, fresh.missing,
+            "and still after a quiet advance"
+        );
+    }
+
+    /// A fresh advance's roots and missing roots.
+    async fn fresh_answer<T: StoreRead>(
+        snapshot: &T,
+        selection: &[CollectionHandle],
+    ) -> (BTreeSet<RawHash>, BTreeSet<RawHash>) {
+        let fresh = Hydration::new().advance(snapshot, selection).await.unwrap();
+        (fresh.roots, fresh.missing)
+    }
+
+    /// Admission evidence that leaves the view takes the belief it carried
+    /// with it. When the descriptor, or a policy definition it names, is
+    /// resident in one snapshot and not in the next, the next snapshot's
+    /// index holds back a COMMIT the first believed, so its payloads are no
+    /// longer roots: the advance between the two asks for what a fresh
+    /// advance of the second asks for, not an absent payload, and so does
+    /// the advance back once the evidence returns. Roots may differ: a
+    /// definition once named stays a root after it lands.
+    #[tokio::test]
+    async fn admission_evidence_leaving_the_view_withdraws_the_payloads_it_admitted() {
+        use triblespace_core::collection::CoverageRead;
+        let owner = SigningKey::from_bytes(&[38; 32]);
+        let mut origin = MemoryRepo::default();
+        let collection = governed(&mut origin, "evidence leaves", &owner);
+        let origin_blobs: Vec<Bytes> = {
+            let snapshot = origin.snapshot().unwrap();
+            snapshot
+                .blobs()
+                .map(|info| {
+                    snapshot
+                        .get::<Bytes, UnknownBlob>(info.unwrap().handle)
+                        .unwrap()
+                })
+                .collect()
+        };
+        let definition = {
+            let mut only_descriptor = MemoryRepo::default();
+            let descriptor: Bytes = origin
+                .snapshot()
+                .unwrap()
+                .get::<Bytes, UnknownBlob>(collection.transmute())
+                .unwrap();
+            only_descriptor.put::<UnknownBlob, _>(descriptor).unwrap();
+            only_descriptor
+                .insert(signed_commit(&owner, collection, [0; 32], [0; 32]))
+                .unwrap();
+            let awaited = only_descriptor
+                .snapshot()
+                .unwrap()
+                .index(&BTreeSet::from([collection]))
+                .unwrap()
+                .awaited_lineage_in(collection);
+            awaited.into_iter().next().expect("a definition").raw
+        };
+        // The data never lands; the metadata does.
+        let absent_data = [59; 32];
+        for (name, evidence) in [("descriptor", collection.raw), ("definition", definition)] {
+            let mut held = MemoryRepo::default();
+            let mut lost = MemoryRepo::default();
+            let metadata = put(&mut held, b"evidence metadata".to_vec());
+            put(&mut lost, b"evidence metadata".to_vec());
+            for bytes in &origin_blobs {
+                let handle = held.put::<UnknownBlob, _>(bytes.clone()).unwrap().raw;
+                if handle != evidence {
+                    lost.put::<UnknownBlob, _>(bytes.clone()).unwrap();
+                }
+            }
+            for store in [&mut held, &mut lost] {
+                store
+                    .insert(signed_commit(&owner, collection, absent_data, metadata))
+                    .unwrap();
+            }
+            let lost = lost.snapshot().unwrap();
+            let held = held.snapshot().unwrap();
+            let selection = [collection];
+            let before = Hydration::new().advance(&held, &selection).await.unwrap();
+            assert!(
+                before.missing.contains(&absent_data),
+                "the believed COMMIT's absent data is requested ({name})"
+            );
+            let gone = before.advance(&lost, &selection).await.unwrap();
+            let fresh_lost = fresh_answer(&lost, &selection).await;
+            assert!(
+                !fresh_lost.1.contains(&absent_data),
+                "without the {name} nothing admits the COMMIT"
+            );
+            assert_eq!(
+                gone.missing, fresh_lost.1,
+                "the advance to the snapshot without the {name} asks for what a fresh one does",
+            );
+            let back = gone.advance(&held, &selection).await.unwrap();
+            assert_eq!(
+                back.missing,
+                fresh_answer(&held, &selection).await.1,
+                "and back once the {name} returns",
+            );
+        }
+    }
     fn put(store: &mut MemoryRepo, bytes: impl Into<Vec<u8>>) -> RawHash {
         store
             .put::<UnknownBlob, _>(Bytes::from_source(bytes.into()))
@@ -1457,7 +2137,7 @@ mod tests {
             .collect();
         let roots: Vec<_> = answers.keys().copied().collect();
         let mut store = MemoryRepo::default();
-        let collection = put(&mut store, b"exact-window descriptor".to_vec());
+        let collection = open_collection(&mut store, "exact-window descriptor").raw;
         let metadata = put(&mut store, Vec::new());
         for &root in &roots {
             raw_commit(&mut store, collection, root, metadata);
@@ -1479,7 +2159,7 @@ mod tests {
     #[tokio::test]
     async fn full_false_payload_words_cause_no_network_requests() {
         let mut store = MemoryRepo::default();
-        let descriptor = put(&mut store, b"false-word descriptor".to_vec());
+        let descriptor = open_collection(&mut store, "false-word descriptor").raw;
         let metadata = put(&mut store, Vec::new());
         let words: Vec<_> = (0..1024)
             .flat_map(|word| *blake3::hash(format!("false word {word}").as_bytes()).as_bytes())
@@ -1605,7 +2285,7 @@ mod tests {
         const ROOTS: u32 = 2_000;
         const READ: Duration = Duration::from_millis(2);
         let mut store = MemoryRepo::default();
-        let descriptor = put(&mut store, b"long first pass".to_vec());
+        let descriptor = open_collection(&mut store, "long first pass").raw;
         let metadata = put(&mut store, Vec::new());
         for ordinal in 0..ROOTS {
             let data = put(
@@ -2259,7 +2939,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_store_tick_reads_no_roots() {
         let mut store = MemoryRepo::default();
-        let descriptor = put(&mut store, b"steady descriptor".to_vec());
+        let descriptor = open_collection(&mut store, "steady descriptor").raw;
         let metadata = put(&mut store, Vec::new());
         for ordinal in 0..32 {
             let data = put(&mut store, format!("steady data {ordinal}").into_bytes());
@@ -2292,7 +2972,7 @@ mod tests {
     #[tokio::test]
     async fn new_records_and_arriving_blobs_are_read_incrementally() {
         let mut store = MemoryRepo::default();
-        let descriptor = put(&mut store, b"incremental descriptor".to_vec());
+        let descriptor = open_collection(&mut store, "incremental descriptor").raw;
         let metadata = put(&mut store, Vec::new());
         let first_data = put(&mut store, b"first data".to_vec());
         raw_commit(&mut store, descriptor, first_data, metadata);
@@ -2336,8 +3016,8 @@ mod tests {
     #[tokio::test]
     async fn selection_changes_rederive_roots() {
         let mut store = MemoryRepo::default();
-        let first = put(&mut store, b"first selected descriptor".to_vec());
-        let second = put(&mut store, b"second selected descriptor".to_vec());
+        let first = open_collection(&mut store, "first selected descriptor").raw;
+        let second = open_collection(&mut store, "second selected descriptor").raw;
         let metadata = put(&mut store, Vec::new());
         for ordinal in 0..3 {
             let data = put(
@@ -2395,8 +3075,8 @@ mod tests {
             (memo.roots.clone(), memo.missing.clone())
         }
         let mut store = MemoryRepo::default();
-        let a = put(&mut store, b"collection a descriptor".to_vec());
-        let b = put(&mut store, b"collection b descriptor".to_vec());
+        let a = open_collection(&mut store, "collection a descriptor").raw;
+        let b = open_collection(&mut store, "collection b descriptor").raw;
         let metadata = put(&mut store, Vec::new());
         for ordinal in 0..2 {
             let data = put(&mut store, format!("a data {ordinal}").into_bytes());
@@ -2450,14 +3130,13 @@ mod tests {
     /// when no selected record changed.
     #[tokio::test]
     async fn forgotten_root_blob_returns_to_missing() {
-        let descriptor = Blob::<UnknownBlob>::new(Bytes::from_source(b"kept".to_vec()));
         let forgotten = Blob::<UnknownBlob>::new(Bytes::from_source(b"forgotten".to_vec()));
-        let collection = descriptor.get_handle().raw;
-        let record = commit_record(collection, forgotten.get_handle().raw, collection);
         let mut held = MemoryRepo::default();
         let mut lost = MemoryRepo::default();
+        let collection = open_collection(&mut held, "kept").raw;
+        copy_blobs(&mut held, &mut lost);
+        let record = commit_record(collection, forgotten.get_handle().raw, collection);
         for store in [&mut held, &mut lost] {
-            store.put::<UnknownBlob, _>(descriptor.clone()).unwrap();
             store.insert(record).unwrap();
         }
         held.put::<UnknownBlob, _>(forgotten.clone()).unwrap();
@@ -2488,7 +3167,7 @@ mod tests {
 
         let path = tempfile::NamedTempFile::new().unwrap();
         let mut pile = Pile::open(path.path()).unwrap();
-        let descriptor = put_pile(&mut pile, b"merged descriptor".to_vec());
+        let descriptor = open_collection(&mut pile, "merged descriptor").raw;
         let metadata = put_pile(&mut pile, b"merged metadata".to_vec());
         for ordinal in 0..4 {
             let data = put_pile(&mut pile, format!("ours {ordinal}"));
@@ -2574,10 +3253,7 @@ mod tests {
         let metadata = put(&mut store, Vec::new());
         let descriptors: Vec<RawHash> = (0..3)
             .map(|ordinal| {
-                put(
-                    &mut store,
-                    format!("selection descriptor {ordinal}").into_bytes(),
-                )
+                open_collection(&mut store, &format!("selection descriptor {ordinal}")).raw
             })
             .collect();
         for (ordinal, &descriptor) in descriptors.iter().enumerate() {
@@ -2847,7 +3523,7 @@ mod tests {
 
         let path = tempfile::NamedTempFile::new().unwrap();
         let mut pile = Pile::open(path.path()).unwrap();
-        let descriptor = put_pile(&mut pile, b"presence descriptor".to_vec());
+        let descriptor = open_collection(&mut pile, "presence descriptor").raw;
         let metadata = put_pile(&mut pile, b"presence metadata".to_vec());
         let data: Vec<_> = (0..4)
             .map(|ordinal| put_pile(&mut pile, format!("presence data {ordinal}")))
@@ -2964,7 +3640,7 @@ mod tests {
         let collections: Vec<_> = (0..COLLECTIONS)
             .map(|ordinal| {
                 (
-                    put_pile(&mut pile, format!("probe descriptor {ordinal}")),
+                    open_collection(&mut pile, &format!("probe descriptor {ordinal}")).raw,
                     put_pile(&mut pile, format!("probe metadata {ordinal}")),
                 )
             })
@@ -3027,7 +3703,7 @@ mod tests {
         let path = tempfile::NamedTempFile::new().unwrap();
         let mut pile = Pile::open(path.path()).unwrap();
         let collections: Vec<_> = (0..3)
-            .map(|ordinal| put_pile(&mut pile, format!("climb descriptor {ordinal}")))
+            .map(|ordinal| open_collection(&mut pile, &format!("climb descriptor {ordinal}")).raw)
             .collect();
         let metadata = put_pile(&mut pile, b"climb metadata".to_vec());
         let late = b"a root whose bytes land later".to_vec();
@@ -3216,7 +3892,7 @@ mod tests {
     async fn a_climb_holds_a_child_written_after_its_parent() {
         let path = tempfile::NamedTempFile::new().unwrap();
         let mut pile = Pile::open(path.path()).unwrap();
-        let descriptor = put_pile(&mut pile, b"late child descriptor".to_vec());
+        let descriptor = open_collection(&mut pile, "late child descriptor").raw;
         let metadata = put_pile(&mut pile, b"late child metadata".to_vec());
         let child = b"a child written after its parent".to_vec();
         let child_handle = Blob::<UnknownBlob>::new(Bytes::from_source(child.clone()))
@@ -3272,7 +3948,7 @@ mod tests {
     async fn evidence_that_is_not_an_append_resets_and_climbs_again() {
         // A removed record: the only one naming its root.
         let mut store = MemoryRepo::default();
-        let descriptor = put(&mut store, b"reset descriptor".to_vec());
+        let descriptor = open_collection(&mut store, "reset descriptor").raw;
         let metadata = put(&mut store, Vec::new());
         let kept = put(&mut store, b"kept data".to_vec());
         raw_commit(&mut store, descriptor, kept, metadata);
@@ -3341,7 +4017,7 @@ mod tests {
         const ROOTS: u32 = 2_000;
         const READ: Duration = Duration::from_millis(2);
         let mut store = MemoryRepo::default();
-        let descriptor = put(&mut store, b"long incremental pass".to_vec());
+        let descriptor = open_collection(&mut store, "long incremental pass").raw;
         let metadata = put(&mut store, Vec::new());
         let (mut peer, fetches, _) = controlled_peer(store, BTreeMap::new(), BTreeSet::new());
         peer.set_replication(ReplicationMode::Shallow, [Inline::new(descriptor)]);

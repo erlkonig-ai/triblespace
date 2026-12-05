@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Shallow hydration fetches a record's blobs only once the store's coverage
+  believes that exact record. Before, every signature-valid COMMIT and DERIVE
+  in a selected collection named its references, so a source could make a
+  reader keep up to 64 GiB per reference for records no WRITE grant admits. A
+  held-back record names its descriptor, and the policy definitions admission
+  waits on are roots too; a later proof or a landed definition admits it from
+  the store, also after a reopen. A collection joining the selection asks for
+  its awaited definitions even on an unchanged snapshot, and a descriptor or
+  definition leaving the blob view withdraws the payloads it admitted.
+  `ReplicationStats::pending` counts the roots one tick named: payloads can be
+  named a tick after admission reads what it waited on.
+
 - A walk whose driver panicked ends unconfirmed instead of running on in the
   books, where it kept its collection's next walk with that peer from starting.
 

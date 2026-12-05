@@ -1796,7 +1796,7 @@ every selected collection:
 | Mode | Blob acquisition |
 |---|---|
 | `Demand` (default) | Explicit WANTs only. No new held sets are tracked (collections tracked earlier stay tracked but unpublished), and peerings carry an unset full flag. |
-| `Shallow` | Also direct blob references of the named collections' foundations. This side keeps held sets for them without publishing them. |
+| `Shallow` | Also direct blob references of the named collections' admitted foundations, and the descriptor and policy definitions admission reads to decide them. This side keeps held sets for them without publishing them. |
 | `Full` | Also everything a Full neighbour holds in each named collection, by its references pushes. This side keeps held sets for them and peers with the full flag set. |
 
 These reconciler modes are separate from the bounded metadata warmup of
@@ -1804,8 +1804,19 @@ active descriptors described above. Demand still does not hydrate record
 payloads without an exact WANT.
 
 Naming a collection for replication does not grant READ or WRITE and does not
-activate it. Structurally valid but WRITE-inert records can name direct roots;
-acquiring their bytes does not admit those records. Full mode never sends
+activate it. In `Shallow`, a WRITE-inert record contributes only its
+descriptor: its data and metadata become direct roots once the store's
+coverage believes it, so a source this side chose cannot make it fetch the
+payloads of records no proof admits. When a proof that admits the signer
+arrives later, or a descriptor or definition admission waited on lands, the
+next advance reads the collection again from the store and fetches what is
+now admitted; after a reopen the same follows from the reopened store, with
+nothing kept on the side. Hydration is still local acquisition policy and
+does not decide admission: it takes the store's admission decision as an
+input, and acquiring bytes admits nothing. Two things this does not bound
+yet: the inert records themselves are still kept, and `Full` still fetches
+what a Full neighbour's held set names, which counts inert records'
+references. Full mode never sends
 aligned payload words to the DHT to choose speculative requests. Local
 aligned-word scanning builds the positive held set only, and a references
 push brings only handles a Full neighbour holds, fetched directly from that
