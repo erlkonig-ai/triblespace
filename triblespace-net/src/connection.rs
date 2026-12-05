@@ -1710,7 +1710,7 @@ mod tests {
         store.put::<SimpleArchive, _>(definition).unwrap();
         let admitted = |store: &mut MemoryRepo| {
             matches!(
-                admits(&store.snapshot().unwrap(), collection, right.id, false),
+                admits(&store.snapshot().unwrap(), collection, right.id, false, &[]),
                 QuorumOutcome::Met
             )
         };
