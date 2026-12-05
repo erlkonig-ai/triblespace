@@ -1675,6 +1675,71 @@ mod tests {
         assert_eq!(hydration.roots, expected);
         assert_eq!(hydration.missing, BTreeSet::from([data, metadata]));
     }
+
+    /// A collection that joins the selection on an unchanged snapshot asks
+    /// for what admission waits on for it, as a fresh advance does: B's
+    /// descriptor is resident and its policy definition is not, and the memo
+    /// that answered A alone (which holds no record, so admission waits on
+    /// nothing for it), grown to A and B on the same snapshot, asks for the
+    /// definition. A further quiet advance changes nothing.
+    #[tokio::test]
+    async fn a_collection_joining_on_an_unchanged_snapshot_names_its_awaited_lineage() {
+        use triblespace_core::collection::CoverageRead;
+        let owner = SigningKey::from_bytes(&[37; 32]);
+        let mut origin = MemoryRepo::default();
+        let b = governed(&mut origin, "joins later", &owner);
+        let descriptor: Bytes = origin
+            .snapshot()
+            .unwrap()
+            .get::<Bytes, UnknownBlob>(b.transmute())
+            .unwrap();
+        // A holds no record, so admission waits on nothing for it, and
+        // nothing B's admission reads is in the store under test.
+        let mut a_origin = MemoryRepo::default();
+        let a = open_collection(&mut a_origin, "answered first");
+        let mut store = MemoryRepo::default();
+        store.put::<UnknownBlob, _>(descriptor).unwrap();
+        store
+            .insert(signed_commit(&owner, b, [57; 32], [58; 32]))
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let index = snapshot.index(&BTreeSet::from([a, b])).unwrap();
+        assert!(
+            index.awaited_lineage_in(a).is_empty(),
+            "admission waits on nothing for A"
+        );
+        let awaited: BTreeSet<RawHash> = index
+            .awaited_lineage_in(b)
+            .into_iter()
+            .map(|handle| handle.raw)
+            .collect();
+        assert!(
+            !awaited.is_empty(),
+            "admission waits on B's policy definition"
+        );
+        let fresh = Hydration::new().advance(&snapshot, &[a, b]).await.unwrap();
+        assert!(
+            awaited.is_subset(&fresh.missing),
+            "a fresh advance asks for what admission waits on"
+        );
+
+        let grown = Hydration::new()
+            .advance(&snapshot, &[a])
+            .await
+            .unwrap()
+            .advance(&snapshot, &[a, b])
+            .await
+            .unwrap();
+        assert_eq!(
+            grown.missing, fresh.missing,
+            "the grown memo asks for what a fresh advance asks for",
+        );
+        let quiet = grown.advance(&snapshot, &[a, b]).await.unwrap();
+        assert_eq!(
+            quiet.missing, fresh.missing,
+            "and still after a quiet advance"
+        );
+    }
     fn put(store: &mut MemoryRepo, bytes: impl Into<Vec<u8>>) -> RawHash {
         store
             .put::<UnknownBlob, _>(Bytes::from_source(bytes.into()))
