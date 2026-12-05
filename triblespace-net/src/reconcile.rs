@@ -1740,6 +1740,104 @@ mod tests {
             "and still after a quiet advance"
         );
     }
+
+    /// A fresh advance's roots and missing roots.
+    async fn fresh_answer<T: StoreRead>(
+        snapshot: &T,
+        selection: &[CollectionHandle],
+    ) -> (BTreeSet<RawHash>, BTreeSet<RawHash>) {
+        let fresh = Hydration::new().advance(snapshot, selection).await.unwrap();
+        (fresh.roots, fresh.missing)
+    }
+
+    /// Admission evidence that leaves the view takes the belief it carried
+    /// with it. When the descriptor, or a policy definition it names, is
+    /// resident in one snapshot and not in the next, the next snapshot's
+    /// index holds back a COMMIT the first believed, so its payloads are no
+    /// longer roots: the advance between the two asks for what a fresh
+    /// advance of the second asks for, not an absent payload, and so does
+    /// the advance back once the evidence returns. Roots may differ: a
+    /// definition once named stays a root after it lands.
+    #[tokio::test]
+    async fn admission_evidence_leaving_the_view_withdraws_the_payloads_it_admitted() {
+        use triblespace_core::collection::CoverageRead;
+        let owner = SigningKey::from_bytes(&[38; 32]);
+        let mut origin = MemoryRepo::default();
+        let collection = governed(&mut origin, "evidence leaves", &owner);
+        let origin_blobs: Vec<Bytes> = {
+            let snapshot = origin.snapshot().unwrap();
+            snapshot
+                .blobs()
+                .map(|info| {
+                    snapshot
+                        .get::<Bytes, UnknownBlob>(info.unwrap().handle)
+                        .unwrap()
+                })
+                .collect()
+        };
+        let definition = {
+            let mut only_descriptor = MemoryRepo::default();
+            let descriptor: Bytes = origin
+                .snapshot()
+                .unwrap()
+                .get::<Bytes, UnknownBlob>(collection.transmute())
+                .unwrap();
+            only_descriptor.put::<UnknownBlob, _>(descriptor).unwrap();
+            only_descriptor
+                .insert(signed_commit(&owner, collection, [0; 32], [0; 32]))
+                .unwrap();
+            let awaited = only_descriptor
+                .snapshot()
+                .unwrap()
+                .index(&BTreeSet::from([collection]))
+                .unwrap()
+                .awaited_lineage_in(collection);
+            awaited.into_iter().next().expect("a definition").raw
+        };
+        // The data never lands; the metadata does.
+        let absent_data = [59; 32];
+        for (name, evidence) in [("descriptor", collection.raw), ("definition", definition)] {
+            let mut held = MemoryRepo::default();
+            let mut lost = MemoryRepo::default();
+            let metadata = put(&mut held, b"evidence metadata".to_vec());
+            put(&mut lost, b"evidence metadata".to_vec());
+            for bytes in &origin_blobs {
+                let handle = held.put::<UnknownBlob, _>(bytes.clone()).unwrap().raw;
+                if handle != evidence {
+                    lost.put::<UnknownBlob, _>(bytes.clone()).unwrap();
+                }
+            }
+            for store in [&mut held, &mut lost] {
+                store
+                    .insert(signed_commit(&owner, collection, absent_data, metadata))
+                    .unwrap();
+            }
+            let lost = lost.snapshot().unwrap();
+            let held = held.snapshot().unwrap();
+            let selection = [collection];
+            let before = Hydration::new().advance(&held, &selection).await.unwrap();
+            assert!(
+                before.missing.contains(&absent_data),
+                "the believed COMMIT's absent data is requested ({name})"
+            );
+            let gone = before.advance(&lost, &selection).await.unwrap();
+            let fresh_lost = fresh_answer(&lost, &selection).await;
+            assert!(
+                !fresh_lost.1.contains(&absent_data),
+                "without the {name} nothing admits the COMMIT"
+            );
+            assert_eq!(
+                gone.missing, fresh_lost.1,
+                "the advance to the snapshot without the {name} asks for what a fresh one does",
+            );
+            let back = gone.advance(&held, &selection).await.unwrap();
+            assert_eq!(
+                back.missing,
+                fresh_answer(&held, &selection).await.1,
+                "and back once the {name} returns",
+            );
+        }
+    }
     fn put(store: &mut MemoryRepo, bytes: impl Into<Vec<u8>>) -> RawHash {
         store
             .put::<UnknownBlob, _>(Bytes::from_source(bytes.into()))
