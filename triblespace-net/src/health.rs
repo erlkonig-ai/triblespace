@@ -680,6 +680,7 @@ mod tests {
             pair.pushed(now, WalkKind::Derive, frontier.derives, true);
             pair.received(now, WalkKind::Commit, Some(frontier.commits), true);
             pair.received(now, WalkKind::Derive, Some(frontier.derives), true);
+            pair.received(now, WalkKind::KeyedCommit, Some(frontier.keyed), true);
         });
     }
 
@@ -719,6 +720,7 @@ mod tests {
             pair.pushed(at, WalkKind::Derive, local.derives, true);
             pair.received(at, WalkKind::Commit, Some(local.commits), true);
             pair.received(at, WalkKind::Derive, Some(local.derives), true);
+            pair.received(at, WalkKind::KeyedCommit, Some(local.keyed), true);
         });
     }
 
@@ -798,6 +800,7 @@ mod tests {
             PairState::Behind { pushes: false, receives: true });
         health.with_peer(collection, peer, |pair| {
             pair.received(now, WalkKind::Derive, Some(f.derives), true);
+            pair.received(now, WalkKind::KeyedCommit, Some(f.keyed), true);
         });
         assert_eq!(health.snapshot().pair(collection, peer, now, AGE), PairState::Current);
         health.with_peer(collection, peer, |pair| {
@@ -826,6 +829,7 @@ mod tests {
             PairState::Behind { pushes: false, receives: true });
         health.with_peer(collection, peer, |pair| {
             pair.received(later, WalkKind::Derive, Some(frontier(6, 2).derives), true);
+            pair.received(later, WalkKind::KeyedCommit, Some(frontier(6, 2).keyed), true);
         });
         assert_eq!(health.snapshot().pair(collection, peer, later, AGE), PairState::Current);
         let confirmed = health.snapshot().collections[0].peers[0].confirmed;
@@ -906,7 +910,7 @@ mod tests {
         );
         let pair = &pinned.collections[0].peers[0];
         assert_eq!((pair.pushes.ok, pair.pushes.failed), (3, 1));
-        assert_eq!((pair.receives.ok, pair.receives.failed), (2, 1));
+        assert_eq!((pair.receives.ok, pair.receives.failed), (3, 1));
         assert_eq!(pair.confirmed.commits, Some(frontier(6, 2).commits));
         assert_eq!(pair.received.commits, Some(frontier(5, 1).commits));
         assert_eq!(pair.first_at, Some(now));
@@ -1002,5 +1006,147 @@ mod tests {
         let later = now + Duration::from_secs(8 * 60 * 60);
         health.completed(later, PublicationResult::NoAuthenticatedRemoteReplica);
         assert_eq!(health.unacknowledged_since, Some(later));
+    }
+
+    /// `frontier(byte, count)` holding `keyed` keyed claims.
+    fn keyed_frontier(byte: u8, count: u64, keyed: u64) -> RepairFrontier {
+        RepairFrontier {
+            keyed: PatchSummary::new((keyed > 0).then_some([byte ^ 0x80; 32]), keyed).unwrap(),
+            ..frontier(byte, count)
+        }
+    }
+
+    /// Receive-only: landed COMMIT and DERIVE receives say nothing about the
+    /// peer's keyed claims. The pair stays behind on receives until a keyed
+    /// walk lands, whether it carried claims or an empty tree, delayed or not.
+    #[test]
+    fn legacy_receive_completions_alone_leave_the_keyed_receive_pending() {
+        for keyed in [0, 2] {
+            let (health, collection, peer, now) = fixture();
+            health.update(|sample| sample.peerings[0].sends = false);
+            let remote = keyed_frontier(6, 2, keyed);
+            health.with_peer(collection, peer, |pair| {
+                pair.received(now, WalkKind::Commit, Some(remote.commits), true);
+                pair.received(now, WalkKind::Derive, Some(remote.derives), true);
+            });
+            assert_eq!(
+                health.snapshot().pair(collection, peer, now, AGE),
+                PairState::Behind { pushes: false, receives: true },
+                "legacy completions alone, peer holding {keyed} keyed claims"
+            );
+            let delayed = now + Duration::from_secs(30);
+            health.update(|sample| {
+                sample.observed_at = Some(delayed);
+                sample.store.last_snapshot_observed_at = Some(delayed);
+            });
+            health.with_peer(collection, peer, |pair| {
+                pair.received(delayed, WalkKind::KeyedCommit, Some(remote.keyed), true);
+            });
+            assert_eq!(
+                health.snapshot().pair(collection, peer, delayed, AGE),
+                PairState::Current,
+                "a landed keyed walk of {keyed} claims"
+            );
+            assert_eq!(
+                health.snapshot().collections[0].peers[0].received.keyed,
+                Some(remote.keyed)
+            );
+        }
+    }
+
+    /// A keyed receive that fails, ages out or loses its connection clears
+    /// its freshness exactly as a DERIVE receive does; earlier success is
+    /// not reused.
+    #[test]
+    fn a_failed_stale_or_disconnected_keyed_receive_is_not_current() {
+        let (health, collection, peer, now) = fixture();
+        health.update(|sample| sample.peerings[0].sends = false);
+        let remote = keyed_frontier(6, 2, 1);
+        let land = |at: Mono, keyed: bool| {
+            health.update(|sample| {
+                sample.observed_at = Some(at);
+                sample.store.last_snapshot_observed_at = Some(at);
+            });
+            health.with_peer(collection, peer, |pair| {
+                pair.received(at, WalkKind::Commit, Some(remote.commits), true);
+                pair.received(at, WalkKind::Derive, Some(remote.derives), true);
+                if keyed {
+                    pair.received(at, WalkKind::KeyedCommit, Some(remote.keyed), true);
+                }
+            });
+        };
+        let behind = PairState::Behind { pushes: false, receives: true };
+        land(now, true);
+        assert_eq!(health.snapshot().pair(collection, peer, now, AGE), PairState::Current);
+
+        health.with_peer(collection, peer, |pair| {
+            pair.received(now, WalkKind::KeyedCommit, Some(remote.keyed), false);
+        });
+        assert_eq!(health.snapshot().pair(collection, peer, now, AGE), behind, "failure");
+        land(now, true);
+        assert_eq!(health.snapshot().pair(collection, peer, now, AGE), PairState::Current);
+
+        let later = now + AGE + Duration::from_secs(1);
+        land(later, false);
+        assert_eq!(health.snapshot().pair(collection, peer, later, AGE), behind, "stale");
+        land(later, true);
+        assert_eq!(health.snapshot().pair(collection, peer, later, AGE), PairState::Current);
+
+        health.with_peer(collection, peer, |pair| pair.disconnected());
+        land(later, false);
+        assert_eq!(health.snapshot().pair(collection, peer, later, AGE), behind, "disconnect");
+        assert_eq!(
+            health.snapshot().collections[0].peers[0].received.keyed,
+            Some(remote.keyed),
+            "the last-landed keyed root stays as a diagnostic"
+        );
+        land(later, true);
+        assert_eq!(health.snapshot().pair(collection, peer, later, AGE), PairState::Current);
+    }
+
+    /// Send-only: a sender whose keyed claims are gone has none to deliver.
+    /// Its keyed push is satisfied though the peer last confirmed a
+    /// nonempty tree, and that confirmation is kept as last-observed
+    /// evidence. COMMIT and DERIVE still have to be confirmed.
+    #[test]
+    fn a_sender_shrinking_to_no_keyed_claims_is_not_held_behind_by_an_old_confirmation() {
+        let (health, collection, peer, now) = fixture();
+        health.update(|sample| sample.peerings[0].receives = false);
+        let held = keyed_frontier(5, 1, 3);
+        health.update(|sample| sample.collections[0].local_frontier = Some(held));
+        health.with_peer(collection, peer, |pair| {
+            pair.pushed(now, WalkKind::Commit, held.commits, true);
+            pair.pushed(now, WalkKind::Derive, held.derives, true);
+        });
+        assert_eq!(
+            health.snapshot().pair(collection, peer, now, AGE),
+            PairState::Behind { pushes: true, receives: false },
+            "held keyed claims are not yet confirmed"
+        );
+        health.with_peer(collection, peer, |pair| {
+            pair.pushed(now, WalkKind::KeyedCommit, held.keyed, true);
+        });
+        assert_eq!(health.snapshot().pair(collection, peer, now, AGE), PairState::Current);
+
+        let shrunk = keyed_frontier(5, 1, 0);
+        health.update(|sample| sample.collections[0].local_frontier = Some(shrunk));
+        assert_eq!(
+            health.snapshot().pair(collection, peer, now, AGE),
+            PairState::Current,
+            "nonempty -> empty"
+        );
+        assert_eq!(
+            health.snapshot().collections[0].peers[0].confirmed.keyed,
+            Some(held.keyed),
+            "the nonempty confirmation stays as last-observed evidence"
+        );
+
+        let advanced = RepairFrontier { commits: frontier(6, 2).commits, ..shrunk };
+        health.update(|sample| sample.collections[0].local_frontier = Some(advanced));
+        assert_eq!(
+            health.snapshot().pair(collection, peer, now, AGE),
+            PairState::Behind { pushes: true, receives: false },
+            "COMMIT is still required"
+        );
     }
 }

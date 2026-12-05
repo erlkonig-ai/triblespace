@@ -30,9 +30,11 @@ use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync
 use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
     ACTION_READ, ACTION_WRITE, Collection, CollectionHandle, CollectionSnapshotExt,
-    CollectionStoreExt, CoverageRead, KeyedCommit, private_policy, write_capability,
+    AdmissionPolicy, CollectionPolicy, CollectionStoreExt, CoverageRead, KeyedCommit,
+    private_policy, write_capability,
 };
 use triblespace_core::inline::Inline;
+use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::metadata;
 use triblespace_core::prelude::{TribleSet, entity};
 use triblespace_core::repo::pile::{Pile, PileFile};
@@ -42,10 +44,13 @@ use triblespace_core::repo::{
 };
 use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
 use triblespace_core::trible::Fragment;
+use triblespace_net::health::PairState;
+use triblespace_net::health_record::DEFAULT_MAX_AGE;
 use triblespace_net::host::{self, PeerConfig};
 use triblespace_net::peer::{Peer, Repairing};
 use triblespace_net::reconcile::{Reconciler, ReplicationMode};
 use triblespace_net::transport::sim::{SimConfig, SimNet};
+use triblespace_net::transport::{Harness, Transport};
 
 /// The real storage path, as `trible pile net sync` opens a pile.
 type PileStore = Covered<Repairing<PileFile>>;
@@ -99,16 +104,16 @@ fn open(path: &Path) -> PileStore {
     Covered::new(Repairing::new(PileFile::open(path).unwrap()))
 }
 
-/// A host for `store` on `net`, first dialling `daemon`.
-fn bring_up(
-    net: &SimNet,
+/// A host for `store` on `harness`, first dialling `daemon`.
+fn bring_up<T: Transport>(
+    harness: Harness<T>,
     key: &SigningKey,
     store: PileStore,
     daemon: Option<[u8; 32]>,
 ) -> Peer<PileStore> {
     let (sender, receiver, wiring) = host::wire(EndpointId::from_raw(id(key)), key.verifying_key());
     tokio::task::spawn_local(host::run_host(
-        net.join(key),
+        harness,
         PeerConfig {
             daemon: daemon.map(|daemon| host::SyncDaemon::endpoint(EndpointId::from_raw(daemon))),
             provider_publication_budget: Some(0),
@@ -167,22 +172,42 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_read_roots(true)
+    }
+
+    /// READ open, with the writer its only ML-DSA-44 READ root: the reader
+    /// finds the writer to ask, the writer finds nobody, and no grant names
+    /// the reader as a participant, so only the reader's request opens a
+    /// direction and C flows one way. WRITE stays the offline root's; the
+    /// v5 policy's WRITE names an offline Ed25519 key no node presents.
+    fn one_way() -> Self {
+        Self::with_read_roots(false)
+    }
+
+    fn with_read_roots(reader_is_root: bool) -> Self {
         let (writer, reader) = (key(0x71), key(0x72));
         let root = offline(0x73);
         let author = offline(0x74);
-        let read = quorum_binding(
-            entity! { capability_action: ACTION_READ },
-            [pq(&writer).public_key(), pq(&reader).public_key()],
-            1,
-        )
-        .unwrap();
+        let mut roots = vec![pq(&writer).public_key()];
+        if reader_is_root {
+            roots.push(pq(&reader).public_key());
+        }
+        let read = quorum_binding(entity! { capability_action: ACTION_READ }, roots, 1).unwrap();
         let write = quorum_binding(
             entity! { capability_action: ACTION_WRITE },
             [root.public_key()],
             1,
         )
         .unwrap();
-        let descriptor = named_with_policies::<SimpleArchive>("keyed transport", read + write);
+        let mut bindings = read + write;
+        if !reader_is_root {
+            bindings += CollectionPolicy::new(
+                AdmissionPolicy::Open,
+                AdmissionPolicy::direct(key(0x76).verifying_key()),
+            )
+            .fragment();
+        }
+        let descriptor = named_with_policies::<SimpleArchive>("keyed transport", bindings);
         Self {
             writer,
             reader,
@@ -358,10 +383,8 @@ fn a_cold_reader_admits_a_keyed_commit_and_reads_its_payload_byte_for_byte() {
         pile.close().unwrap();
 
         let net = SimNet::new(0x6B63_0001, SimConfig::default());
-        let mut writer = bring_up(&net, &fixture.writer, open(&writer_path), None);
-        let mut reader = bring_up(
-            &net,
-            &fixture.reader,
+        let mut writer = bring_up(net.join(&fixture.writer), &fixture.writer, open(&writer_path), None);
+        let mut reader = bring_up(net.join(&fixture.reader), &fixture.reader,
             open(&reader_path),
             Some(id(&fixture.writer)),
         );
@@ -479,10 +502,8 @@ fn payload_before_claim_and_proof_after_claim_stay_unadmitted_until_the_proof_la
         pile.close().unwrap();
 
         let net = SimNet::new(0x6B63_0002, SimConfig::default());
-        let mut writer = bring_up(&net, &fixture.writer, open(&writer_path), None);
-        let mut reader = bring_up(
-            &net,
-            &fixture.reader,
+        let mut writer = bring_up(net.join(&fixture.writer), &fixture.writer, open(&writer_path), None);
+        let mut reader = bring_up(net.join(&fixture.reader), &fixture.reader,
             open(&reader_path),
             Some(id(&fixture.writer)),
         );
@@ -536,6 +557,261 @@ fn payload_before_claim_and_proof_after_claim_stay_unadmitted_until_the_proof_la
         let admitted = seen(&mut reader, collection);
         assert_eq!(admitted.unadmitted, 0);
         assert_eq!(admitted.view, expected);
+        writer.into_store().close().unwrap();
+        reader.into_store().close().unwrap();
+    });
+}
+
+/// The reader's view of its pair with the writer over `collection`: its
+/// peering's directions and the pair's state now.
+fn reader_pair(
+    reader: &Peer<PileStore>,
+    collection: CollectionHandle,
+    writer: [u8; 32],
+) -> (bool, bool, PairState) {
+    let health = reader.health();
+    let peering = health
+        .peerings
+        .iter()
+        .find(|peering| peering.collection == collection && peering.peer == writer && peering.peered)
+        .expect("the reader is peered with the writer over the collection");
+    (
+        peering.sends,
+        peering.receives,
+        health.pair(collection, writer, clock::mono_now(), DEFAULT_MAX_AGE),
+    )
+}
+
+/// Both hosts start with the descriptor and selection only, run and
+/// converge; only then does the writer take a keyed claim and its WRITE
+/// proof. The running reader receives the claim, admits it and hydrates its
+/// payload, and its pair is current both before and after.
+#[test]
+fn a_keyed_claim_inserted_after_both_hosts_converged_reaches_a_running_cold_reader() {
+    post_start_claim(Fixture::new(), 0x6B63_0003, false);
+}
+
+/// The same with a true receive-only reader ([`Fixture::one_way`]): the
+/// reader's request is the only direction.
+#[test]
+fn a_keyed_claim_inserted_after_convergence_reaches_a_receive_only_reader() {
+    post_start_claim(Fixture::one_way(), 0x6B63_0005, true);
+}
+
+fn post_start_claim(fixture: Fixture, seed: u64, one_way: bool) {
+    run(async |clock| {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer_path, reader_path) = (
+            dir.path().join("writer.pile"),
+            dir.path().join("reader.pile"),
+        );
+        let (pile, collection) = fixture.pile(&writer_path, &fixture.writer);
+        pile.close().unwrap();
+        let (pile, _) = fixture.pile(&reader_path, &fixture.reader);
+        pile.close().unwrap();
+
+        let net = SimNet::new(seed, SimConfig::default());
+        let mut writer = bring_up(net.join(&fixture.writer), &fixture.writer, open(&writer_path), None);
+        let mut reader = bring_up(net.join(&fixture.reader), &fixture.reader,
+            open(&reader_path),
+            Some(id(&fixture.writer)),
+        );
+        for peer in [&mut writer, &mut reader] {
+            peer.activate_collection(collection.handle());
+        }
+        let writer_id = id(&fixture.writer);
+        let mut reconciler = reconciler(collection.handle());
+        for _ in 0..30 {
+            reconcile_once(&clock, &mut reconciler, &mut reader, &mut writer).await;
+            advance(&clock, &mut [&mut reader, &mut writer], 1).await;
+        }
+        let converged = seen(&mut reader, collection);
+        assert!(converged.stored.is_empty() && converged.view.is_empty());
+        let (sends, receives, state) = reader_pair(&reader, collection.handle(), writer_id);
+        assert!(receives, "the reader receives");
+        assert_eq!(sends, !one_way, "the reader sends exactly on the two-way pair");
+        assert_eq!(state, PairState::Current, "converged with no keyed claim on either side");
+
+        // Only now: a keyed claim, every operand, and its proof.
+        let fragment = payload("post-start");
+        let expected = fragment.facts().clone();
+        let (_, facts, metafacts, mut embedded) = fragment.into_parts();
+        for (_, blob) in embedded.snapshot().unwrap().into_iter() {
+            writer.put::<UnknownBlob, _>(blob).unwrap();
+        }
+        let data = writer.put::<SimpleArchive, _>(facts.to_blob()).unwrap();
+        let metadata = writer.put::<SimpleArchive, _>(metafacts.to_blob()).unwrap();
+        let (claim, key, signature) = KeyedCommit::sign(
+            &fixture.author,
+            collection.handle(),
+            Handle::<SimpleArchive>::to_hash(data),
+            metadata,
+        )
+        .unwrap();
+        writer.put::<SigningPublicKey, _>(key).unwrap();
+        writer.put::<SigningSignature, _>(signature).unwrap();
+        writer.insert_keyed_commit(&claim).unwrap();
+        let (proof, signature) = fixture.proof(collection.handle());
+        writer.put::<SigningSignature, _>(signature).unwrap();
+        writer.insert_keyed_proof(&proof).unwrap();
+        writer.refresh();
+        let writer_bytes = writer
+            .try_local(claim.data().raw)
+            .expect("the writer holds its payload");
+
+        until(
+            &clock,
+            &mut reconciler,
+            &mut reader,
+            &mut writer,
+            240,
+            "the post-start claim admitted and hydrated",
+            |reader| {
+                seen(reader, collection).accepted == [claim]
+                    && reader.try_local(claim.data().raw).is_some()
+            },
+        )
+        .await;
+        for _ in 0..5 {
+            reconcile_once(&clock, &mut reconciler, &mut reader, &mut writer).await;
+            advance(&clock, &mut [&mut reader, &mut writer], 1).await;
+        }
+        let now = seen(&mut reader, collection);
+        assert_eq!(now.stored, vec![claim]);
+        assert_eq!(now.accepted, vec![claim]);
+        assert_eq!(now.unadmitted, 0);
+        assert_eq!(now.view, expected);
+        assert_eq!(
+            &reader.try_local(claim.data().raw).unwrap()[..],
+            &writer_bytes[..],
+            "payload byte for byte"
+        );
+        let (sends, receives, state) = reader_pair(&reader, collection.handle(), writer_id);
+        assert!(receives);
+        assert_eq!(sends, !one_way);
+        assert_eq!(state, PairState::Current, "current with the writer's keyed claim received");
+        assert_eq!(
+            reader
+                .health()
+                .collections
+                .iter()
+                .find(|entry| entry.collection == collection.handle())
+                .expect("the collection is active at the reader")
+                .peers
+                .iter()
+                .find(|pair| pair.peer == writer_id)
+                .unwrap()
+                .received
+                .keyed
+                .map(|keyed| keyed.leaf_count()),
+            Some(1),
+            "the landed keyed root is the writer's one claim"
+        );
+        writer.into_store().close().unwrap();
+        reader.into_store().close().unwrap();
+    });
+}
+
+/// Cost receipt, not a pass/fail claim: on an otherwise empty, selected
+/// collection, the writer (tapped) and the reader, both READ roots, run past the
+/// push timer's cap, then one fixed window is counted. Walk OPENs by kind
+/// and opener, distinct streams, and the walks that completed (a LANDED or
+/// DONE frame on the walk's stream, and the hosts' landed receive ends).
+/// Run unchanged before and after a scheduling change to compare.
+#[test]
+fn cost_receipt_walks_and_streams_per_opportunity_on_an_empty_collection() {
+    const TAG_WALK: u8 = 0x12;
+    const FRAME_OPEN: u8 = 0x01;
+    const FRAME_DONE: u8 = 0x07;
+    const FRAME_LANDED: u8 = 0x08;
+    const KINDS: [(u8, &str); 4] = [(0, "commit"), (3, "derive"), (4, "keyed"), (2, "references")];
+    const WINDOW: u64 = 300;
+    run(async |clock| {
+        let fixture = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (writer_path, reader_path) = (
+            dir.path().join("writer.pile"),
+            dir.path().join("reader.pile"),
+        );
+        let (pile, collection) = fixture.pile(&writer_path, &fixture.writer);
+        pile.close().unwrap();
+        let (pile, _) = fixture.pile(&reader_path, &fixture.reader);
+        pile.close().unwrap();
+
+        let net = SimNet::new(0x6B63_0004, SimConfig::default());
+        let (harness, taps) = net.tap(&fixture.writer);
+        let mut writer = bring_up(harness, &fixture.writer, open(&writer_path), None);
+        let mut reader = bring_up(
+            net.join(&fixture.reader),
+            &fixture.reader,
+            open(&reader_path),
+            Some(id(&fixture.writer)),
+        );
+        for peer in [&mut writer, &mut reader] {
+            peer.activate_collection(collection.handle());
+        }
+        advance(&clock, &mut [&mut writer, &mut reader], 200).await;
+        let (writer_id, reader_id) = (id(&fixture.writer), id(&fixture.reader));
+        let ends = |peer: &Peer<PileStore>, other: [u8; 32]| {
+            let health = peer.health();
+            let pair = health
+                .collections
+                .iter()
+                .find(|entry| entry.collection == collection.handle())
+                .and_then(|entry| entry.peers.iter().find(|pair| pair.peer == other).cloned());
+            pair.map(|pair| (pair.pushes.ok, pair.pushes.failed, pair.receives.ok, pair.receives.failed))
+                .unwrap_or_default()
+        };
+        let before = (ends(&writer, reader_id), ends(&reader, writer_id));
+        let from = taps.len();
+        advance(&clock, &mut [&mut writer, &mut reader], WINDOW).await;
+        let after = (ends(&writer, reader_id), ends(&reader, writer_id));
+
+        let frames = taps.since(from, reader_id, TAG_WALK);
+        let mut opened = std::collections::BTreeMap::new();
+        for frame in frames.iter().filter(|frame| frame.kind == FRAME_OPEN) {
+            if let Some(kind) = frame.walk_kind {
+                opened.insert(frame.stream, (kind, frame.sent));
+            }
+        }
+        let streams: BTreeSet<u64> = frames.iter().map(|frame| frame.stream).collect();
+        let mut line = format!(
+            "cost receipt: window {WINDOW}s walk-streams {} opened-in-window {}",
+            streams.len(),
+            opened.len()
+        );
+        for (kind, name) in KINDS {
+            for (opener, sent) in [("writer", true), ("reader", false)] {
+                let started: Vec<u64> = opened
+                    .iter()
+                    .filter(|(_, (k, s))| *k == kind && *s == sent)
+                    .map(|(stream, _)| *stream)
+                    .collect();
+                let completed = |frame_kind: u8| {
+                    started
+                        .iter()
+                        .filter(|stream| {
+                            frames.iter().any(|frame| frame.stream == **stream && frame.kind == frame_kind)
+                        })
+                        .count()
+                };
+                line += &format!(
+                    " | {name} by {opener}: started {} landed {} done {}",
+                    started.len(),
+                    completed(FRAME_LANDED),
+                    completed(FRAME_DONE)
+                );
+            }
+        }
+        line += &format!(
+            " | writer ends (push ok, push failed, receive ok, receive failed) {:?} -> {:?} | reader ends {:?} -> {:?}",
+            before.0, after.0, before.1, after.1
+        );
+        println!("{line}");
+        assert!(
+            opened.values().any(|(kind, _)| *kind == 0),
+            "no COMMIT walk in the window: the counter is blind"
+        );
         writer.into_store().close().unwrap();
         reader.into_store().close().unwrap();
     });
