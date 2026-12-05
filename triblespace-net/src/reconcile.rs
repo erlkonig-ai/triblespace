@@ -57,6 +57,12 @@ pub struct ReplicationStats {
     /// Distinct direct handles named by the selected records in this observation.
     pub roots: usize,
     /// Direct roots not yet resident. Speculative misses are not roots.
+    ///
+    /// These are the roots this tick named. A record's payloads are named
+    /// only once admission believes it, and admission may first need a
+    /// descriptor or policy definition this tick fetches; then the payloads
+    /// are named, and counted here, on a later tick. So zero means nothing
+    /// named is outstanding, not that the selection is fully hydrated.
     pub pending: usize,
     /// Blobs fetched and locally landed for hydration during this tick.
     pub acquired: usize,
@@ -212,7 +218,8 @@ pub struct Reconciler {
 /// collection the memo has not answered for yet is read whole, as an advance
 /// from its empty view. Anything the evidence cannot express as pure addition
 /// -- a semantic record removal, a replaced or truncated source, a failed
-/// enumeration, a collection leaving the selection -- resets the memo to empty
+/// enumeration, a collection leaving the selection, a descriptor or policy
+/// definition admission waits on leaving the blob view -- resets the memo to empty
 /// and advances it again, through the same steps, to the current snapshot.
 ///
 /// So there is one way to reach an answer, and a caller decides only how big
@@ -468,11 +475,26 @@ impl<T: StoreRead> Hydration<T> {
                     yield_after_turn(&mut turn).await;
                 }
                 // What was here before and is not now; empty for an append-only pile.
+                let mut evidence: Option<BTreeSet<RawHash>> = None;
                 for gone in previous.blobs_diff(snapshot) {
                     let Ok(gone) = gone else {
                         return Err(NotAnAppend::Reset);
                     };
                     let handle = gone.handle.raw;
+                    // Admission evidence that left takes its belief with it:
+                    // records it decided are held back again, and their
+                    // payloads stop being roots. Roots only grow here, so
+                    // that is not an append.
+                    let evidence = evidence.get_or_insert_with(|| {
+                        lineage
+                            .iter()
+                            .flat_map(|&collection| index.awaited_lineage_in(collection))
+                            .map(|handle| handle.raw)
+                            .collect()
+                    });
+                    if evidence.contains(&handle) {
+                        return Err(NotAnAppend::Reset);
+                    }
                     if self.roots.contains(&handle)
                         && !self.missing.contains(&handle)
                         && !resident(snapshot, handle)
@@ -510,8 +532,10 @@ impl<T: StoreRead> Hydration<T> {
             }
         }
         // What admission still waits to read: a descriptor or a policy
-        // definition it names. Fetching these is what lets it decide.
-        if changed {
+        // definition it names. Fetching these is what lets it decide. A
+        // collection joining the selection asks this even of a snapshot
+        // that did not change.
+        if changed || !fresh.is_empty() {
             for &collection in &lineage {
                 for handle in index.awaited_lineage_in(collection) {
                     if self.roots.insert(handle.raw) {
