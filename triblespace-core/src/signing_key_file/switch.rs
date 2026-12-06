@@ -41,6 +41,15 @@
 //! steps, and re-reads the journal and re-classes the three names before
 //! every step, including the first one after a restart.
 //!
+//! A journal line or a key name that is visible is not necessarily durable:
+//! an earlier invocation may have written it and then failed to sync it.
+//! So [`run`] and [`decide_forward_only`], the two actions whose success
+//! acknowledges something, first sync the journal they read and the parent
+//! directory, and act on nothing they read before both syncs succeed. A
+//! failed journal sync there reads as unknown. [`status`] only observes and
+//! syncs nothing. An append that would grow the journal past the 1 MiB its
+//! reader accepts is refused before anything is written.
+//!
 //! Unix only. A process that changes these names without the lock is not
 //! covered beyond what the identity checks right before each step catch.
 
@@ -74,6 +83,7 @@ pub const JOURNAL_NAME: &str = "self.key.cutover";
 pub const MANIFEST_VERSION_LINE: &str = "triblespace-key-cutover-manifest-v1";
 
 const MAX_MANIFEST_LEN: u64 = 1 << 20;
+/// The longest journal the switch reads; an append never passes it.
 const MAX_JOURNAL_LEN: u64 = 1 << 20;
 const MAX_TOKEN_LEN: usize = 128;
 
@@ -1003,6 +1013,11 @@ where
     {
         return Err(SwitchError::Changed { name: JOURNAL_NAME });
     }
+    if metadata.len().saturating_add(line.len() as u64) > MAX_JOURNAL_LEN {
+        return Err(SwitchError::JournalFull {
+            length: metadata.len(),
+        });
+    }
     file.write_all(line.as_bytes())
         .map_err(failed("append to"))?;
     if hook(Point::JournalSync).is_break() {
@@ -1012,6 +1027,40 @@ where
         });
     }
     file.sync_all().map_err(failed("sync"))
+}
+
+/// Make durable what an acknowledging action is about to rely on: the
+/// journal read at `inode`, then the names in the parent directory. Either
+/// may be visible only because an earlier invocation wrote it and then
+/// failed its sync. A failed journal sync reads as unknown.
+fn settle<F>(
+    parent: &ParentDirectory,
+    dir: &Path,
+    inode: Inode,
+    hook: &mut F,
+) -> Result<(), SwitchError>
+where
+    F: FnMut(Point) -> ControlFlow<()>,
+{
+    let unknown = |error: io::Error| SwitchError::JournalUnknown {
+        reason: format!("failed to sync it before relying on it: {error}"),
+    };
+    let file = parent
+        .open_append(OsStr::new(JOURNAL_NAME))
+        .map_err(unknown)?;
+    let metadata = file.metadata().map_err(unknown)?;
+    if (Inode {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    }) != inode
+    {
+        return Err(SwitchError::Changed { name: JOURNAL_NAME });
+    }
+    if hook(Point::ReadSync).is_break() {
+        return Err(unknown(injected()));
+    }
+    file.sync_all().map_err(unknown)?;
+    sync_parent(parent, dir, hook)
 }
 
 /// Open `dir` and take its exclusive lock, after checking it is the
@@ -1128,7 +1177,9 @@ pub fn run(dir: &Path, manifest: &Manifest) -> Result<State, SwitchError> {
 ///
 /// Before every step the journal is read again and the names classed again.
 /// Within one walk the names must also be exactly as the previous step left
-/// them, inode for inode.
+/// them, inode for inode. Before the first observation, the journal as read
+/// and the parent directory are synced, so a terminal state is reported and
+/// a step taken only on what is durable.
 pub(crate) fn run_with_hook<F>(
     dir: &Path,
     manifest: &Manifest,
@@ -1144,6 +1195,9 @@ where
         let direction = journal.direction().ok_or(SwitchError::NoIntent)?;
         if direction == Direction::Rollback && journal.forward_only() {
             return Err(SwitchError::ForwardOnly);
+        }
+        if expected.is_none() {
+            settle(&parent, dir, inode, &mut hook)?;
         }
         let observation = observe(&parent, dir, manifest);
         if expected
@@ -1178,7 +1232,9 @@ where
 }
 
 /// Append the decision D (`forward-only`). Needs a forward intent and the
-/// files at state 5. Returns `false` when the journal already held it.
+/// files at state 5, both read after syncing the journal and the parent
+/// directory. Returns `false` when the journal already held D; that answer
+/// too is given only after those syncs and with the files at state 5.
 pub fn decide_forward_only(dir: &Path, manifest: &Manifest) -> Result<bool, SwitchError> {
     decide_forward_only_with_hook(dir, manifest, |_| ControlFlow::Continue(()))
 }
@@ -1193,12 +1249,13 @@ where
 {
     let parent = lock(dir, manifest)?;
     let (journal, inode) = read_journal(&parent, dir, manifest).known()?;
-    if journal.forward_only() {
-        return Ok(false);
-    }
+    settle(&parent, dir, inode, &mut hook)?;
     let observation = observe(&parent, dir, manifest);
     if journal.direction() != Some(Direction::Forward) || observation.state() != Some(State::Five) {
         return Err(SwitchError::NotSwitched(observation));
+    }
+    if journal.forward_only() {
+        return Ok(false);
     }
     append(&parent, manifest, inode, &Record::ForwardOnly, &mut hook)?;
     Ok(true)

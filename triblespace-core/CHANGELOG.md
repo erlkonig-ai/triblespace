@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   journal that is unreadable, partial, foreign or malformed reads as unknown
   and blocks every action. After `forward-only` a rollback intent is refused.
   Every action holds the directory lock key conversions take.
+  `run` and `decide_forward_only` acknowledge only what is durable: before
+  acting on a journal or names they read, they sync that journal and the
+  parent directory, so a line or a name left visible by an earlier failed
+  sync is never relied on unsynced (a failed journal sync there reads as
+  unknown). An already-held `forward-only` is acknowledged only after those
+  syncs and with the files at state 5. An append that would grow the
+  journal past the 1 MiB its reader accepts is refused as `JournalFull`
+  before anything is written.
 
 - `signing_key_file` reads and writes a typed key file (format v1): one
   canonical line naming the scheme, the 32-byte secret and the BLAKE3 handle
