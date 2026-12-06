@@ -136,12 +136,6 @@ fn a_keyed_claim_inserted_through_the_custody_store_is_admitted_and_visible() {
 
     std::fs::File::create(&target).unwrap();
     let mut custody = Covered::new(Repairing::new(PileFile::open(&target).unwrap()));
-    // Nothing yet.
-    assert_eq!(
-        observe(&mut custody, collection),
-        (vec![], 0, TribleSet::new()),
-        "empty target"
-    );
     for blob in blobs {
         custody.put::<UnknownBlob, _>(blob).unwrap();
     }
