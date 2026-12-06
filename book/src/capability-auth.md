@@ -61,6 +61,63 @@ Its anchor `C7116B04EE6DA4BADFDE77D79692AEFF` was minted with `trible genid` on
 or their canonical READ/WRITE capability definitions. Old proof signatures
 cannot be converted to the new wire value without signing the new bytes.
 
+## Offline key-handle proofs
+
+The offline `capability::keyed::KeyedCapabilityProof` verifier also understands
+a separate v6 grammar. Its header holds the grammar handle
+`3BEDF8AD583EF80A16EFA252D0C7304E0F670ABF6633C19665AFE3B432759D81`,
+the same opaque resource, and a `Handle<SigningPublicKey>` root. Each 96-byte
+edge holds a capability definition handle, a delegate key handle and a
+signature handle. The issuer signs the whole preceding prefix through the
+delegate, including earlier signature handles. Each key blob supplies the
+scheme. The root and each visited delegate must be locally resolvable and
+valid. Every visited issuer signature must resolve and verify. An all-zero
+edge is reserved for framing padding. The proof ID hashes the unpadded bytes.
+
+`verify_commit_write_share` checks the keyed COMMIT signature and the
+supporting AUTH prefix for that COMMIT's exact collection, author and WRITE
+action. The caller supplies one root independently selected by the collection's
+WRITE policy. Threshold and alternative policy decisions still belong to the
+collection admission layer. Existing descriptors, v5 stores, network repair
+and ordinary pile writers continue to use their existing formats. A raw v5
+Ed25519 principal and the v6 handle of its key blob are distinct spellings.
+An older proof has to be retained and verified as signed.
+
+### Successor collection WRITE admission
+
+`collection::successor::quorum_binding` creates a capability binding with
+typed root handles and an invocation threshold. Its kind requires ML-DSA-44
+throughout each counted prefix. Root key blobs and the capability definition
+travel with the binding. Assemble the desired bindings in the fragment passed
+to `collection::descriptor::named_with_policies` and register the descriptor
+through the existing collection registration API. Changing these policy facts
+changes the collection handle.
+
+`collection::successor::decide_write` takes the expected collection, an
+actual keyed COMMIT, a local blob reader and a supplied v6 proof forest. It
+checks the COMMIT once, addresses its original descriptor, and considers
+only bindings whose definition invokes WRITE. Each distinct configured root
+supplies at most one share per binding; a verified writer that is a root has
+its own share. A single satisfied binding admits. An Ed25519 issuer or
+delegate anywhere in a supporting prefix disqualifies that share. The
+algorithm returns the typed missing blob handles when evidence is incomplete.
+Acquiring, retaining and indexing the proof forest and enabling any writer are
+separate storage and deployment operations. Legacy v5 descriptors and their
+signed histories keep their original interpretation.
+
+For peer admission, a transport can supply the handle of its authenticated
+peer to `collection::successor::decide_authenticated_peer`, alongside the
+requested collection, action and proof forest. This checks the subject's
+local key blob and applies the same descriptor and quorum walk used for a
+verified COMMIT. READ and WRITE are decided independently. A verified TLS
+identity alone confers neither action.
+
+An authenticated ML-DSA-44 peer may also use an explicitly Open binding on
+the requested collection. Its bound definition must be locally readable and
+invoke the requested action. Thus Open READ can coexist with quorum WRITE.
+An absent binding, an unknown policy kind or an unreadable definition never
+implies Open. Successor keyed COMMIT admission requires a typed WRITE quorum.
+
 ## Invocation and delegation are independent action sets
 
 A capability definition is an immutable SimpleArchive. Its ordinary facts
@@ -214,6 +271,59 @@ helpers inspect the resource policy and insert one root's proof; open policies
 need no proof, and each root contributes independently to a quorum.
 `collection_read_audience` enumerates the finite authorized audience, including
 valid intermediate subjects, or returns `Open` when no finite list suffices.
+
+## Keyed successor collections in scratch piles
+
+A successor collection can bind WRITE to an ML-DSA-44 quorum. Register its
+typed descriptor with `register_collection`, then use `Pile::commit_keyed`
+to append an author's claim. No ordinary producer (no `trible` command or
+sync path) emits keyed records yet; a received claim is retained through
+`insert_keyed_commit` on the Pile, `MemoryRepo` and the Core and custody
+store wrappers. Store detached proof keys and signatures with
+ordinary blob writes before calling `Pile::insert_keyed_proof`. The Pile
+validates proof signatures before appending the AUTH frame. The descriptor
+supplies the policy and the definition it binds to WRITE.
+
+After close and reopen, one Pile snapshot supplies
+`keyed_commits(collection)` and `keyed_proofs(collection.into())` to
+`collection::successor::decide_write`. Sufficient independently rooted
+proofs must name the exact collection and authorize its exact author.
+Replay indexes these frames by kind, resource and frame digest. The narrow
+`keyed_commit_collections()` snapshot method discovers the distinct handles
+named by keyed COMMITs, even when their descriptors or signing dependencies
+are absent. AUTH resources alone do not introduce collection references.
+
+`CoverageRead::index` exposes that snapshot's decisions through
+`accepted_keyed_commits_in(collection)`, in signed-claim fingerprint order.
+Use each accepted claim's own `data()` and `metadata()` as acquisition roots.
+An admitted data node does not authorize another claim with a different signer
+or metadata on the same node.
+
+For an unadmitted claim, `awaited_keyed_blobs_in(collection)` names only the
+currently missing authority or verification operands. A cold collection first
+needs its descriptor. Once it is known to be a root, the operands come directly
+from `decide_write`: descriptors, capability definitions, key blobs or detached
+signatures. Neither unadmitted data nor metadata is requested through this
+surface. `unadmitted_keyed_in(collection)` counts held-back claims, including
+those awaiting proof evidence with no named missing blob. New proof or blob
+observations redecide the claims on a new snapshot; lost operands also replace
+the keyed observation. An older snapshot and its index keep their own results.
+Legacy backlog and lineage accessors retain their existing meaning. These Core
+observations supply acquisition inputs; they do not themselves fetch bytes.
+
+`trible pile collection list` joins these raw claims with legacy references.
+Both grammars naming one collection produce one row, with both record counts.
+Discovery is not WRITE admission: an unsupported claim remains visible while
+its facts stay out of the admitted view. `--bytes` uses the ordinary held
+inventory and includes keyed COMMIT operands in `DIRECT_ABSENT`; that column
+still does not claim to count all missing transitive content. Exact-handle
+selection remains available even without a record or descriptor.
+
+This discovery is confined to listing. Legacy `CollectionRead` record APIs,
+other CLI commands and their migration behavior keep their existing grammar.
+The list's scalar policy renderer does not yet describe successor quorum
+policies and retains its explicit diagnostic. Yard reclamation still treats
+keyed frames as opaque.
 
 ## Application restrictions and resource discovery
 

@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+- `pile collection list` discovers keyed-only COMMIT collections from Core's
+  native replay index. Raw keyed and legacy references share one row, even
+  before WRITE admission. `--bytes` counts absent keyed COMMIT operands while
+  retaining the native held-inventory accounting and explicit selection.
+
 ### Changed
 
 - The MAP record is called ATTACH in output. `pile verify` prints `ATTACH=`

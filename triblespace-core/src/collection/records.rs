@@ -672,8 +672,10 @@ impl Error for KeyedCommitVerificationError {}
 /// The scheme is whatever the key blob names, so the layout is the same for
 /// every scheme.
 ///
-/// Format and verification only: no writer appends these to a pile, and
-/// admission does not accept them.
+/// `PileFile::commit_keyed` signs and appends one, and `insert_keyed_commit`
+/// retains a received one exactly as signed; no ordinary producer emits them
+/// yet. A reader admits a keyed claim only under a verified successor WRITE
+/// quorum (`collection::successor::decide_write`); holding one admits nothing.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct KeyedCommit {
     collection: CollectionHandle,

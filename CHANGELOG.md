@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Keyed evidence passes through the custody wrapping `pile net sync` opens
+  (`Covered<Repairing<_>>`): `Repairing` forwards keyed COMMIT and AUTH
+  inserts, and its snapshots forward keyed reads and the keyed replay
+  evidence coverage admits from. Receive-only: the sync wire is unchanged
+  (/36) and no ordinary producer emits keyed records yet.
+
+- Frozen coverage indexes expose exact accepted keyed COMMITs and only the
+  missing operands their admission decisions require. Pending proof counts
+  stay separate from legacy backlog; detached arrivals and evidence loss
+  update newer snapshots without changing older observations.
+
+- `trible pile collection list` discovers native keyed COMMIT collections
+  alongside legacy references, without admitting their claims. Mixed grammars
+  share one row; `--bytes` includes keyed direct-missing dependencies and uses
+  the existing held inventory. Legacy record selectors remain unchanged.
+
+- Held inventories include keyed COMMIT dependencies and exact-resource,
+  rooted keyed AUTH operands, including proof-only and delayed-blob arrivals.
+  Hybrid snapshots forward the same keyed evidence. Memory retention keeps
+  both proof grammars' operands; Pile retains its conservative opaque path.
+
+- Ordinary Pile views include keyed COMMITs with a verified successor WRITE
+  quorum. Replay indexes keyed frames by resource so a view reads only its
+  own claims and proof candidates.
+
+- Keyed AUTH reads and inserts pass through the Core store wrappers used by
+  sync. Pile and MemoryRepo snapshots report new keyed proofs as capability
+  changes, including when all proof dependencies were already present.
+
+- An explicit Pile writer can store native keyed COMMIT and AUTH frames; no
+  ordinary producer uses it yet. Reopened snapshots recover exact-collection claims and exact-resource
+  evidence for ML-DSA-44 WRITE admission.
+
+- Successor collection descriptors can require independent ML-DSA-44 WRITE
+  shares. Offline admission checks the COMMIT signature and each supporting
+  AUTH prefix, and identifies missing evidence for later acquisition.
+
+- Core can verify an offline AUTH path with Ed25519 or ML-DSA-44 key and
+  signature blobs against an exact resource, policy root, subject and action.
+  The new proof grammar leaves existing Ed25519 AUTH and pile writers intact.
+
 - The MAP record is renamed ATTACH throughout code, CLI output and the book;
   stored bytes, the kind marker and signatures are unchanged. See the
   `triblespace-core` and `trible` changelogs.
