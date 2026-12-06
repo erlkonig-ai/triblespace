@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `signing_key_file` reads and writes a typed key file (format v1): one
+  canonical line naming the scheme, the 32-byte secret and the BLAKE3 handle
+  of the key's `SigningPublicKey` blob. `load_typed` returns only the scheme
+  the file names, checks the handle, and keeps the private-file checks; it
+  reports an untyped 64-hex file as `LegacyUntyped` and never guesses its
+  scheme. `init_typed` has the durability of `init`, and
+  `convert_ed25519_in_place` converts a kept Ed25519 key, resuming from any
+  interrupted step. `load_existing`, `init` and their callers are unchanged.
+
 - Frozen coverage indexes expose exact accepted keyed COMMITs and only the
   missing operands their admission decisions require. Pending proof counts
   stay separate from legacy backlog; detached arrivals and evidence loss

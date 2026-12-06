@@ -1217,11 +1217,80 @@ fn decode_typed(file: File, path: &Path) -> Result<Signer, Error> {
 }
 
 fn parse_typed(bytes: &[u8], path: &Path) -> Result<Signer, Error> {
-    // RED: not implemented yet.
-    let _ = bytes;
-    Err(Error::InvalidTypedFormat {
+    let invalid = || Error::InvalidTypedFormat {
         path: path.to_owned(),
-    })
+    };
+
+    // An untyped legacy file is recognised by its exact shape, never loaded.
+    if bytes.len() == ENCODED_SEED_LEN && bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(Error::LegacyUntyped {
+            path: path.to_owned(),
+        });
+    }
+
+    let rest = bytes
+        .strip_prefix(TYPED_TAG_PREFIX.as_bytes())
+        .ok_or_else(invalid)?;
+    let version_end = rest
+        .iter()
+        .position(|&byte| byte == b':')
+        .unwrap_or(rest.len());
+    let version = &rest[..version_end];
+    if version != TYPED_V1_VERSION {
+        if !version.is_empty() && version.iter().all(u8::is_ascii_alphanumeric) {
+            return Err(Error::UnsupportedVersion {
+                path: path.to_owned(),
+            });
+        }
+        return Err(invalid());
+    }
+
+    // v1: ":" scheme ":" secret ":" handle
+    let fields = &rest[version_end..];
+    let scheme_hex = fields
+        .strip_prefix(b":")
+        .and_then(|fields| fields.get(..SCHEME_HEX_LEN))
+        .ok_or_else(invalid)?;
+    if !is_upper_hex(scheme_hex) {
+        return Err(invalid());
+    }
+    let mut scheme: RawId = [0; SCHEME_HEX_LEN / 2];
+    hex::decode_to_slice(scheme_hex, &mut scheme).map_err(|_| invalid())?;
+    if !is_supported_scheme(&scheme) {
+        return Err(Error::UnsupportedScheme {
+            path: path.to_owned(),
+            scheme,
+        });
+    }
+
+    if bytes.len() != TYPED_V1_LEN {
+        return Err(invalid());
+    }
+    let secret_start = TYPED_TAG_PREFIX.len() + TYPED_V1_VERSION.len() + 1 + SCHEME_HEX_LEN + 1;
+    let handle_start = secret_start + SECRET_HEX_LEN + 1;
+    if bytes[secret_start - 1] != b':' || bytes[handle_start - 1] != b':' {
+        return Err(invalid());
+    }
+    let secret_hex = &bytes[secret_start..secret_start + SECRET_HEX_LEN];
+    let handle_hex = &bytes[handle_start..];
+    if !is_lower_hex(secret_hex) || !is_upper_hex(handle_hex) {
+        return Err(invalid());
+    }
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    hex::decode_to_slice(secret_hex, &mut secret[..]).map_err(|_| invalid())?;
+    let mut handle = [0u8; HANDLE_LEN];
+    hex::decode_to_slice(handle_hex, &mut handle).map_err(|_| invalid())?;
+
+    let signer = signer_from_secret(&scheme, &secret).map_err(|_| Error::KeyDerivation {
+        path: path.to_owned(),
+    })?;
+    drop(secret);
+    if signer_handle(&signer) != handle {
+        return Err(Error::HandleMismatch {
+            path: path.to_owned(),
+        });
+    }
+    Ok(signer)
 }
 
 /// Load an existing typed key file.
@@ -1240,9 +1309,16 @@ pub fn load_typed(path: &Path) -> Result<Signer, Error> {
 
 /// [`load_typed`], refusing a key whose handle is not `expected`.
 pub fn load_typed_expecting(path: &Path, expected: &[u8; HANDLE_LEN]) -> Result<Signer, Error> {
-    // RED: not implemented yet.
-    let _ = expected;
-    load_typed(path)
+    let signer = load_typed(path)?;
+    let found = signer_handle(&signer);
+    if found != *expected {
+        return Err(Error::UnexpectedHandle {
+            path: path.to_owned(),
+            expected: *expected,
+            found,
+        });
+    }
+    Ok(signer)
 }
 
 fn expect_scheme(signer: Signer, scheme: Id, path: &Path) -> Result<Signer, Error> {
@@ -1277,11 +1353,38 @@ fn init_typed_with_hook<F>(path: &Path, scheme: Id, before_install: F) -> Result
 where
     F: FnOnce(&OsStr),
 {
-    // RED: not implemented yet.
-    let _ = (scheme, before_install);
-    Err(Error::InvalidTypedFormat {
-        path: path.to_owned(),
-    })
+    let (parent_path, file_name) = destination_parts(path)?;
+    if !is_supported_scheme(&scheme.raw()) {
+        return Err(Error::UnsupportedScheme {
+            path: path.to_owned(),
+            scheme: scheme.raw(),
+        });
+    }
+    let parent = ParentDirectory::open(parent_path, path)?;
+
+    match parent.load_with(file_name, path, decode_typed) {
+        Ok(signer) => {
+            parent
+                .sync()
+                .map_err(|source| Error::io(Operation::SyncParent, path, source))?;
+            return expect_scheme(signer, scheme, path);
+        }
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+    OsRng
+        .try_fill_bytes(&mut secret[..])
+        .map_err(|source| Error::Entropy { source })?;
+    let encoded = encode_secret(&scheme.raw(), &secret, path)?;
+    drop(secret);
+
+    write_new_file(path, &parent, file_name, &encoded, before_install)?;
+    drop(encoded);
+
+    let signer = parent.load_with(file_name, path, decode_typed)?;
+    expect_scheme(signer, scheme, path)
 }
 
 fn encode_secret(
@@ -1407,8 +1510,94 @@ pub fn convert_ed25519_in_place(path: &Path) -> Result<Signer, Error> {
 const CONVERT_MAX_ROUNDS: usize = 16;
 
 fn convert_steps(path: &Path, max_steps: usize) -> Result<Option<Signer>, Error> {
-    // RED: not implemented yet.
-    let _ = max_steps;
+    let (parent_path, p_name) = destination_parts(path)?;
+    let parent = ParentDirectory::open(parent_path, path)?;
+    let mut l_name = p_name.to_owned();
+    l_name.push(CONVERT_LEGACY_SUFFIX);
+    let mut t_name = p_name.to_owned();
+    t_name.push(CONVERT_TYPED_SUFFIX);
+    let l_path = parent_path.join(&l_name);
+    let t_path = parent_path.join(&t_name);
+
+    let mut steps = 0;
+    for _ in 0..CONVERT_MAX_ROUNDS {
+        let p = classify(&parent, p_name, path)?;
+        let l = classify(&parent, &l_name, &l_path)?;
+        let t = classify(&parent, &t_name, &t_path)?;
+
+        // Every present name must hold one identity, and the typed ones must
+        // be Ed25519. L is the legacy backup and must never be typed.
+        let mut identity = None;
+        for (held, name_path, role) in [
+            (&p, path, Role::Path),
+            (&l, l_path.as_path(), Role::Legacy),
+            (&t, t_path.as_path(), Role::Typed),
+        ] {
+            let conflict = || Error::ConversionConflict {
+                path: name_path.to_owned(),
+            };
+            match (held, role) {
+                (Held::Typed(_), Role::Legacy) | (Held::Legacy(_), Role::Typed) => {
+                    return Err(conflict());
+                }
+                (Held::Typed(signer), _) if signer.scheme() != SCHEME_ED25519 => {
+                    return Err(conflict());
+                }
+                _ => {}
+            }
+            if let Some(handle) = held.handle() {
+                match identity {
+                    None => identity = Some(handle),
+                    Some(known) if known == handle => {}
+                    Some(_) => return Err(conflict()),
+                }
+            }
+        }
+
+        let source = match (&p, &l) {
+            (Held::Legacy(key), _) | (_, Held::Legacy(key)) => Some(key.clone()),
+            _ => None,
+        };
+        match (p, &l, &t) {
+            (Held::Typed(signer), _, Held::Absent) => return Ok(Some(signer)),
+            (Held::Absent, Held::Absent, Held::Absent) => {
+                return Err(Error::io(
+                    Operation::Inspect,
+                    path,
+                    io::Error::from(io::ErrorKind::NotFound),
+                ));
+            }
+            _ if steps == max_steps => return Ok(None),
+            (Held::Typed(_), _, Held::Typed(_)) => {
+                // Step 5: P holds the typed key; drop the temporary name.
+                remove_name(&parent, &t_name, &t_path)?;
+            }
+            (_, _, Held::Absent) => {
+                // Step 1: write T with the typed encoding of the legacy key.
+                let key = source.expect("a legacy name exists when T is absent and P is not typed");
+                let secret = Zeroizing::new(key.to_bytes());
+                let encoded = encode_secret(&SCHEME_ED25519.raw(), &secret, &t_path)?;
+                drop(secret);
+                write_new_file(&t_path, &parent, &t_name, &encoded, |_| {})?;
+            }
+            (Held::Legacy(_), Held::Absent, Held::Typed(_)) => {
+                // Step 2: keep the legacy bytes under L.
+                link_name(&parent, p_name, &l_name, &l_path)?;
+            }
+            (Held::Legacy(_), Held::Legacy(_), Held::Typed(_)) => {
+                // Step 3: L holds the same inode; P may go.
+                remove_name(&parent, p_name, path)?;
+            }
+            (Held::Absent, _, Held::Typed(_)) => {
+                // Step 4: the typed key takes P.
+                link_name(&parent, &t_name, p_name, path)?;
+            }
+            (_, Held::Typed(_), _) | (_, _, Held::Legacy(_)) => {
+                unreachable!("a typed L or a legacy T was refused above")
+            }
+        }
+        steps += 1;
+    }
     Err(Error::ConversionConflict {
         path: path.to_owned(),
     })
