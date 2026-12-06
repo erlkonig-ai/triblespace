@@ -63,6 +63,7 @@ use triblespace_core::trible::TribleSet;
 use super::{open_refreshed, open_refreshed_as};
 
 mod adopt;
+mod grant;
 use crate::maintenance::{telemetry as maintenance_telemetry, SuccinctBackend};
 pub(crate) mod v3_mappings;
 
@@ -422,13 +423,20 @@ pub enum Command {
     /// The signing key must be one of the collection descriptor's READ roots.
     /// One self-contained native proof record is stored, and repeating the
     /// exact command is idempotent.
+    ///
+    /// With a typed ML-DSA-44 key file the grant is keyed: the key must be a
+    /// root of an ML-DSA-44 binding granting READ, the recipient is a key
+    /// handle whose key blob is resident, one direct keyed grant is stored
+    /// (or this root's verified one reused), and the receipt says separately
+    /// whether the recipient is now admitted.
     GrantRead {
         /// Path to the pile file to update.
         pile: PathBuf,
         /// Collection name, or descriptor handle. Use `name:` or `blake3:`
         /// to disambiguate a name that itself looks like a handle.
         collection: String,
-        /// Recipient's Ed25519 public key (hex or z-base-32).
+        /// Recipient's Ed25519 public key (hex or z-base-32); with a typed
+        /// key file, the recipient's key handle (blake3:HEX or 64 hex).
         recipient: String,
         /// READ-root signing key. Defaults to TRIBLESPACE_KEY or self.key
         /// beside the pile.
@@ -440,13 +448,20 @@ pub enum Command {
     /// The signing key must be one of the collection descriptor's WRITE roots.
     /// One self-contained native proof record is stored, and repeating the
     /// exact command is idempotent.
+    ///
+    /// With a typed ML-DSA-44 key file the grant is keyed: the key must be a
+    /// root of an ML-DSA-44 binding granting WRITE (an OPEN binding takes no
+    /// grant), the recipient is a key handle whose key blob is resident, one
+    /// direct keyed grant is stored (or this root's verified one reused), and
+    /// the receipt says separately whether the recipient is now admitted.
     GrantWrite {
         /// Path to the pile file to update.
         pile: PathBuf,
         /// Collection name, or descriptor handle. Use `name:` or `blake3:`
         /// to disambiguate a name that itself looks like a handle.
         collection: String,
-        /// Recipient author's Ed25519 public key (hex or z-base-32).
+        /// Recipient author's Ed25519 public key (hex or z-base-32); with a
+        /// typed key file, the recipient's key handle (blake3:HEX or 64 hex).
         recipient: String,
         /// WRITE-root signing key. Defaults to TRIBLESPACE_KEY or self.key
         /// beside the pile.
@@ -1735,8 +1750,13 @@ fn run_grant(
     key: Option<PathBuf>,
     action: GrantAction,
 ) -> Result<()> {
-    let recipient = parse_recipient_key(&recipient)?;
     let key_path = triblespace_core::signing_key_file::resolve_path(key.as_deref(), &path);
+    // A typed key file selects the keyed form; anything else keeps the legacy
+    // path and its behaviour, errors included.
+    if let Ok(signer) = triblespace_core::signing_key_file::load_typed(&key_path) {
+        return grant::run(path, reference, recipient, &key_path, signer, action);
+    }
+    let recipient = parse_recipient_key(&recipient)?;
     let root = triblespace_core::signing_key_file::load_existing(&key_path).map_err(|error| {
         anyhow!(
             "load {}-root signing key {}: {error}",

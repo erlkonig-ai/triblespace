@@ -275,6 +275,142 @@ pub fn ml_dsa_44_quorum_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
         .collect()
 }
 
+/// One proof's share for `subject` from the proof's own root, as admission
+/// counts it: `None` when the proof does not name the exact resource and the
+/// subject, otherwise its decision on an ML-DSA-44-only prefix.
+fn proof_share<R: BlobStoreGet>(
+    blobs: &R,
+    proof: &KeyedCapabilityProof,
+    subject: Principal,
+    request: CapabilityRequest,
+) -> Option<Decision> {
+    if proof.resource() != request.resource() || !proof.names_delegate(subject) {
+        return None;
+    }
+    Some(proof_decision(proof.verify_prefix(
+        blobs,
+        proof.root(),
+        subject,
+        request,
+        Some(SCHEME_ML_DSA_44),
+    )))
+}
+
+/// How one key stands as a root for one action on a descriptor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RootStanding {
+    /// A root of these linked ML-DSA-44 quorum bindings whose definitions
+    /// grant the action, each given as `(threshold, distinct roots)`. Each is
+    /// an alternative; the key supplies one share toward one of them.
+    Root(Vec<(u32, usize)>),
+    /// Not a root of any linked ML-DSA-44 binding granting the action. `open`
+    /// says that an OPEN binding grants it; an OPEN binding has no roots and
+    /// gives no keyed share.
+    NotRoot { open: bool },
+    /// Evidence this store does not hold could make the key a root.
+    Undefined(Vec<AdmissionDependency>),
+}
+
+/// Whether `root` is a root of an ML-DSA-44 quorum binding that `collection`'s
+/// descriptor links and whose definition grants `action`: the bindings
+/// [`decide_write`] and [`decide_authenticated_peer`] count, read the same
+/// way. A root of a binding for another action is not a root for this one.
+/// The key's own scheme is not checked here; binding roots are ML-DSA-44 by
+/// construction, and admission checks each key it counts.
+///
+/// A reader for the grant command, not a second decision: it reads exactly
+/// the bindings `decide_action` reads, and admission stays with the `decide_*`
+/// functions.
+pub fn keyed_root_standing<R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    root: Principal,
+    action: Id,
+) -> RootStanding {
+    let Ok(blob): Result<Blob<SimpleArchive>, _> = blobs.get(collection) else {
+        return RootStanding::Undefined(vec![AdmissionDependency::Descriptor(collection)]);
+    };
+    let facts = match (blob.get_handle() == collection)
+        .then(|| TribleSet::try_from_blob(blob).ok())
+        .flatten()
+    {
+        Some(facts) => facts,
+        None => return RootStanding::NotRoot { open: false },
+    };
+    let Some(resource) = descriptor::sole_descriptor_entity(&facts) else {
+        return RootStanding::NotRoot { open: false };
+    };
+    let open = find!(definition:CapabilityHandle, pattern!(&facts, [
+        { resource @ resource_policy: _?binding },
+        { _?binding @ metadata::tag:KIND_ADMISSION_POLICY_OPEN, capability_handle:?definition },
+    ]))
+    .any(|definition| binding_invokes(blobs, definition, action) == Decision::Met);
+    let mut bindings = Vec::new();
+    let mut missing = Vec::new();
+    for (definition, threshold, roots) in quorum_alternatives(&facts, resource) {
+        let Some(roots) = roots.filter(|roots| roots.contains(&root)) else {
+            continue;
+        };
+        match binding_invokes(blobs, definition, action) {
+            Decision::Met => bindings.push((threshold, roots.len())),
+            Decision::Undefined(more) => missing.extend(more),
+            _ => {}
+        }
+    }
+    if !bindings.is_empty() {
+        RootStanding::Root(bindings)
+    } else if !missing.is_empty() {
+        RootStanding::Undefined(missing)
+    } else {
+        RootStanding::NotRoot { open }
+    }
+}
+
+/// The resident direct grant `root` already issued to `subject` for
+/// `capability` on `collection`, if there is one: a proof of exactly one edge,
+/// with this resource, this root, this capability definition and this
+/// delegate. `Met` names one that verifies as admission's per-proof check for
+/// `action` verifies it; `Undefined` one whose evidence this store does not
+/// hold (a verified one takes precedence); `Unmet` that there is none. A
+/// longer chain ending at `subject`, or a grant from another root, is not this
+/// root's direct grant and is never returned.
+///
+/// A reader for the grant command, not a second decision: each candidate is
+/// checked by the same `proof_share` `decide_action` uses, and admission stays
+/// with the `decide_*` functions.
+pub fn direct_root_grant<'p, R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    root: Principal,
+    subject: Principal,
+    capability: CapabilityHandle,
+    action: Id,
+    proofs: &'p [KeyedCapabilityProof],
+) -> (
+    QuorumOutcome<AdmissionDependency>,
+    Option<&'p KeyedCapabilityProof>,
+) {
+    let request = CapabilityRequest::new(collection.into(), action);
+    let mut pending = None;
+    for proof in proofs.iter().filter(|proof| {
+        proof.root() == root
+            && proof.resource() == request.resource()
+            && proof.direct_edge() == Some((capability, subject))
+    }) {
+        match proof_share(blobs, proof, subject, request) {
+            Some(Decision::Met) => return (Decision::Met, Some(proof)),
+            Some(undefined @ Decision::Undefined(_)) if pending.is_none() => {
+                pending = Some((undefined, proof))
+            }
+            _ => {}
+        }
+    }
+    match pending {
+        Some((outcome, proof)) => (outcome, Some(proof)),
+        None => (Decision::Unmet, None),
+    }
+}
+
 fn decide_action<R: BlobStoreGet>(
     blobs: &R,
     collection: CollectionHandle,
@@ -318,19 +454,13 @@ fn decide_action<R: BlobStoreGet>(
         let request = CapabilityRequest::new(collection.into(), action);
         for proof in proofs {
             let root = proof.root();
-            if proof.resource() != request.resource()
-                || !roots.contains(&root)
-                || !proof.names_delegate(subject)
-            {
+            if !roots.contains(&root) {
                 continue;
             }
-            match proof_decision(proof.verify_prefix(
-                blobs,
-                root,
-                subject,
-                request,
-                Some(SCHEME_ML_DSA_44),
-            )) {
+            let Some(share) = proof_share(blobs, proof, subject, request) else {
+                continue;
+            };
+            match share {
                 Decision::Met => {
                     roots.remove(&root);
                     supported += 1;

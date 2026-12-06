@@ -174,6 +174,16 @@ impl KeyedCapabilityProof {
         Inline::new(Blake3::digest(&self.0))
     }
 
+    /// The single edge of a direct root grant, as its capability definition
+    /// handle and delegate; `None` for a chain of more than one edge. Purely
+    /// structural: nothing is verified.
+    pub fn direct_edge(&self) -> Option<(CapabilityHandle, Principal)> {
+        (self.0.len() == HEADER + EDGE).then(|| {
+            let edge = &self.0[HEADER..];
+            (Inline::new(field(edge, 0)), Inline::new(field(edge, 1)))
+        })
+    }
+
     /// Direct dependencies for retaining or transferring this proof value.
     /// Its opaque resource and grammar marker are not acquired as grant operands.
     pub fn blob_references(&self) -> impl Iterator<Item = Inline<Handle<UnknownBlob>>> + '_ {
