@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use triblespace_core::id::Id;
 use triblespace_core::signing::{Signer, SCHEME_ED25519, SCHEME_ML_DSA_44};
-use triblespace_core::signing_key_file;
+use triblespace_core::signing_key_file::{self, Conversion, LegacyBackup};
 
 /// A signature scheme a typed key file can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -69,9 +69,11 @@ pub enum Command {
     },
     /// Convert an untyped Ed25519 key file to the typed format in place.
     ///
-    /// Keeps the original as PATH.legacy. Resumes from any interruption by
-    /// looking at which of PATH, PATH.legacy and PATH.typed exist. Run it only
-    /// with a build that reads typed files: older builds cannot load PATH after.
+    /// Keeps the original file as PATH.legacy and replaces PATH atomically, so
+    /// PATH holds the key throughout. Conversions in one directory run one at
+    /// a time; running it again resumes an interrupted one, and on a file that
+    /// is already typed it changes nothing and says so. Run it only with a
+    /// build that reads typed files: older builds cannot load PATH after.
     Convert {
         /// Scheme of the key being converted; only ed25519 has an untyped form.
         #[arg(long, value_enum)]
@@ -124,7 +126,6 @@ pub fn run(command: Command) -> Result<()> {
             let path = signing_key_file::resolve_path(key.as_deref(), &pile);
             let signer = signing_key_file::init(&path)?;
             println!("path: {}", path.display());
-            println!("format: untyped legacy Ed25519 (no scheme tag)");
             println!(
                 "public-key: {}",
                 hex::encode_upper(signer.verifying_key().to_bytes())
@@ -175,11 +176,29 @@ pub fn run(command: Command) -> Result<()> {
             path,
         } => {
             let conversion = signing_key_file::convert_ed25519_in_place(&path)?;
-            let signer = conversion.signer();
-            print_typed(&path, signer);
-            let mut kept = path.clone().into_os_string();
-            kept.push(signing_key_file::CONVERT_LEGACY_SUFFIX);
-            println!("kept: {}", PathBuf::from(kept).display());
+            print_typed(&path, conversion.signer());
+            let mut legacy = path.clone().into_os_string();
+            legacy.push(signing_key_file::CONVERT_LEGACY_SUFFIX);
+            let legacy = PathBuf::from(legacy);
+            match conversion {
+                Conversion::Converted(_) => {
+                    println!("conversion: converted");
+                    println!("kept: {}", legacy.display());
+                }
+                Conversion::AlreadyTyped { legacy: found, .. } => {
+                    println!("conversion: already typed, nothing changed");
+                    match found {
+                        LegacyBackup::Absent => println!("legacy: none"),
+                        LegacyBackup::MatchingLegacyKey => {
+                            println!("legacy: {} (a matching legacy key)", legacy.display())
+                        }
+                        LegacyBackup::Other => println!(
+                            "legacy: {} (not a legacy key of this identity)",
+                            legacy.display()
+                        ),
+                    }
+                }
+            }
             Ok(())
         }
     }

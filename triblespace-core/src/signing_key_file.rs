@@ -321,7 +321,8 @@ pub enum Operation {
     RemoveTemporary,
     OpenParent,
     SyncParent,
-    Remove,
+    Lock,
+    Rename,
 }
 
 impl fmt::Display for Operation {
@@ -340,7 +341,8 @@ impl fmt::Display for Operation {
             Self::RemoveTemporary => "remove temporary file for",
             Self::OpenParent => "open parent directory of",
             Self::SyncParent => "sync parent directory of",
-            Self::Remove => "remove",
+            Self::Lock => "lock the parent directory of",
+            Self::Rename => "rename into",
         };
         f.write_str(label)
     }
@@ -946,6 +948,74 @@ impl ParentDirectory {
         }
     }
 
+    /// Take an exclusive `flock` on the directory itself. It is held until
+    /// this handle is dropped and covers every conversion in the directory,
+    /// not one key file.
+    #[cfg(unix)]
+    fn lock_exclusive(&self) -> io::Result<()> {
+        loop {
+            // SAFETY: `self.file` owns a live directory descriptor.
+            if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    /// The device and inode a name refers to, without following a symlink,
+    /// or `None` when the name does not exist.
+    #[cfg(unix)]
+    fn file_identity(&self, file_name: &OsStr) -> io::Result<Option<(u64, u64)>> {
+        let file_name = unix_name(file_name)?;
+        let mut status = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `file_name` is NUL-terminated, `status` points to writable
+        // storage, and `self.file` owns a live directory descriptor.
+        let result = unsafe {
+            libc::fstatat(
+                self.file.as_raw_fd(),
+                file_name.as_ptr(),
+                status.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        // SAFETY: a successful `fstatat` initialized `status`.
+        let status = unsafe { status.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        Ok(Some((status.st_dev as u64, status.st_ino as u64)))
+    }
+
+    /// Atomically replace `to` with `from`.
+    #[cfg(unix)]
+    fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let from = unix_name(from)?;
+        let to = unix_name(to)?;
+        // SAFETY: both names are NUL-terminated and the directory descriptor
+        // stays live across the call.
+        let result = unsafe {
+            libc::renameat(
+                self.file.as_raw_fd(),
+                from.as_ptr(),
+                self.file.as_raw_fd(),
+                to.as_ptr(),
+            )
+        };
+        if result == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
     fn sync(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -1450,29 +1520,11 @@ where
     cleanup_temporary(guard, parent, path)
 }
 
-/// The three names of an in-place conversion.
-#[derive(Clone, Copy)]
-enum Role {
-    Path,
-    Legacy,
-    Typed,
-}
-
-/// What one name of an in-place conversion holds.
+/// What one name holds, read with the private-file checks.
 enum Held {
     Absent,
     Legacy(SigningKey),
     Typed(Signer),
-}
-
-impl Held {
-    fn handle(&self) -> Option<[u8; HANDLE_LEN]> {
-        match self {
-            Self::Absent => None,
-            Self::Legacy(key) => Some(signer_handle(&Signer::Ed25519(key.clone()))),
-            Self::Typed(signer) => Some(signer_handle(signer)),
-        }
-    }
 }
 
 fn classify(parent: &ParentDirectory, name: &OsStr, path: &Path) -> Result<Held, Error> {
@@ -1484,21 +1536,48 @@ fn classify(parent: &ParentDirectory, name: &OsStr, path: &Path) -> Result<Held,
     }
 }
 
+/// The bytes of a private key file, after the file checks of the loaders.
+fn read_private_bytes(mut file: File, path: &Path) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let length = check_private_file(&file, path)?;
+    if length > MAX_KEY_FILE_LEN {
+        return Err(Error::InvalidTypedFormat {
+            path: path.to_owned(),
+        });
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(length as usize));
+    file.read_to_end(&mut bytes)
+        .map_err(|source| Error::io(Operation::Read, path, source))?;
+    Ok(bytes)
+}
+
 /// Convert an Ed25519 key file that stays in use to the typed encoding, in
 /// place, keeping its key material and so its identity.
 ///
 /// With P = `path`, L = P + [`CONVERT_LEGACY_SUFFIX`] and
-/// T = P + [`CONVERT_TYPED_SUFFIX`], the steps are: write T (installed like
-/// [`init_typed`]); link P to L; unlink P; link T to P; unlink T. Every link is
-/// no-replace and the parent is synced after each step. At every point each
-/// present name holds the same identity, in one encoding or the other, so an
-/// interrupted conversion is resumed by calling this again: the next step is
-/// read from which names exist. L is left in place as a byte-identical backup.
+/// T = P + [`CONVERT_TYPED_SUFFIX`]: link P to L (no replace) and sync, write
+/// T like [`init_typed`], then atomically rename T over P and sync. P holds the
+/// key at every point, so an ordinary [`init`] or [`init_typed`] racing a
+/// conversion loads it and never installs another identity. L is P's original
+/// file, the same inode, and is left in place. Nothing is ever unlinked.
 ///
-/// Any name that holds another identity, or a typed key of another scheme,
-/// stops the conversion with [`Error::ConversionConflict`] and nothing is
-/// changed. After the conversion an old binary can no longer load P, so
-/// convert only once the new build is installed.
+/// Conversions are serialized by an exclusive `flock` on the parent
+/// directory, which covers every conversion in that directory. Under it every
+/// name is read before the first change: L must be absent or P's own file, T
+/// absent or exactly the canonical typed file of P's key (with the private
+/// file checks), and T may exist only beside L. Anything else is
+/// [`Error::ConversionConflict`] and nothing is changed. A missing P is a
+/// not-found error, whatever else exists. Calling this again resumes an
+/// interrupted conversion.
+///
+/// A P that already holds a typed Ed25519 key is a no-op,
+/// [`Conversion::AlreadyTyped`], which reports what L holds. Every success
+/// syncs the parent before it returns, so a retry after a rename whose sync
+/// was lost still makes it durable. The rename replaces P only after P and L
+/// are seen to be one file; a process that replaces P by other means in
+/// between, outside these locks and links, is not covered.
+///
+/// After the conversion an old binary can no longer load P, so convert only
+/// once the new build is installed. Unix only.
 pub fn convert_ed25519_in_place(path: &Path) -> Result<Conversion, Error> {
     match convert_with_hook(path, |_| ControlFlow::Continue(()))? {
         Some(conversion) => Ok(conversion),
@@ -1552,10 +1631,22 @@ pub enum LegacyBackup {
     Other,
 }
 
-/// At most this many steps make one conversion; more means the names keep
-/// changing under it.
-const CONVERT_MAX_ROUNDS: usize = 16;
+#[cfg(not(unix))]
+fn convert_with_hook<F>(path: &Path, _hook: F) -> Result<Option<Conversion>, Error>
+where
+    F: FnMut(Step) -> ControlFlow<()>,
+{
+    Err(Error::io(
+        Operation::Lock,
+        path,
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "in-place key conversion is implemented for Unix only",
+        ),
+    ))
+}
 
+#[cfg(unix)]
 fn convert_with_hook<F>(path: &Path, mut hook: F) -> Result<Option<Conversion>, Error>
 where
     F: FnMut(Step) -> ControlFlow<()>,
@@ -1568,127 +1659,129 @@ where
     t_name.push(CONVERT_TYPED_SUFFIX);
     let l_path = parent_path.join(&l_name);
     let t_path = parent_path.join(&t_name);
+    let conflict = |path: &Path| Error::ConversionConflict {
+        path: path.to_owned(),
+    };
+    let identity = |name: &OsStr, path: &Path| {
+        parent
+            .file_identity(name)
+            .map_err(|source| Error::io(Operation::Inspect, path, source))
+    };
+    let sync_before_success = |hook: &mut F| {
+        if hook(Step::Syncing).is_break() {
+            return Err(Error::io(
+                Operation::SyncParent,
+                path,
+                io::Error::other("injected parent sync failure"),
+            ));
+        }
+        parent
+            .sync()
+            .map_err(|source| Error::io(Operation::SyncParent, path, source))
+    };
 
-    let mut steps = 0;
-    for _ in 0..CONVERT_MAX_ROUNDS {
-        let p = classify(&parent, p_name, path)?;
-        let l = classify(&parent, &l_name, &l_path)?;
-        let t = classify(&parent, &t_name, &t_path)?;
+    // One conversion per directory at a time; held until `parent` drops.
+    parent
+        .lock_exclusive()
+        .map_err(|source| Error::io(Operation::Lock, path, source))?;
 
-        // Every present name must hold one identity, and the typed ones must
-        // be Ed25519. L is the legacy backup and must never be typed.
-        let mut identity = None;
-        for (held, name_path, role) in [
-            (&p, path, Role::Path),
-            (&l, l_path.as_path(), Role::Legacy),
-            (&t, t_path.as_path(), Role::Typed),
-        ] {
-            let conflict = || Error::ConversionConflict {
-                path: name_path.to_owned(),
+    // Read every name before the first change.
+    let key = match classify(&parent, p_name, path)? {
+        Held::Absent => {
+            return Err(Error::io(
+                Operation::Inspect,
+                path,
+                io::Error::from(io::ErrorKind::NotFound),
+            ));
+        }
+        Held::Typed(signer) => {
+            if signer.scheme() != SCHEME_ED25519 {
+                return Err(conflict(path));
+            }
+            if identity(&t_name, &t_path)?.is_some() {
+                return Err(conflict(&t_path));
+            }
+            let legacy = match classify(&parent, &l_name, &l_path) {
+                Ok(Held::Absent) => LegacyBackup::Absent,
+                Ok(Held::Legacy(key))
+                    if signer_handle(&Signer::Ed25519(key.clone())) == signer_handle(&signer) =>
+                {
+                    LegacyBackup::MatchingLegacyKey
+                }
+                Ok(_) => LegacyBackup::Other,
+                Err(error @ Error::Io { .. }) => return Err(error),
+                Err(_) => LegacyBackup::Other,
             };
-            match (held, role) {
-                (Held::Typed(_), Role::Legacy) | (Held::Legacy(_), Role::Typed) => {
-                    return Err(conflict());
-                }
-                (Held::Typed(signer), _) if signer.scheme() != SCHEME_ED25519 => {
-                    return Err(conflict());
-                }
-                _ => {}
-            }
-            if let Some(handle) = held.handle() {
-                match identity {
-                    None => identity = Some(handle),
-                    Some(known) if known == handle => {}
-                    Some(_) => return Err(conflict()),
-                }
-            }
+            sync_before_success(&mut hook)?;
+            return Ok(Some(Conversion::AlreadyTyped { signer, legacy }));
         }
+        Held::Legacy(key) => key,
+    };
+    let secret = Zeroizing::new(key.to_bytes());
+    let staged = encode_secret(&SCHEME_ED25519.raw(), &secret, &t_path)?;
+    drop(secret);
+    let check_staged = || -> Result<(), Error> {
+        let bytes = parent.load_with(&t_name, &t_path, read_private_bytes)?;
+        if bytes.as_slice() != staged.as_slice() {
+            return Err(conflict(&t_path));
+        }
+        Ok(())
+    };
 
-        let source = match (&p, &l) {
-            (Held::Legacy(key), _) | (_, Held::Legacy(key)) => Some(key.clone()),
-            _ => None,
-        };
-        match (p, &l, &t) {
-            (Held::Typed(signer), _, Held::Absent) => {
-                return Ok(Some(Conversion::Converted(signer)))
-            }
-            (Held::Absent, Held::Absent, Held::Absent) => {
-                return Err(Error::io(
-                    Operation::Inspect,
-                    path,
-                    io::Error::from(io::ErrorKind::NotFound),
-                ));
-            }
-            (Held::Typed(_), _, Held::Typed(_)) => {
-                // Step 5: P holds the typed key; drop the temporary name.
-                remove_name(&parent, &t_name, &t_path)?;
-            }
-            (_, _, Held::Absent) => {
-                // Step 1: write T with the typed encoding of the legacy key.
-                let key = source.expect("a legacy name exists when T is absent and P is not typed");
-                let secret = Zeroizing::new(key.to_bytes());
-                let encoded = encode_secret(&SCHEME_ED25519.raw(), &secret, &t_path)?;
-                drop(secret);
-                write_new_file(&t_path, &parent, &t_name, &encoded, |_| {})?;
-            }
-            (Held::Legacy(_), Held::Absent, Held::Typed(_)) => {
-                // Step 2: keep the legacy bytes under L.
-                link_name(&parent, p_name, &l_name, &l_path)?;
-            }
-            (Held::Legacy(_), Held::Legacy(_), Held::Typed(_)) => {
-                // Step 3: L holds the same inode; P may go.
-                remove_name(&parent, p_name, path)?;
-            }
-            (Held::Absent, _, Held::Typed(_)) => {
-                // Step 4: the typed key takes P.
-                link_name(&parent, &t_name, p_name, path)?;
-            }
-            (_, Held::Typed(_), _) | (_, _, Held::Legacy(_)) => {
-                unreachable!("a typed L or a legacy T was refused above")
-            }
+    let original = identity(p_name, path)?.ok_or_else(|| conflict(path))?;
+    let backed_up = match identity(&l_name, &l_path)? {
+        None => false,
+        Some(found) if found == original => true,
+        Some(_) => return Err(conflict(&l_path)),
+    };
+    let t_present = identity(&t_name, &t_path)?.is_some();
+    if t_present {
+        if !backed_up {
+            return Err(conflict(&t_path));
         }
-        steps += 1;
-        if hook(if steps == 1 {
-            Step::BackedUp
-        } else {
-            Step::Staged
-        })
-        .is_break()
-        {
+        check_staged()?;
+    }
+
+    if !backed_up {
+        match parent.install(p_name, &l_name) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(conflict(&l_path));
+            }
+            Err(source) => return Err(Error::io(Operation::Install, &l_path, source)),
+        }
+        parent
+            .sync()
+            .map_err(|source| Error::io(Operation::SyncParent, &l_path, source))?;
+        if hook(Step::BackedUp).is_break() {
             return Ok(None);
         }
     }
-    Err(Error::ConversionConflict {
-        path: path.to_owned(),
-    })
-}
+    if !t_present {
+        write_new_file(&t_path, &parent, &t_name, &staged, |_| {})?;
+        check_staged()?;
+        if hook(Step::Staged).is_break() {
+            return Ok(None);
+        }
+    }
 
-fn link_name(
-    parent: &ParentDirectory,
-    from: &OsStr,
-    to: &OsStr,
-    to_path: &Path,
-) -> Result<(), Error> {
-    match parent.install(from, to) {
-        Ok(()) => {}
-        // Another name appeared meanwhile; the next round reads it.
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(source) => return Err(Error::io(Operation::Install, to_path, source)),
+    // Replace P only while P and L are still one file.
+    if identity(p_name, path)? != Some(original) {
+        return Err(conflict(path));
+    }
+    if identity(&l_name, &l_path)? != Some(original) {
+        return Err(conflict(&l_path));
     }
     parent
-        .sync()
-        .map_err(|source| Error::io(Operation::SyncParent, to_path, source))
-}
+        .rename(&t_name, p_name)
+        .map_err(|source| Error::io(Operation::Rename, path, source))?;
+    sync_before_success(&mut hook)?;
 
-fn remove_name(parent: &ParentDirectory, name: &OsStr, path: &Path) -> Result<(), Error> {
-    match parent.remove(name) {
-        Ok(()) => {}
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(Error::io(Operation::Remove, path, source)),
+    let signer = parent.load_with(p_name, path, decode_typed)?;
+    if signer_handle(&signer) != signer_handle(&Signer::Ed25519(key)) {
+        return Err(conflict(path));
     }
-    parent
-        .sync()
-        .map_err(|source| Error::io(Operation::SyncParent, path, source))
+    Ok(Some(Conversion::Converted(signer)))
 }
 
 #[cfg(test)]

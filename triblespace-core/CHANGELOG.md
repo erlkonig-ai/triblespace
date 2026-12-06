@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file names, checks the handle, and keeps the private-file checks; it
   reports an untyped 64-hex file as `LegacyUntyped` and never guesses its
   scheme. `init_typed` has the durability of `init`, and
-  `convert_ed25519_in_place` converts a kept Ed25519 key, resuming from any
-  interrupted step. `load_existing`, `init` and their callers are unchanged.
+  `convert_ed25519_in_place` converts a kept Ed25519 key on Unix: it keeps the
+  original file as PATH.legacy, replaces PATH atomically so PATH holds the key
+  throughout, serializes conversions with a lock on the parent directory,
+  resumes an interrupted conversion, refuses states it cannot have left, and
+  reports an already typed key as a no-op. `load_existing`, `init` and their
+  callers are unchanged.
 
 - Frozen coverage indexes expose exact accepted keyed COMMITs and only the
   missing operands their admission decisions require. Pending proof counts
