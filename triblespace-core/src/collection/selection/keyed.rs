@@ -73,11 +73,11 @@ attributes! {
 /// definitions, which admission reads. Refused unless `key` is a valid
 /// ML-DSA-44 key, because no other scheme may be a successor root.
 pub fn keyed_config_descriptor(key: &Blob<SigningPublicKey>) -> Result<Fragment, BindingError> {
-    // Red stub: no bindings yet.
-    let _ = (key, read_definition, write_definition);
+    let read = quorum_binding(read_definition(), [key.clone()], 1)?;
+    let write = quorum_binding(write_definition(), [key.clone()], 1)?;
     Ok(descriptor::named_with_policies::<SimpleArchive>(
         CONFIG_COLLECTION_NAME,
-        Fragment::default(),
+        read + write,
     ))
 }
 
@@ -129,9 +129,19 @@ pub fn keyed_sync_addresses<P>(facts: &P, endpoint: Principal) -> BTreeSet<Socke
 where
     P: TriblePattern + Sync,
 {
-    // Red stub.
-    let _ = (facts, endpoint);
-    BTreeSet::new()
+    let order = ObservationOrder::new(facts, metadata::supersedes.id());
+    find!(
+        (state: Id, address: SocketAddr),
+        and!(
+            pattern!(facts, [{ ?state @
+                sync_endpoint_key: endpoint,
+                sync_address: ?address,
+            }]),
+            maximal(state, &order),
+        )
+    )
+    .map(|(_, address)| address)
+    .collect()
 }
 
 /// Select or unselect `collection` in the keyed `config`, superseding every
@@ -148,10 +158,25 @@ pub fn write_keyed_sync_selection(
     collection: CollectionHandle,
     selected: bool,
 ) -> Result<(), KeyedSelectionWriteError> {
-    // Red stub: writes nothing.
-    let _ = (pile, config, signer, collection, selected);
-    let _ = read_config;
-    Ok(())
+    let facts = read_config(pile, config)?;
+    let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+    let heads: BTreeSet<Id> = find!(
+        state: Id,
+        and!(
+            pattern!(&facts, [{ ?state @ sync_collection: collection }]),
+            maximal(state, &order),
+        )
+    )
+    .collect();
+
+    let state = entity! { &genid() @
+        sync_collection: collection,
+        sync_selected: selected,
+        metadata::supersedes*: heads,
+    };
+    pile.commit_keyed(config, signer, state)
+        .map(|_| ())
+        .map_err(KeyedSelectionWriteError::Commit)
 }
 
 /// Record in the keyed `config` that `endpoint` is bound to `addresses`,
@@ -167,11 +192,25 @@ pub fn write_keyed_sync_addresses(
     endpoint: Principal,
     addresses: impl IntoIterator<Item = SocketAddr>,
 ) -> Result<(), KeyedSelectionWriteError> {
-    // Red stub: writes nothing.
-    let _ = (pile, config, signer, endpoint);
-    let _ = addresses.into_iter().count();
-    let _ = read_config;
-    Ok(())
+    let facts = read_config(pile, config)?;
+    let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+    let heads: BTreeSet<Id> = find!(
+        state: Id,
+        and!(
+            pattern!(&facts, [{ ?state @ sync_endpoint_key: endpoint }]),
+            maximal(state, &order),
+        )
+    )
+    .collect();
+
+    let state = entity! { &genid() @
+        sync_endpoint_key: endpoint,
+        sync_address*: addresses,
+        metadata::supersedes*: heads,
+    };
+    pile.commit_keyed(config, signer, state)
+        .map(|_| ())
+        .map_err(KeyedSelectionWriteError::Commit)
 }
 
 /// The admitted facts of `config` in one fresh snapshot of `pile`.
