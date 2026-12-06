@@ -7,13 +7,19 @@
 //! directory with throwaway keys; the subprocess has the colony's ambient
 //! environment stripped.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::blob::Blob;
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::capability::policy::AdmissionPolicy;
-use triblespace_core::capability::{capability_action, CapabilityResource, QuorumOutcome};
+use triblespace_core::capability::{
+    capability_action, capability_delegate_action, CapabilityHandle, CapabilityResource,
+    QuorumOutcome,
+};
 use triblespace_core::collection::successor::{
     decide_authenticated_peer, decide_keyed_writer, quorum_binding,
 };
@@ -23,8 +29,10 @@ use triblespace_core::collection::{
 use triblespace_core::macros::entity;
 use triblespace_core::repo::pile::Pile;
 use triblespace_core::repo::{BlobStorePut, SnapshotSource};
-use triblespace_core::signing::{Signer, SigningPublicKey, SCHEME_ED25519, SCHEME_ML_DSA_44};
-use triblespace_core::signing_key_file::init_typed;
+use triblespace_core::signing::{
+    Signer, SigningPublicKey, SigningSignature, SCHEME_ED25519, SCHEME_ML_DSA_44,
+};
+use triblespace_core::signing_key_file::{init_typed, load_typed};
 use triblespace_core::trible::Fragment;
 
 fn trible() -> Command {
@@ -302,4 +310,255 @@ fn a_recipient_whose_key_blob_is_not_resident_is_refused() {
     let output = fixture.grant("grant-write", &fixture.root_keys[0]);
     assert_refused(&fixture, &output, "not resident");
     assert_eq!(fixture.len(), before);
+}
+
+fn proof_hex(proof: &KeyedCapabilityProof) -> String {
+    hex::encode(proof.id().raw)
+}
+
+impl Fixture {
+    fn root(&self, index: usize) -> Signer {
+        load_typed(&self.root_keys[index]).unwrap()
+    }
+
+    /// The handle of the WRITE definition the binding and the command use.
+    fn write_capability(&self) -> CapabilityHandle {
+        let mut pile = Pile::open(&self.path).unwrap();
+        let handle = pile
+            .put::<SimpleArchive, _>(write_definition().facts().clone())
+            .unwrap();
+        pile.close().unwrap();
+        handle
+    }
+
+    /// Sign `root`'s direct WRITE grant to the recipient without storing it.
+    fn sign_direct(&self, root: &Signer) -> (KeyedCapabilityProof, Blob<SigningSignature>) {
+        KeyedCapabilityProof::new(
+            CapabilityResource::from(self.target),
+            root,
+            self.write_capability(),
+            self.recipient.public_key().get_handle(),
+        )
+        .unwrap()
+    }
+
+    /// Store a proof with its detached signature, as a writer does.
+    fn store_with_signature(
+        &self,
+        proof: &KeyedCapabilityProof,
+        signature: Blob<SigningSignature>,
+    ) {
+        let mut pile = Pile::open(&self.path).unwrap();
+        pile.put::<SigningSignature, _>(signature).unwrap();
+        pile.insert_keyed_proof(proof).unwrap();
+        pile.close().unwrap();
+    }
+
+    /// Deliver the proof's frame without its detached signature, as sync can
+    /// deliver a record before a blob it names. The frame is the exact bytes
+    /// `insert_keyed_proof` appends to a second scratch pile that holds the
+    /// signature, appended to this pile's file: piles merge by concatenation.
+    fn deliver_without_signature(
+        &self,
+        root: &Signer,
+        proof: &KeyedCapabilityProof,
+        signature: Blob<SigningSignature>,
+    ) {
+        let side = self
+            .dir
+            .path()
+            .join(format!("side-{}.pile", proof_hex(proof)));
+        std::fs::File::create(&side).unwrap();
+        let mut pile = Pile::open(&side).unwrap();
+        pile.put::<SigningPublicKey, _>(root.public_key()).unwrap();
+        pile.put::<SigningPublicKey, _>(self.recipient.public_key())
+            .unwrap();
+        pile.put::<SigningSignature, _>(signature).unwrap();
+        pile.close().unwrap();
+        let start = std::fs::metadata(&side).unwrap().len() as usize;
+        let mut pile = Pile::open(&side).unwrap();
+        pile.insert_keyed_proof(proof).unwrap();
+        pile.close().unwrap();
+        let bytes = std::fs::read(&side).unwrap();
+        assert!(bytes.len() > start, "the side pile gained the proof frame");
+        let mut target = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .unwrap();
+        target.write_all(&bytes[start..]).unwrap();
+        target.sync_all().unwrap();
+    }
+
+    fn resident_proofs(&self) -> Vec<KeyedCapabilityProof> {
+        let mut pile = Pile::open(&self.path).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let proofs = snapshot
+            .keyed_proofs(CapabilityResource::from(self.target))
+            .unwrap();
+        drop(snapshot);
+        pile.close().unwrap();
+        proofs
+    }
+}
+
+#[test]
+fn a_rerun_whose_grant_lacks_its_signature_signs_nothing_then_reuses_it() {
+    let fixture = Fixture::new(|roots| write_binding(&roots[..1], 1), true);
+    let root = fixture.root(0);
+    let (proof, signature) = fixture.sign_direct(&root);
+    let signature_hex = hex::encode(signature.get_handle().raw);
+    fixture.deliver_without_signature(&root, &proof, signature.clone());
+    assert_eq!(fixture.proofs(), 1, "the exact proof is resident");
+    assert_eq!(fixture.decisions(), (false, false), "and cannot be decided");
+
+    let before = fixture.len();
+    let pending = fixture.grant("grant-write", &fixture.root_keys[0]);
+    let pending_text = text(&pending);
+    assert!(!pending.status.success(), "{pending_text}");
+    assert!(
+        pending_text.contains(&format!("proof blake3:{}", proof_hex(&proof))),
+        "the refusal names the resident proof: {pending_text}"
+    );
+    assert!(
+        pending_text.contains(&format!("signature blake3:{signature_hex}")),
+        "the refusal names the missing signature: {pending_text}"
+    );
+    assert!(
+        pending_text.contains("Nothing was signed"),
+        "{pending_text}"
+    );
+    assert_eq!(fixture.proofs(), 1, "no second proof: {pending_text}");
+    assert_eq!(fixture.len(), before, "nothing appended: {pending_text}");
+
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    pile.close().unwrap();
+    let before = fixture.len();
+    let restored = fixture.grant("grant-write", &fixture.root_keys[0]);
+    let restored_text = text(&restored);
+    assert!(restored.status.success(), "{restored_text}");
+    assert!(
+        restored_text.contains(&format!("proof:      blake3:{} (reused", proof_hex(&proof))),
+        "the same proof is reused: {restored_text}"
+    );
+    assert!(
+        restored_text.contains("recipient admitted for WRITE: yes"),
+        "{restored_text}"
+    );
+    assert_eq!(fixture.proofs(), 1, "{restored_text}");
+    assert_eq!(fixture.len(), before, "nothing appended: {restored_text}");
+}
+
+#[test]
+fn a_verified_equivalent_grant_wins_over_a_pending_one_visited_first() {
+    let fixture = Fixture::new(|roots| write_binding(&roots[..1], 1), true);
+    let root = fixture.root(0);
+    // Hedged signing gives two different proofs of the same grant. Proofs
+    // are visited in content-ID order: the pending one gets the lower ID.
+    let mut signed = [fixture.sign_direct(&root), fixture.sign_direct(&root)];
+    signed.sort_by_key(|(proof, _)| proof.id().raw);
+    let [(pending, pending_signature), (verified, verified_signature)] = signed;
+    assert_ne!(pending.id(), verified.id());
+    fixture.deliver_without_signature(&root, &pending, pending_signature);
+    fixture.store_with_signature(&verified, verified_signature);
+    let resident = fixture.resident_proofs();
+    assert_eq!(
+        resident.iter().map(|proof| proof.id()).collect::<Vec<_>>(),
+        vec![pending.id(), verified.id()],
+        "the pending proof is visited first"
+    );
+
+    let before = fixture.len();
+    let output = fixture.grant("grant-write", &fixture.root_keys[0]);
+    let output_text = text(&output);
+    assert!(output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains(&format!(
+            "proof:      blake3:{} (reused",
+            proof_hex(&verified)
+        )),
+        "the verified proof is reused: {output_text}"
+    );
+    assert!(
+        output_text.contains("recipient admitted for WRITE: yes"),
+        "{output_text}"
+    );
+    assert_eq!(fixture.proofs(), 2, "{output_text}");
+    assert_eq!(fixture.len(), before, "nothing appended: {output_text}");
+}
+
+#[test]
+fn a_same_root_chain_ending_at_the_recipient_is_not_the_roots_direct_grant() {
+    let fixture = Fixture::new(|roots| write_binding(&roots[..1], 1), true);
+    let root = fixture.root(0);
+    let capability = fixture.write_capability();
+    let middle = init_typed(&fixture.dir.path().join("middle.key"), SCHEME_ML_DSA_44).unwrap();
+    let resource = CapabilityResource::from(fixture.target);
+    let recipient = fixture.recipient.public_key().get_handle();
+
+    // root -> middle -> recipient on this collection. The first edge may
+    // invoke and delegate WRITE; the last is the plain WRITE definition the
+    // command signs, so only the edge count tells the chain from a direct grant.
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    pile.put::<SigningPublicKey, _>(middle.public_key())
+        .unwrap();
+    let delegating = pile
+        .put::<SimpleArchive, _>(
+            entity! { capability_action: ACTION_WRITE, capability_delegate_action: ACTION_WRITE }
+                .facts()
+                .clone(),
+        )
+        .unwrap();
+    let (first, first_signature) = KeyedCapabilityProof::new(
+        resource,
+        &root,
+        delegating,
+        middle.public_key().get_handle(),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(first_signature).unwrap();
+    let snapshot = pile.snapshot().unwrap();
+    let (chain, chain_signature) = first
+        .delegate(&snapshot, &middle, capability, recipient)
+        .unwrap();
+    drop(snapshot);
+    pile.put::<SigningSignature, _>(chain_signature).unwrap();
+    pile.insert_keyed_proof(&chain).unwrap();
+    pile.close().unwrap();
+
+    assert_eq!(chain.root(), root.public_key().get_handle());
+    assert_eq!(chain.resource(), resource);
+    assert_eq!(chain.subject(), recipient);
+    // Counted from the bytes, not with direct_edge, which the command uses.
+    assert_eq!(
+        chain.as_bytes().len() - first.as_bytes().len(),
+        first.as_bytes().len() - 96,
+        "two edges of equal length after a 96-byte header"
+    );
+    assert_eq!(
+        fixture.decisions(),
+        (true, false),
+        "the chain is valid and admits the recipient"
+    );
+
+    let output = fixture.grant("grant-write", &fixture.root_keys[0]);
+    let output_text = text(&output);
+    assert!(output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("(stored)"),
+        "the chain is not reused as the root's direct grant: {output_text}"
+    );
+    assert!(
+        !output_text.contains(&proof_hex(&chain)),
+        "the receipt does not name the chain: {output_text}"
+    );
+    let resident = fixture.resident_proofs();
+    assert_eq!(resident.len(), 2, "{output_text}");
+    assert!(
+        resident
+            .iter()
+            .any(|proof| proof.direct_edge() == Some((capability, recipient))
+                && proof.root() == root.public_key().get_handle()),
+        "a direct grant from this root is stored: {output_text}"
+    );
 }
