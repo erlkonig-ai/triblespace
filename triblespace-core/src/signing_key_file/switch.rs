@@ -47,7 +47,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -57,8 +57,8 @@ use ed25519_dalek::SigningKey;
 use zeroize::Zeroizing;
 
 use super::{
-    parse_typed, read_private_bytes, signer_handle, write_new_file, Error, ParentDirectory,
-    ENCODED_SEED_LEN,
+    check_private_file, parse_typed, read_private_bytes, signer_handle, write_new_file, Error,
+    Operation, ParentDirectory, ENCODED_SEED_LEN,
 };
 use crate::signing::SCHEME_ML_DSA_44;
 
@@ -98,7 +98,8 @@ pub enum SwitchError {
     JournalUnknown { reason: String },
     /// The journal holds no intent yet.
     NoIntent,
-    /// The three names are not in a state of the table.
+    /// The three names are not in a state of the table, or not as the
+    /// previous step of the same walk left them.
     Unrecognised(Observation),
     /// The journal holds `forward-only`: a rollback is refused.
     ForwardOnly,
@@ -114,10 +115,14 @@ pub enum SwitchError {
     /// A name for a record is empty, too long or has other characters than
     /// `A-Z a-z 0-9 . _ - @`.
     InvalidToken { token: String },
+    /// A link or unlink of a key name failed.
+    Step {
+        operation: &'static str,
+        name: &'static str,
+        source: io::Error,
+    },
     /// The system clock is before 1970.
     Clock,
-    /// Not built yet.
-    Unimplemented,
 }
 
 impl fmt::Display for SwitchError {
@@ -143,7 +148,7 @@ impl fmt::Display for SwitchError {
             Self::NoIntent => write!(f, "the cutover journal holds no intent yet"),
             Self::Unrecognised(observation) => write!(
                 f,
-                "the key names are in no state of the switch ({observation}); nothing was changed"
+                "the key names are in no state of the switch, or not as the last step left them ({observation}); nothing was changed"
             ),
             Self::ForwardOnly => write!(
                 f,
@@ -161,8 +166,12 @@ impl fmt::Display for SwitchError {
                 write!(f, "failed to {operation} the cutover journal: {source}")
             }
             Self::InvalidToken { token } => write!(f, "invalid name for a record: {token:?}"),
+            Self::Step {
+                operation,
+                name,
+                source,
+            } => write!(f, "failed to {operation} {name}: {source}"),
             Self::Clock => write!(f, "the system clock is before 1970"),
-            Self::Unimplemented => write!(f, "not implemented"),
         }
     }
 }
@@ -171,7 +180,7 @@ impl std::error::Error for SwitchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Key(error) => Some(error),
-            Self::Journal { source, .. } => Some(source),
+            Self::Journal { source, .. } | Self::Step { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -218,14 +227,82 @@ pub struct Manifest {
 impl Manifest {
     /// Read a manifest file and select `host`'s row.
     pub fn load(path: &Path, host: &str) -> Result<Self, SwitchError> {
-        let _ = (path, host, MAX_MANIFEST_LEN);
-        Err(SwitchError::Unimplemented)
+        let failed = |error: io::Error| SwitchError::Manifest {
+            reason: format!("failed to read {}: {error}", path.display()),
+        };
+        let file = File::open(path).map_err(failed)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_MANIFEST_LEN + 1)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        Self::parse(&bytes, host)
     }
 
     /// Parse manifest bytes and select `host`'s row.
     pub fn parse(bytes: &[u8], host: &str) -> Result<Self, SwitchError> {
-        let _ = (bytes, host);
-        Err(SwitchError::Unimplemented)
+        let refuse = |reason: &str| SwitchError::Manifest {
+            reason: reason.to_owned(),
+        };
+        if bytes.len() as u64 > MAX_MANIFEST_LEN {
+            return Err(refuse("longer than 1 MiB"));
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| refuse("not UTF-8"))?;
+        let Some(body) = text.strip_suffix('\n') else {
+            return Err(refuse("the last line does not end in a newline"));
+        };
+        let mut lines = body.split('\n');
+        if lines.next() != Some(MANIFEST_VERSION_LINE) {
+            return Err(refuse(&format!(
+                "the first line is not exactly {MANIFEST_VERSION_LINE}"
+            )));
+        }
+        let mut coordinator = None;
+        let mut row = None;
+        for line in lines {
+            let fields: Vec<&str> = line.split(' ').collect();
+            match fields.as_slice() {
+                ["coordinator", name] => {
+                    if !is_token(name) {
+                        return Err(refuse("a coordinator name with other characters"));
+                    }
+                    if coordinator.replace(name.to_string()).is_some() {
+                        return Err(refuse("more than one coordinator line"));
+                    }
+                }
+                ["coordinator", ..] => {
+                    return Err(refuse("a coordinator line that does not parse"));
+                }
+                ["host", name, "dir", dir, "old-ed25519", old, "new-handle", new] => {
+                    if !is_token(name) {
+                        return Err(refuse("a host name with other characters"));
+                    }
+                    let dir = Path::new(dir);
+                    if !dir.is_absolute() {
+                        return Err(refuse("a host directory that is not absolute"));
+                    }
+                    let old = decode_hex32(old)
+                        .ok_or_else(|| refuse("an old-ed25519 that is not 64 hex digits"))?;
+                    let new = decode_hex32(new)
+                        .ok_or_else(|| refuse("a new-handle that is not 64 hex digits"))?;
+                    if *name == host && row.replace((dir.to_owned(), old, new)).is_some() {
+                        return Err(refuse("more than one row for this host"));
+                    }
+                }
+                ["host", ..] => return Err(refuse("a host line that does not parse")),
+                _ => {}
+            }
+        }
+        let coordinator = coordinator.ok_or_else(|| refuse("no coordinator line"))?;
+        let (dir, old_public, new_handle) =
+            row.ok_or_else(|| refuse(&format!("no row for host {host:?}")))?;
+        Ok(Self {
+            digest: *blake3::hash(bytes).as_bytes(),
+            coordinator,
+            host: host.to_owned(),
+            dir,
+            old_public,
+            new_handle,
+        })
     }
 
     /// M: the BLAKE3 digest of the whole manifest.
@@ -340,7 +417,258 @@ impl State {
 impl Observation {
     /// The table state these names are in, if any.
     pub fn state(&self) -> Option<State> {
-        None
+        use Class::{Absent, New, Old};
+        match (&self.key, &self.retired, &self.next) {
+            (Old(_), Absent, New(_)) => Some(State::One),
+            (Old(key), Old(retired), New(_)) if key == retired => Some(State::Two),
+            (Absent, Old(_), New(_)) => Some(State::Three),
+            (New(key), Old(_), New(next)) if key == next => Some(State::Four),
+            (New(_), Old(_), Absent) => Some(State::Five),
+            _ => None,
+        }
+    }
+
+    fn class(&self, name: Name) -> &Class {
+        match name {
+            Name::Key => &self.key,
+            Name::Retired => &self.retired,
+            Name::Next => &self.next,
+        }
+    }
+
+    fn class_mut(&mut self, name: Name) -> &mut Class {
+        match name {
+            Name::Key => &mut self.key,
+            Name::Retired => &mut self.retired,
+            Name::Next => &mut self.next,
+        }
+    }
+}
+
+impl Class {
+    fn inode(&self) -> Option<Inode> {
+        match self {
+            Self::Old(inode) | Self::New(inode) => Some(*inode),
+            Self::Absent | Self::Other(_) => None,
+        }
+    }
+}
+
+/// One of K, E and N.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Name {
+    Key,
+    Retired,
+    Next,
+}
+
+impl Name {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => KEY_NAME,
+            Self::Retired => RETIRED_NAME,
+            Self::Next => NEXT_NAME,
+        }
+    }
+}
+
+/// The file the names of the table may be. Reads the inode from the opened
+/// file, then its bytes with the key loaders' private-file checks.
+fn decode_key(file: File, path: &Path) -> Result<(Inode, Zeroizing<Vec<u8>>), Error> {
+    let metadata = file
+        .metadata()
+        .map_err(|source| Error::io(Operation::Inspect, path, source))?;
+    let inode = Inode {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    };
+    Ok((inode, read_private_bytes(file, path)?))
+}
+
+/// Class one name by what it holds, against the manifest.
+fn class_of(parent: &ParentDirectory, dir: &Path, name: Name, manifest: &Manifest) -> Class {
+    let path = dir.join(name.as_str());
+    let (inode, bytes) = match parent.load_with(OsStr::new(name.as_str()), &path, decode_key) {
+        Ok(found) => found,
+        Err(error) if error.is_not_found() => return Class::Absent,
+        Err(error) => return Class::Other(error.to_string()),
+    };
+    match parse_typed(&bytes, &path) {
+        Ok(signer) => {
+            if signer.scheme() == SCHEME_ML_DSA_44 && signer_handle(&signer) == manifest.new_handle
+            {
+                Class::New(inode)
+            } else {
+                Class::Other("a typed key that is not the manifest's new key".to_owned())
+            }
+        }
+        Err(Error::LegacyUntyped { .. }) => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            if bytes.len() != ENCODED_SEED_LEN
+                || hex::decode_to_slice(&bytes[..], &mut seed[..]).is_err()
+            {
+                return Class::Other("not a key file".to_owned());
+            }
+            let key = SigningKey::from_bytes(&seed);
+            if key.verifying_key().to_bytes() == manifest.old_public {
+                Class::Old(inode)
+            } else {
+                Class::Other("an Ed25519 key that is not the manifest's old key".to_owned())
+            }
+        }
+        Err(_) => Class::Other("not a key file".to_owned()),
+    }
+}
+
+fn observe(parent: &ParentDirectory, dir: &Path, manifest: &Manifest) -> Observation {
+    Observation {
+        key: class_of(parent, dir, Name::Key, manifest),
+        retired: class_of(parent, dir, Name::Retired, manifest),
+        next: class_of(parent, dir, Name::Next, manifest),
+    }
+}
+
+/// One step of the table.
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    /// A no-replace link of `from`'s file to the absent `to`.
+    Link { from: Name, to: Name },
+    /// An unlink of `name`, whose file `alias` also names.
+    Unlink { name: Name, alias: Name },
+}
+
+/// The step from `state` in `direction`, and the state it leads to.
+fn step(state: State, direction: Direction) -> Option<(Action, State)> {
+    use Action::{Link, Unlink};
+    use Name::{Key, Next, Retired};
+    match (direction, state) {
+        (Direction::Forward, State::One) => Some((
+            Link {
+                from: Key,
+                to: Retired,
+            },
+            State::Two,
+        )),
+        (Direction::Forward, State::Two) => Some((
+            Unlink {
+                name: Key,
+                alias: Retired,
+            },
+            State::Three,
+        )),
+        (Direction::Forward, State::Three) => Some((
+            Link {
+                from: Next,
+                to: Key,
+            },
+            State::Four,
+        )),
+        (Direction::Forward, State::Four) => Some((
+            Unlink {
+                name: Next,
+                alias: Key,
+            },
+            State::Five,
+        )),
+        (Direction::Forward, State::Five) => None,
+        (Direction::Rollback, State::Five) => Some((
+            Link {
+                from: Key,
+                to: Next,
+            },
+            State::Four,
+        )),
+        (Direction::Rollback, State::Four) => Some((
+            Unlink {
+                name: Key,
+                alias: Next,
+            },
+            State::Three,
+        )),
+        (Direction::Rollback, State::Three) => Some((
+            Link {
+                from: Retired,
+                to: Key,
+            },
+            State::Two,
+        )),
+        (Direction::Rollback, State::Two) => Some((
+            Unlink {
+                name: Retired,
+                alias: Key,
+            },
+            State::One,
+        )),
+        (Direction::Rollback, State::One) => None,
+    }
+}
+
+impl Action {
+    /// What the names hold after this step, from what they held before.
+    fn predict(self, before: &Observation) -> Observation {
+        let mut after = before.clone();
+        match self {
+            Self::Link { from, to } => *after.class_mut(to) = before.class(from).clone(),
+            Self::Unlink { name, .. } => *after.class_mut(name) = Class::Absent,
+        }
+        after
+    }
+
+    /// Take the step, after checking right before it that every name it
+    /// relies on still is the inode `observed` classed.
+    fn take(self, parent: &ParentDirectory, observed: &Observation) -> Result<(), SwitchError> {
+        let identity = |name: Name| -> Result<Option<Inode>, SwitchError> {
+            parent
+                .file_identity(OsStr::new(name.as_str()))
+                .map(|found| found.map(|(dev, ino)| Inode { dev, ino }))
+                .map_err(|source| SwitchError::Step {
+                    operation: "inspect",
+                    name: name.as_str(),
+                    source,
+                })
+        };
+        let expect = |name: Name, inode: Option<Inode>| -> Result<(), SwitchError> {
+            if inode.is_none() || identity(name)? != inode {
+                return Err(SwitchError::Changed {
+                    name: name.as_str(),
+                });
+            }
+            Ok(())
+        };
+        match self {
+            Self::Link { from, to } => {
+                expect(from, observed.class(from).inode())?;
+                if identity(to)?.is_some() {
+                    return Err(SwitchError::Changed { name: to.as_str() });
+                }
+                match parent.install(OsStr::new(from.as_str()), OsStr::new(to.as_str())) {
+                    Ok(()) => Ok(()),
+                    Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                        Err(SwitchError::Changed { name: to.as_str() })
+                    }
+                    Err(source) => Err(SwitchError::Step {
+                        operation: "link",
+                        name: to.as_str(),
+                        source,
+                    }),
+                }
+            }
+            Self::Unlink { name, alias } => {
+                let inode = observed.class(name).inode();
+                if observed.class(alias).inode() != inode {
+                    return Err(SwitchError::Unrecognised(observed.clone()));
+                }
+                expect(name, inode)?;
+                expect(alias, inode)?;
+                parent
+                    .remove(OsStr::new(name.as_str()))
+                    .map_err(|source| SwitchError::Step {
+                        operation: "unlink",
+                        name: name.as_str(),
+                        source,
+                    })
+            }
+        }
     }
 }
 
@@ -434,21 +762,282 @@ pub(crate) enum Point {
     Stepped { from: State, to: State },
 }
 
+impl fmt::Display for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Init => f.write_str("init v1"),
+            Self::IntentForward => f.write_str("intent forward"),
+            Self::IntentRollback { authorised_by } => {
+                write!(f, "intent rollback {authorised_by}")
+            }
+            Self::Step { from, to } => write!(f, "step {} {}", from.number(), to.number()),
+            Self::ForwardOnly => f.write_str("forward-only"),
+        }
+    }
+}
+
+/// A name for a record or a manifest row: 1 to 128 of `A-Z a-z 0-9 . _ - @`.
+fn is_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-@".contains(&byte))
+}
+
+fn decode_hex32(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    (text.len() == 64 && hex::decode_to_slice(text, &mut out).is_ok()).then_some(out)
+}
+
+/// The journal file: the key loaders' private-file checks, mode exactly
+/// 0600, at most [`MAX_JOURNAL_LEN`] bytes.
+fn decode_journal(file: File, path: &Path) -> Result<(Inode, Vec<u8>), Error> {
+    let length = check_private_file(&file, path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|source| Error::io(Operation::Inspect, path, source))?;
+    let mode = metadata.mode() & 0o777;
+    if mode != 0o600 {
+        return Err(Error::InsecurePermissions {
+            path: path.to_owned(),
+            mode,
+        });
+    }
+    if length > MAX_JOURNAL_LEN {
+        return Err(Error::InvalidFormat {
+            path: path.to_owned(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(MAX_JOURNAL_LEN + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::io(Operation::Read, path, source))?;
+    if bytes.len() as u64 > MAX_JOURNAL_LEN {
+        return Err(Error::InvalidFormat {
+            path: path.to_owned(),
+        });
+    }
+    let inode = Inode {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    };
+    Ok((inode, bytes))
+}
+
+/// Parse journal bytes strictly; any failure is the reason it reads unknown.
+fn parse_journal(bytes: &[u8], manifest: &Manifest) -> Result<Journal, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
+    if text.is_empty() {
+        return Err("empty".to_owned());
+    }
+    let Some(body) = text.strip_suffix('\n') else {
+        return Err("a partial last line".to_owned());
+    };
+    let digest = hex::encode_upper(manifest.digest);
+    let mut records = Vec::new();
+    for (index, line) in body.split('\n').enumerate() {
+        let number = index + 1;
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [time, m, coordinator, record @ ..] = fields.as_slice() else {
+            return Err(format!("line {number} does not parse"));
+        };
+        if time.is_empty() || !time.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!("line {number} does not parse"));
+        }
+        if *m != digest {
+            return Err(format!("line {number} is a record under another manifest"));
+        }
+        if *coordinator != manifest.coordinator {
+            return Err(format!("line {number} names another coordinator"));
+        }
+        let record = match record {
+            ["init", "v1"] => Record::Init,
+            ["intent", "forward"] => Record::IntentForward,
+            ["intent", "rollback", who] if is_token(who) => Record::IntentRollback {
+                authorised_by: (*who).to_owned(),
+            },
+            ["step", from, to] => {
+                let state = |text: &str| -> Option<State> {
+                    let [digit] = text.as_bytes() else {
+                        return None;
+                    };
+                    State::from_number(digit.wrapping_sub(b'0'))
+                };
+                match (state(from), state(to)) {
+                    (Some(from), Some(to)) if from.number().abs_diff(to.number()) == 1 => {
+                        Record::Step { from, to }
+                    }
+                    _ => return Err(format!("line {number} does not parse")),
+                }
+            }
+            ["forward-only"] => Record::ForwardOnly,
+            _ => return Err(format!("line {number} does not parse")),
+        };
+        match (&record, records.is_empty()) {
+            (Record::Init, true) => {}
+            (Record::Init, false) => return Err(format!("line {number} is a second init")),
+            (_, true) => return Err("the first record is not init".to_owned()),
+            (Record::IntentRollback { .. }, false) if records.contains(&Record::ForwardOnly) => {
+                return Err(format!("line {number} is a rollback after forward-only"));
+            }
+            _ => {}
+        }
+        records.push(record);
+    }
+    Ok(Journal { records })
+}
+
+/// The journal as read, and the inode it was read from.
+struct JournalRead {
+    reading: JournalReading,
+    inode: Option<Inode>,
+}
+
+impl JournalRead {
+    /// The journal, if it reads as known.
+    fn known(self) -> Result<(Journal, Inode), SwitchError> {
+        match (self.reading, self.inode) {
+            (JournalReading::Known(journal), Some(inode)) => Ok((journal, inode)),
+            (JournalReading::Absent, _) => Err(SwitchError::NoJournal),
+            (JournalReading::Unknown { reason }, _) => Err(SwitchError::JournalUnknown { reason }),
+            (JournalReading::Known(_), None) => unreachable!("a known journal has an inode"),
+        }
+    }
+}
+
+fn read_journal(parent: &ParentDirectory, dir: &Path, manifest: &Manifest) -> JournalRead {
+    let path = dir.join(JOURNAL_NAME);
+    match parent.load_with(OsStr::new(JOURNAL_NAME), &path, decode_journal) {
+        Err(error) if error.is_not_found() => JournalRead {
+            reading: JournalReading::Absent,
+            inode: None,
+        },
+        Err(error) => JournalRead {
+            reading: JournalReading::Unknown {
+                reason: error.to_string(),
+            },
+            inode: None,
+        },
+        Ok((inode, bytes)) => match parse_journal(&bytes, manifest) {
+            Ok(journal) => JournalRead {
+                reading: JournalReading::Known(journal),
+                inode: Some(inode),
+            },
+            Err(reason) => JournalRead {
+                reading: JournalReading::Unknown { reason },
+                inode: None,
+            },
+        },
+    }
+}
+
+fn record_line(manifest: &Manifest, record: &Record) -> Result<String, SwitchError> {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| SwitchError::Clock)?
+        .as_secs();
+    Ok(format!(
+        "{time} {} {} {record}\n",
+        hex::encode_upper(manifest.digest),
+        manifest.coordinator
+    ))
+}
+
+/// Append one record to the journal read at `inode` and sync it.
+fn append<F>(
+    parent: &ParentDirectory,
+    manifest: &Manifest,
+    inode: Inode,
+    record: &Record,
+    hook: &mut F,
+) -> Result<(), SwitchError>
+where
+    F: FnMut(Point) -> ControlFlow<()>,
+{
+    let failed = |operation| move |source| SwitchError::Journal { operation, source };
+    let line = record_line(manifest, record)?;
+    let mut file = parent
+        .open_append(OsStr::new(JOURNAL_NAME))
+        .map_err(failed("open"))?;
+    let metadata = file.metadata().map_err(failed("inspect"))?;
+    if (Inode {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    }) != inode
+    {
+        return Err(SwitchError::Changed { name: JOURNAL_NAME });
+    }
+    file.write_all(line.as_bytes())
+        .map_err(failed("append to"))?;
+    if hook(Point::JournalSync).is_break() {
+        return Err(SwitchError::Journal {
+            operation: "sync",
+            source: io::Error::other("injected sync failure"),
+        });
+    }
+    file.sync_all().map_err(failed("sync"))
+}
+
+/// Open `dir` and take its exclusive lock, after checking it is the
+/// manifest's. The lock is held until the returned handle is dropped.
+fn lock(dir: &Path, manifest: &Manifest) -> Result<ParentDirectory, SwitchError> {
+    if dir != manifest.dir {
+        return Err(SwitchError::DirectoryMismatch {
+            given: dir.to_owned(),
+            manifest: manifest.dir.clone(),
+        });
+    }
+    let key_path = dir.join(KEY_NAME);
+    let parent = ParentDirectory::open(dir, &key_path)?;
+    parent
+        .lock_exclusive()
+        .map_err(|source| Error::io(Operation::Lock, &key_path, source))?;
+    Ok(parent)
+}
+
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
 
 /// Read the journal and class the names, under the lock, changing nothing.
 pub fn status(dir: &Path, manifest: &Manifest) -> Result<Status, SwitchError> {
-    let _ = (dir, manifest);
-    Err(SwitchError::Unimplemented)
+    let parent = lock(dir, manifest)?;
+    let journal = read_journal(&parent, dir, manifest).reading;
+    let observation = observe(&parent, dir, manifest);
+    Ok(Status {
+        journal,
+        observation,
+    })
 }
 
 /// Create the journal with its `init` record. The files must be at state 1
 /// and no journal may exist.
 pub fn init(dir: &Path, manifest: &Manifest) -> Result<(), SwitchError> {
-    let _ = (dir, manifest);
-    Err(SwitchError::Unimplemented)
+    let parent = lock(dir, manifest)?;
+    match read_journal(&parent, dir, manifest).reading {
+        JournalReading::Absent => {}
+        JournalReading::Unknown { reason } => return Err(SwitchError::JournalUnknown { reason }),
+        JournalReading::Known(_) => return Err(SwitchError::JournalExists),
+    }
+    let observation = observe(&parent, dir, manifest);
+    if observation.state() != Some(State::One) {
+        return Err(SwitchError::Unrecognised(observation));
+    }
+    let line = record_line(manifest, &Record::Init)?;
+    let path = dir.join(JOURNAL_NAME);
+    write_new_file(
+        &path,
+        &parent,
+        OsStr::new(JOURNAL_NAME),
+        line.as_bytes(),
+        |_| {},
+    )?;
+    // A journal another process created in between is left as it is.
+    match parent.load_with(OsStr::new(JOURNAL_NAME), &path, decode_journal) {
+        Ok((_, bytes)) if bytes == line.as_bytes() => Ok(()),
+        _ => Err(SwitchError::JournalExists),
+    }
 }
 
 /// Append an intent. The journal must be known and the files in a state of
@@ -461,13 +1050,34 @@ pub(crate) fn intend_with_hook<F>(
     dir: &Path,
     manifest: &Manifest,
     intent: &Intent,
-    hook: F,
+    mut hook: F,
 ) -> Result<(), SwitchError>
 where
     F: FnMut(Point) -> ControlFlow<()>,
 {
-    let _ = (dir, manifest, intent, hook);
-    Err(SwitchError::Unimplemented)
+    let parent = lock(dir, manifest)?;
+    let (journal, inode) = read_journal(&parent, dir, manifest).known()?;
+    let record = match intent {
+        Intent::Forward => Record::IntentForward,
+        Intent::Rollback { authorised_by } => {
+            if !is_token(authorised_by) {
+                return Err(SwitchError::InvalidToken {
+                    token: authorised_by.clone(),
+                });
+            }
+            if journal.forward_only() {
+                return Err(SwitchError::ForwardOnly);
+            }
+            Record::IntentRollback {
+                authorised_by: authorised_by.clone(),
+            }
+        }
+    };
+    let observation = observe(&parent, dir, manifest);
+    if observation.state().is_none() {
+        return Err(SwitchError::Unrecognised(observation));
+    }
+    append(&parent, manifest, inode, &record, &mut hook)
 }
 
 /// Walk to the state the journal's last intent asks for: 5 forward, 1 back.
@@ -480,44 +1090,76 @@ pub fn run(dir: &Path, manifest: &Manifest) -> Result<State, SwitchError> {
 }
 
 /// [`run`], with a hook; `Ok(None)` when the hook stopped the walk.
+///
+/// Before every step the journal is read again and the names classed again.
+/// Within one walk the names must also be exactly as the previous step left
+/// them, inode for inode.
 pub(crate) fn run_with_hook<F>(
     dir: &Path,
     manifest: &Manifest,
-    hook: F,
+    mut hook: F,
 ) -> Result<Option<State>, SwitchError>
 where
     F: FnMut(Point) -> ControlFlow<()>,
 {
-    let _ = (dir, manifest, hook);
-    Err(SwitchError::Unimplemented)
+    let parent = lock(dir, manifest)?;
+    let mut expected: Option<Observation> = None;
+    loop {
+        let (journal, inode) = read_journal(&parent, dir, manifest).known()?;
+        let direction = journal.direction().ok_or(SwitchError::NoIntent)?;
+        if direction == Direction::Rollback && journal.forward_only() {
+            return Err(SwitchError::ForwardOnly);
+        }
+        let observation = observe(&parent, dir, manifest);
+        if expected
+            .as_ref()
+            .is_some_and(|expected| *expected != observation)
+        {
+            return Err(SwitchError::Unrecognised(observation));
+        }
+        let Some(state) = observation.state() else {
+            return Err(SwitchError::Unrecognised(observation));
+        };
+        let Some((action, to)) = step(state, direction) else {
+            return Ok(Some(state));
+        };
+        append(
+            &parent,
+            manifest,
+            inode,
+            &Record::Step { from: state, to },
+            &mut hook,
+        )?;
+        if hook(Point::Recorded { from: state, to }).is_break() {
+            return Ok(None);
+        }
+        action.take(&parent, &observation)?;
+        parent
+            .sync()
+            .map_err(|source| Error::io(Operation::SyncParent, &dir.join(KEY_NAME), source))?;
+        if hook(Point::Stepped { from: state, to }).is_break() {
+            return Ok(None);
+        }
+        expected = Some(action.predict(&observation));
+    }
 }
 
 /// Append the decision D (`forward-only`). Needs a forward intent and the
 /// files at state 5. Returns `false` when the journal already held it.
 pub fn decide_forward_only(dir: &Path, manifest: &Manifest) -> Result<bool, SwitchError> {
-    let _ = (dir, manifest);
-    Err(SwitchError::Unimplemented)
-}
-
-// Items the implementation uses; referenced so the stub builds cleanly.
-#[allow(dead_code)]
-fn unused() {
-    let _ = (
-        parse_typed as fn(&[u8], &Path) -> Result<crate::signing::Signer, Error>,
-        read_private_bytes as fn(File, &Path) -> Result<Zeroizing<Vec<u8>>, Error>,
-        signer_handle as fn(&crate::signing::Signer) -> [u8; 32],
-        ENCODED_SEED_LEN,
-        SCHEME_ML_DSA_44,
-        MAX_JOURNAL_LEN,
-        MAX_TOKEN_LEN,
-        State::from_number,
-    );
-    let _ = |_: &ParentDirectory, _: &SigningKey| ();
-    let _ = SystemTime::now().duration_since(UNIX_EPOCH);
-    let _ = |file: &File| file.metadata().map(|m| m.ino());
-    let _ = |out: &mut Vec<u8>| out.write_all(b"");
-    let _ = OsStr::new("");
-    let _ = write_new_file::<fn(&OsStr)>;
+    let parent = lock(dir, manifest)?;
+    let (journal, inode) = read_journal(&parent, dir, manifest).known()?;
+    if journal.forward_only() {
+        return Ok(false);
+    }
+    let observation = observe(&parent, dir, manifest);
+    if journal.direction() != Some(Direction::Forward) || observation.state() != Some(State::Five) {
+        return Err(SwitchError::NotSwitched(observation));
+    }
+    append(&parent, manifest, inode, &Record::ForwardOnly, &mut |_| {
+        ControlFlow::Continue(())
+    })?;
+    Ok(true)
 }
 
 #[cfg(test)]

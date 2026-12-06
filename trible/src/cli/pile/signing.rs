@@ -271,8 +271,61 @@ pub fn run(command: Command) -> Result<()> {
 
 #[cfg(unix)]
 fn run_switch(dir: &Path, manifest: &Path, host: &str, action: SwitchAction) -> Result<()> {
-    let _ = (dir, manifest, host, action);
-    bail!("not implemented")
+    use signing_key_file::switch::{self, Intent, JournalReading};
+
+    let manifest = switch::Manifest::load(manifest, host)?;
+    match action {
+        SwitchAction::Status => {
+            let status = switch::status(dir, &manifest)?;
+            println!("manifest: {}", hex::encode_upper(manifest.digest()));
+            match &status.journal {
+                JournalReading::Absent => println!("journal: absent"),
+                JournalReading::Unknown { reason } => println!("journal: unknown ({reason})"),
+                JournalReading::Known(journal) => {
+                    println!("journal: known, {} records", journal.records.len());
+                    let intent = match journal.direction() {
+                        Some(switch::Direction::Forward) => "forward",
+                        Some(switch::Direction::Rollback) => "rollback",
+                        None => "none",
+                    };
+                    println!("intent: {intent}");
+                    let decided = if journal.forward_only() { "yes" } else { "no" };
+                    println!("forward-only: {decided}");
+                }
+            }
+            match status.observation.state() {
+                Some(state) => println!("state: {}", state.number()),
+                None => println!("state: none"),
+            }
+            println!("{}: {}", switch::KEY_NAME, status.observation.key);
+            println!("{}: {}", switch::RETIRED_NAME, status.observation.retired);
+            println!("{}: {}", switch::NEXT_NAME, status.observation.next);
+        }
+        SwitchAction::Init => {
+            switch::init(dir, &manifest)?;
+            println!("journal: created at state 1");
+        }
+        SwitchAction::Intent { direction } => {
+            let intent = match direction {
+                IntentDirection::Forward => Intent::Forward,
+                IntentDirection::Rollback { authorised_by } => Intent::Rollback { authorised_by },
+            };
+            switch::intend(dir, &manifest, &intent)?;
+            println!("intent: recorded");
+        }
+        SwitchAction::Run => {
+            let state = switch::run(dir, &manifest)?;
+            println!("state: {}", state.number());
+        }
+        SwitchAction::ForwardOnly => {
+            if switch::decide_forward_only(dir, &manifest)? {
+                println!("forward-only: recorded");
+            } else {
+                println!("forward-only: already recorded");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Load a signing key from an explicit path, the TRIBLES_SIGNING_KEY env var,

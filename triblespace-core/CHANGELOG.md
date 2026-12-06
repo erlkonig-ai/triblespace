@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `signing_key_file::switch` (Unix) rehearses the cutover's key switch in one
+  directory: the retired Ed25519 key moves from `self.key` to
+  `self.ed25519.key` and the prepared ML-DSA-44 key from `self.key.next` to
+  `self.key`, through the five states of the design's table, by no-replace
+  links and unlinks of names whose inode another name, classed as the same
+  key, still holds. Names are classed by the key they hold against a frozen
+  manifest (a rehearsal format, refused unless its first line is
+  `triblespace-key-cutover-manifest-v1`). The direction comes only from the
+  last intent in the `self.key.cutover` journal, created like a key file and
+  synced before every step; every record carries the manifest digest, and a
+  journal that is unreadable, partial, foreign or malformed reads as unknown
+  and blocks every action. After `forward-only` a rollback intent is refused.
+  Every action holds the directory lock key conversions take.
+
 - `signing_key_file` reads and writes a typed key file (format v1): one
   canonical line naming the scheme, the 32-byte secret and the BLAKE3 handle
   of the key's `SigningPublicKey` blob. `load_typed` returns only the scheme

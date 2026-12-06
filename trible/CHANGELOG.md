@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+- `pile signing-key switch --dir DIR --manifest FILE --host NAME` with
+  `status`, `init`, `intent forward`, `intent rollback --authorised-by WHO`,
+  `run` and `forward-only` drives Core's key switch rehearsal (Unix only).
+  Every argument is explicit; there is no default directory or manifest.
+  `status` prints the journal reading, the last intent, whether
+  `forward-only` is recorded, the state and what each name holds, and
+  changes nothing.
+
 - `pile signing-key init --scheme ed25519|ml-dsa-44` writes a typed key
   file and prints its scheme and handle. Without `--scheme`, init still
   writes an untyped Ed25519 key and prints the same two lines as before.
