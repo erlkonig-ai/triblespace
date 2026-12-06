@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Frozen coverage indexes expose exact accepted keyed COMMITs and only the
+  missing operands their admission decisions require. Pending proof counts
+  stay separate from legacy backlog; detached arrivals and evidence loss
+  update newer snapshots without changing older observations.
+
+- `PileFileSnapshot::keyed_commit_collections` lists the distinct collection
+  handles in resident keyed COMMIT frames from the frozen native index. It
+  does not admit claims or broaden legacy `CollectionRead` record selectors.
+
 - The MAP record is renamed ATTACH, matching `attach`, `ensure_attached` and
   `maintain_attached`. `CollectionMap` is `CollectionAttach`,
   `CollectionRecord::Map` is `CollectionRecord::Attach`, `EncodedMap` is

@@ -36,7 +36,6 @@ use crate::id_hex;
 use crate::inline::encodings::hash::Handle;
 #[cfg(test)]
 use crate::inline::encodings::hash::{Blake3, Hash};
-#[cfg(test)]
 use crate::inline::Inline;
 use crate::metadata::MetaDescribe;
 use crate::repo::{BlobStorePut, SnapshotSource};
@@ -281,30 +280,28 @@ impl PreparedCollectionCommit {
     where
         S: BlobStorePut + CollectionStore,
     {
+        let (data, metadata) = self
+            .store_dependencies(store)
+            .map_err(CollectionCommitError::DependencyPut)?;
+        let commit = CollectionCommit::sign(signing_key, collection.handle(), data, metadata);
+        Ok(StagedCollectionCommit { store, commit })
+    }
+
+    pub(crate) fn store_dependencies<S: BlobStorePut>(
+        self,
+        store: &mut S,
+    ) -> Result<(CollectionData, Inline<Handle<SimpleArchive>>), S::PutError> {
         let Self {
             embedded,
             data,
             metadata,
         } = self;
         for blob in embedded {
-            store
-                .put::<UnknownBlob, _>(blob)
-                .map_err(CollectionCommitError::DependencyPut)?;
+            store.put::<UnknownBlob, _>(blob)?;
         }
-        let data_handle = store
-            .put::<SimpleArchive, _>(data)
-            .map_err(CollectionCommitError::DependencyPut)?;
-        let metadata_handle = store
-            .put::<SimpleArchive, _>(metadata)
-            .map_err(CollectionCommitError::DependencyPut)?;
-
-        let commit = CollectionCommit::sign(
-            signing_key,
-            collection.handle(),
-            Handle::<SimpleArchive>::to_hash(data_handle),
-            metadata_handle,
-        );
-        Ok(StagedCollectionCommit { store, commit })
+        let data_handle = store.put::<SimpleArchive, _>(data)?;
+        let metadata_handle = store.put::<SimpleArchive, _>(metadata)?;
+        Ok((Handle::<SimpleArchive>::to_hash(data_handle), metadata_handle))
     }
 }
 

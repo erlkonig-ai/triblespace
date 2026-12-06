@@ -81,6 +81,8 @@ pub mod selection;
 pub mod simplearchive_union;
 /// Native grow-only storage for collection-calculus records.
 pub mod store;
+/// Offline WRITE admission for successor descriptors with typed ML-DSA-44 roots.
+pub mod successor;
 /// Canonical raw `SuccinctArchiveBlob` set-union collection kind.
 pub mod succinctarchive_union;
 /// Logical values reconstructed from typed physical covers.

@@ -1,0 +1,611 @@
+use super::*;
+use crate::capability::capability_delegate_action;
+use crate::collection::CollectionStoreExt;
+use crate::collection::{
+    empty_metadata_handle,
+    policy::{read_definition, write_definition},
+    ACTION_READ,
+};
+use crate::repo::memoryrepo::MemoryRepo;
+use crate::repo::{BlobStorePut, SnapshotSource};
+use crate::signing::Signer;
+
+fn pq(seed: u8) -> Signer {
+    Signer::ml_dsa_44_from_seed(&[seed; 32]).unwrap()
+}
+fn ed(seed: u8) -> Signer {
+    Signer::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+}
+
+fn register(store: &mut MemoryRepo, name: &str, bindings: Fragment) -> CollectionHandle {
+    let descriptor = descriptor::named_with_policies::<SimpleArchive>(name, bindings);
+    store
+        .register_collection::<SimpleArchive>(descriptor)
+        .unwrap()
+        .handle()
+}
+fn commit(store: &mut MemoryRepo, author: &Signer, c: CollectionHandle) -> KeyedCommit {
+    let (record, key, sig) =
+        KeyedCommit::sign(author, c, Inline::new([42; 32]), empty_metadata_handle()).unwrap();
+    store.put::<SigningPublicKey, _>(key).unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    record
+}
+fn proof(
+    store: &mut MemoryRepo,
+    c: CollectionHandle,
+    root: &Signer,
+    leaf: &Signer,
+    def: CapabilityHandle,
+) -> KeyedCapabilityProof {
+    let (p, s) =
+        KeyedCapabilityProof::new(c.into(), root, def, leaf.public_key().get_handle()).unwrap();
+    store.put::<SigningPublicKey, _>(root.public_key()).unwrap();
+    store.put::<SigningPublicKey, _>(leaf.public_key()).unwrap();
+    store.put::<SigningSignature, _>(s).unwrap();
+    p
+}
+fn decide(
+    store: &mut MemoryRepo,
+    c: CollectionHandle,
+    record: &KeyedCommit,
+    proofs: &[KeyedCapabilityProof],
+) -> Decision {
+    decide_write(&store.snapshot().unwrap(), c, record, proofs)
+}
+
+#[test]
+fn independent_roots_count_once_only_on_the_signed_collection_and_action() {
+    let (a, b, leaf) = (pq(1), pq(2), pq(3));
+    let mut store = MemoryRepo::default();
+    let binding = quorum_binding(
+        write_definition(),
+        [a.public_key(), b.public_key(), a.public_key()],
+        2,
+    )
+    .unwrap();
+    let c = register(&mut store, "successor", binding.clone());
+    let other = register(&mut store, "other", binding);
+    let record = commit(&mut store, &leaf, c);
+    let first = proof(&mut store, c, &a, &leaf, super::super::write_capability());
+    let second = proof(&mut store, c, &b, &leaf, super::super::write_capability());
+    let foreign = proof(
+        &mut store,
+        other,
+        &b,
+        &leaf,
+        super::super::write_capability(),
+    );
+    let read = store
+        .put::<SimpleArchive, _>(read_definition().facts().clone())
+        .unwrap();
+    let wrong_action = proof(&mut store, c, &b, &leaf, read);
+    assert_eq!(
+        decide(
+            &mut store,
+            c,
+            &record,
+            &[first.clone(), first.clone(), foreign, wrong_action]
+        ),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide(&mut store, other, &record, &[first.clone(), second.clone()]),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide(&mut store, c, &record, &[first, second]),
+        Decision::Met
+    );
+    let as_root = commit(&mut store, &a, c);
+    assert_eq!(decide(&mut store, c, &as_root, &[]), Decision::Unmet);
+    let support = proof(&mut store, c, &b, &a, super::super::write_capability());
+    assert_eq!(decide(&mut store, c, &as_root, &[support]), Decision::Met);
+    assert!(quorum_binding(write_definition(), [a.public_key(), a.public_key()], 2).is_err());
+}
+
+#[test]
+fn alternatives_and_read_only_bindings_cannot_lend_each_other_root_shares() {
+    let (a, b, c, d, leaf) = (pq(1), pq(2), pq(3), pq(4), pq(5));
+    let mut store = MemoryRepo::default();
+    let first = quorum_binding(write_definition(), [a.public_key(), b.public_key()], 2).unwrap();
+    let second = quorum_binding(write_definition(), [c.public_key(), d.public_key()], 2).unwrap();
+    let read = quorum_binding(read_definition(), [leaf.public_key()], 1).unwrap();
+    let collection = register(&mut store, "two alternatives", first + second + read);
+    let record = commit(&mut store, &leaf, collection);
+    let pa = proof(
+        &mut store,
+        collection,
+        &a,
+        &leaf,
+        super::super::write_capability(),
+    );
+    let pc = proof(
+        &mut store,
+        collection,
+        &c,
+        &leaf,
+        super::super::write_capability(),
+    );
+    assert_eq!(
+        decide(&mut store, collection, &record, &[pa.clone(), pc]),
+        Decision::Unmet
+    );
+    let pb = proof(
+        &mut store,
+        collection,
+        &b,
+        &leaf,
+        super::super::write_capability(),
+    );
+    assert_eq!(
+        decide(&mut store, collection, &record, &[pa, pb]),
+        Decision::Met
+    );
+}
+
+#[test]
+fn every_counted_prefix_and_the_actual_commit_require_ml_dsa_44() {
+    let (root, middle, old, leaf) = (pq(1), pq(2), ed(3), pq(4));
+    let mut store = MemoryRepo::default();
+    let old_key = old.public_key().get_handle();
+    assert!(quorum_binding(write_definition(), [old.public_key()], 1).is_err());
+    // Transport may supply arbitrary facts, including an Ed root bearing a PQ tag.
+    let write = super::super::write_capability();
+    let malformed = entity! { capability_handle:write, metadata::tag:KIND_ML_DSA_44_QUORUM,
+    admission_key_root:old_key, admission_invoke_threshold:1_u32 };
+    let good = quorum_binding(write_definition(), [root.public_key()], 1).unwrap();
+    let c = register(&mut store, "only PQ", malformed + good);
+    let record = commit(&mut store, &leaf, c);
+    let old_root = proof(&mut store, c, &old, &leaf, write);
+    old_root
+        .verify_commit_write_share(&store.snapshot().unwrap(), old_key, &record)
+        .unwrap();
+    assert_eq!(
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            c,
+            record.public_key(),
+            ACTION_WRITE,
+            std::slice::from_ref(&old_root)
+        ),
+        Decision::Unmet
+    );
+    assert_eq!(decide(&mut store, c, &record, &[old_root]), Decision::Unmet);
+    let onward = store
+        .put::<SimpleArchive, _>(
+            entity! {capability_delegate_action:ACTION_WRITE}
+                .facts()
+                .clone(),
+        )
+        .unwrap();
+    for (intermediate, expected) in [(&old, Decision::Unmet), (&middle, Decision::Met)] {
+        let parent = proof(&mut store, c, &root, intermediate, onward);
+        let (chain, sig) = parent
+            .delegate(
+                &store.snapshot().unwrap(),
+                intermediate,
+                write,
+                leaf.public_key().get_handle(),
+            )
+            .unwrap();
+        store.put::<SigningSignature, _>(sig).unwrap();
+        chain
+            .verify_commit_write_share(
+                &store.snapshot().unwrap(),
+                root.public_key().get_handle(),
+                &record,
+            )
+            .unwrap();
+        assert_eq!(
+            decide_authenticated_peer(
+                &store.snapshot().unwrap(),
+                c,
+                record.public_key(),
+                ACTION_WRITE,
+                std::slice::from_ref(&chain)
+            ),
+            expected
+        );
+        assert_eq!(decide(&mut store, c, &record, &[chain]), expected);
+    }
+    let old_author = commit(&mut store, &old, c);
+    assert_eq!(decide(&mut store, c, &old_author, &[]), Decision::Unmet);
+    assert_eq!(
+        decide_authenticated_peer(&store.snapshot().unwrap(), c, old_key, ACTION_WRITE, &[]),
+        Decision::Unmet
+    );
+}
+
+#[test]
+fn an_authenticated_peer_needs_its_own_collection_action_and_quorum() {
+    let (a, b, writer, peer) = (pq(1), pq(2), pq(3), pq(4));
+    let (handle, key) = (peer.public_key().get_handle(), peer.public_key());
+    // Establish possession of this key offline. Actual /38 TLS authentication
+    // belongs to the transport, which supplies the same handle to this API.
+    let transcript = b"scratch application proof of possession";
+    let signed = peer.sign(transcript).unwrap();
+    crate::signing::verify(
+        &PublicKey::try_from_blob(key.clone()).unwrap(),
+        transcript,
+        &signed.bytes,
+    )
+    .unwrap();
+    let mut store = MemoryRepo::default();
+    store.put::<SigningPublicKey, _>(key).unwrap();
+    let bindings = quorum_binding(read_definition(), [a.public_key(), b.public_key()], 2).unwrap()
+        + quorum_binding(write_definition(), [writer.public_key()], 1).unwrap();
+    let c = register(&mut store, "read here", bindings.clone());
+    let other = register(&mut store, "not here", bindings);
+    let check = |store: &mut MemoryRepo, collection, action, forest: &[KeyedCapabilityProof]| {
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            collection,
+            handle,
+            action,
+            forest,
+        )
+    };
+    assert_eq!(check(&mut store, c, ACTION_READ, &[]), Decision::Unmet);
+    let read = crate::collection::read_capability();
+    let pa = proof(&mut store, c, &a, &peer, read);
+    let pb = proof(&mut store, c, &b, &peer, read);
+    assert_eq!(
+        check(&mut store, c, ACTION_READ, std::slice::from_ref(&pa)),
+        Decision::Unmet
+    );
+    let read_forest = [pa, pb];
+    assert_eq!(
+        check(&mut store, c, ACTION_READ, &read_forest),
+        Decision::Met
+    );
+    assert_eq!(
+        check(&mut store, c, ACTION_WRITE, &read_forest),
+        Decision::Unmet
+    );
+    assert_eq!(
+        check(&mut store, other, ACTION_READ, &read_forest),
+        Decision::Unmet
+    );
+    let pw = proof(
+        &mut store,
+        c,
+        &writer,
+        &peer,
+        crate::collection::write_capability(),
+    );
+    assert_eq!(
+        check(&mut store, c, ACTION_READ, std::slice::from_ref(&pw)),
+        Decision::Unmet
+    );
+    assert_eq!(check(&mut store, c, ACTION_WRITE, &[pw]), Decision::Met);
+}
+
+#[test]
+fn explicit_open_read_and_protected_write_are_independent_peer_alternatives() {
+    use crate::capability::policy::AdmissionPolicy;
+    use crate::collection::read_capability;
+    let (writer, peer, historical) = (pq(1), pq(2), ed(3));
+    let mut store = MemoryRepo::default();
+    let mut open = AdmissionPolicy::Open.binding(read_capability());
+    open.put::<SimpleArchive, _>(read_definition().facts().clone());
+    let restricted = quorum_binding(write_definition(), [writer.public_key()], 1).unwrap();
+    let also_read = quorum_binding(read_definition(), [writer.public_key()], 1).unwrap();
+    let combined = register(
+        &mut store,
+        "open read, protected write",
+        open + restricted.clone() + also_read,
+    );
+    let other = register(&mut store, "no read policy", restricted);
+    let subject = peer.public_key().get_handle();
+    assert_eq!(
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            combined,
+            subject,
+            ACTION_READ,
+            &[]
+        ),
+        Decision::Undefined(vec![AdmissionDependency::Key(subject)])
+    );
+    let ungranted = commit(&mut store, &peer, combined);
+    assert_eq!(
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            combined,
+            subject,
+            ACTION_READ,
+            &[]
+        ),
+        Decision::Met
+    );
+    assert_eq!(
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            combined,
+            subject,
+            ACTION_WRITE,
+            &[]
+        ),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide_authenticated_peer(&store.snapshot().unwrap(), other, subject, ACTION_READ, &[]),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide(&mut store, combined, &ungranted, &[]),
+        Decision::Unmet
+    );
+    let signed = commit(&mut store, &writer, combined);
+    assert_eq!(decide(&mut store, combined, &signed, &[]), Decision::Met);
+    let old = store
+        .put::<SigningPublicKey, _>(historical.public_key())
+        .unwrap();
+    assert_eq!(
+        decide_authenticated_peer(&store.snapshot().unwrap(), combined, old, ACTION_READ, &[]),
+        Decision::Unmet
+    );
+}
+
+#[test]
+fn open_checks_its_own_definition_and_never_licenses_a_keyed_commit() {
+    use crate::capability::policy::AdmissionPolicy;
+    let peer = pq(6);
+    let subject = peer.public_key().get_handle();
+    let mut store = MemoryRepo::default();
+    let def =
+        entity! {capability_action: ACTION_WRITE, metadata::name: "explicit network addition"};
+    let handle = IntoBlob::<SimpleArchive>::to_blob(def.facts().clone()).get_handle();
+    let open = register(
+        &mut store,
+        "open binding",
+        AdmissionPolicy::Open.binding(handle),
+    );
+    let unknown = register(
+        &mut store,
+        "unknown binding",
+        entity! {capability_handle:handle, metadata::tag:SCHEME_ML_DSA_44},
+    );
+    let no_binding = register(&mut store, "no binding", Fragment::empty());
+    let record = commit(&mut store, &peer, open);
+    let decide_peer = |store: &mut MemoryRepo, collection, action| {
+        decide_authenticated_peer(&store.snapshot().unwrap(), collection, subject, action, &[])
+    };
+    assert_eq!(
+        decide_peer(&mut store, open, ACTION_WRITE),
+        Decision::Undefined(vec![AdmissionDependency::Definition(handle)])
+    );
+    assert_eq!(
+        decide_peer(&mut store, unknown, ACTION_WRITE),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide_peer(&mut store, no_binding, ACTION_WRITE),
+        Decision::Unmet
+    );
+    store.put::<SimpleArchive, _>(def.facts().clone()).unwrap();
+    assert_eq!(decide_peer(&mut store, open, ACTION_WRITE), Decision::Met);
+    assert_eq!(decide_peer(&mut store, open, ACTION_READ), Decision::Unmet);
+    assert_eq!(
+        decide_peer(&mut store, unknown, ACTION_WRITE),
+        Decision::Unmet
+    );
+    assert_eq!(decide(&mut store, open, &record, &[]), Decision::Unmet);
+}
+
+#[test]
+fn unavailable_evidence_is_identified_and_never_grants_write() {
+    let (root, leaf) = (pq(1), pq(2));
+    let mut store = MemoryRepo::default();
+    let binding = quorum_binding(write_definition(), [root.public_key()], 1).unwrap();
+    let collection = register(&mut store, "missing", binding);
+    let (record, key, signature) = KeyedCommit::sign(
+        &leaf,
+        collection,
+        Inline::new([9; 32]),
+        empty_metadata_handle(),
+    )
+    .unwrap();
+    let leaf_key = key.get_handle();
+    assert_eq!(
+        decide(&mut store, collection, &record, &[]),
+        Decision::Undefined(vec![AdmissionDependency::Key(leaf_key)])
+    );
+    store.put::<SigningPublicKey, _>(key).unwrap();
+    assert_eq!(
+        decide(&mut store, collection, &record, &[]),
+        Decision::Undefined(vec![AdmissionDependency::Signature(record.signature())])
+    );
+    store.put::<SigningSignature, _>(signature).unwrap();
+    let def = entity! {capability_action*: [ACTION_WRITE, ACTION_READ]};
+    let h = IntoBlob::<SimpleArchive>::to_blob(def.facts().clone()).get_handle();
+    let (p, s) = KeyedCapabilityProof::new(collection.into(), &root, h, leaf_key).unwrap();
+    assert_eq!(
+        decide(&mut store, collection, &record, std::slice::from_ref(&p)),
+        Decision::Undefined(vec![AdmissionDependency::Signature(s.get_handle())])
+    );
+    store.put::<SigningSignature, _>(s).unwrap();
+    assert_eq!(
+        decide(&mut store, collection, &record, std::slice::from_ref(&p)),
+        Decision::Undefined(vec![AdmissionDependency::Definition(h)])
+    );
+    store.put::<SimpleArchive, _>(def.facts().clone()).unwrap();
+    assert_eq!(decide(&mut store, collection, &record, &[p]), Decision::Met);
+}
+
+#[test]
+fn legacy_v5_descriptor_and_proof_still_admit_only_on_the_historical_path() {
+    use crate::capability::CapabilityProof;
+    use crate::collection::{
+        collection_writer_is_admitted_by_policy, private_policy, write_capability,
+    };
+    use ed25519_dalek::SigningKey;
+    let root = SigningKey::from_bytes(&[11; 32]);
+    let leaf = SigningKey::from_bytes(&[12; 32]);
+    let mut store = MemoryRepo::default();
+    let descriptor =
+        descriptor::naming::<SimpleArchive>("historical", private_policy(root.verifying_key()));
+    let old = store
+        .register_collection::<SimpleArchive>(descriptor.clone())
+        .unwrap()
+        .handle();
+    let policy = descriptor::policy(descriptor.facts()).unwrap();
+    let wire = CapabilityProof::new(old.into(), &root, write_capability(), leaf.verifying_key());
+    let reopened = CapabilityProof::from_bytes(wire.as_bytes()).unwrap();
+    assert_eq!(
+        collection_writer_is_admitted_by_policy(
+            &store.snapshot().unwrap(),
+            old,
+            policy.write(),
+            leaf.verifying_key(),
+            &[reopened]
+        ),
+        QuorumOutcome::Met
+    );
+    let record = commit(&mut store, &pq(1), old);
+    assert_eq!(decide(&mut store, old, &record, &[]), Decision::Unmet);
+}
+
+#[test]
+fn a_root_self_share_still_requires_the_addressed_descriptor_and_authentic_commit() {
+    let root = pq(7);
+    let mut store = MemoryRepo::default();
+    let binding = quorum_binding(write_definition(), [root.public_key()], 1).unwrap();
+    let c = register(&mut store, "direct", binding);
+    let record = commit(&mut store, &root, c);
+    assert_eq!(decide(&mut store, c, &record, &[]), Decision::Met);
+    let mut bytes = record.to_bytes();
+    bytes[64] ^= 1; // Change asserted member, retain the original valid signature blob.
+    let changed = KeyedCommit::from_bytes_trusted(&bytes).unwrap();
+    assert_eq!(decide(&mut store, c, &changed, &[]), Decision::Unmet);
+    let mut other = MemoryRepo::default();
+    let absent = commit(&mut other, &root, c);
+    assert_eq!(
+        decide(&mut other, c, &absent, &[]),
+        Decision::Undefined(vec![AdmissionDependency::Descriptor(c)])
+    );
+}
+
+#[test]
+fn confirmed_pq_prefix_survives_an_ineligible_suffix_and_a_missing_intermediate_can_arrive() {
+    let (root, intermediate, leaf, old) = (pq(1), pq(2), pq(3), ed(4));
+    let mut store = MemoryRepo::default();
+    let binding = quorum_binding(write_definition(), [root.public_key()], 1).unwrap();
+    let c = register(&mut store, "prefix and suffix", binding);
+    let record = commit(&mut store, &leaf, c);
+    let grant = entity! {capability_action: ACTION_WRITE, capability_delegate_action: ACTION_WRITE};
+    let delegable = store
+        .put::<SimpleArchive, _>(grant.facts().clone())
+        .unwrap();
+    let mid = intermediate.public_key().get_handle();
+    let (parent, first_sig) = KeyedCapabilityProof::new(c.into(), &root, delegable, mid).unwrap();
+    store.put::<SigningSignature, _>(first_sig.clone()).unwrap();
+    // The issuer has the middle key; the second reader will first be missing it.
+    let mut issuer = MemoryRepo::default();
+    issuer
+        .put::<SigningPublicKey, _>(root.public_key())
+        .unwrap();
+    issuer
+        .put::<SigningPublicKey, _>(intermediate.public_key())
+        .unwrap();
+    issuer
+        .put::<SigningPublicKey, _>(leaf.public_key())
+        .unwrap();
+    issuer.put::<SigningSignature, _>(first_sig).unwrap();
+    let (to_leaf, sig) = parent
+        .delegate(
+            &issuer.snapshot().unwrap(),
+            &intermediate,
+            delegable,
+            leaf.public_key().get_handle(),
+        )
+        .unwrap();
+    issuer.put::<SigningSignature, _>(sig.clone()).unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    let write = crate::collection::write_capability();
+    let (suffix, _not_stored) = to_leaf
+        .delegate(
+            &issuer.snapshot().unwrap(),
+            &leaf,
+            write,
+            old.public_key().get_handle(),
+        )
+        .unwrap();
+    assert_eq!(
+        decide(&mut store, c, &record, std::slice::from_ref(&suffix)),
+        Decision::Undefined(vec![AdmissionDependency::Key(mid)])
+    );
+    store
+        .put::<SigningPublicKey, _>(intermediate.public_key())
+        .unwrap();
+    assert_eq!(decide(&mut store, c, &record, &[suffix]), Decision::Met);
+}
+
+#[test]
+fn quorum_roots_list_linked_ml_dsa_bindings_only_and_admit_nobody() {
+    use crate::capability::policy::AdmissionPolicy;
+    use crate::collection::read_capability;
+    let (a, b, c, w, stray, loose) = (pq(1), pq(2), pq(3), pq(4), pq(5), pq(6));
+    let handle = |s: &Signer| s.public_key().get_handle();
+    let linked = quorum_binding(
+        read_definition(),
+        [a.public_key(), b.public_key(), c.public_key()],
+        2,
+    )
+    .unwrap();
+    let writers = quorum_binding(write_definition(), [w.public_key()], 1).unwrap();
+    let open = AdmissionPolicy::Open.binding(read_capability());
+    // A quorum binding that is written into the descriptor blob but not linked
+    // by resource_policy, a root fact on an untagged entity, and a linked
+    // binding whose threshold exceeds its roots: none of them is a binding the
+    // collection has, so none contributes a candidate.
+    let unlinked = quorum_binding(read_definition(), [loose.public_key()], 1).unwrap();
+    let untagged = entity! { admission_key_root: handle(&stray) };
+    let definition = IntoBlob::<SimpleArchive>::to_blob(read_definition().facts().clone());
+    let oversized = entity! {
+        capability_handle: definition.get_handle(),
+        metadata::tag: KIND_ML_DSA_44_QUORUM,
+        admission_key_root: handle(&stray),
+        admission_invoke_threshold: 2u32,
+    };
+    let descriptor = descriptor::named_with_policies::<SimpleArchive>(
+        "roots",
+        linked.clone() + writers.clone() + open + oversized,
+    ) + unlinked
+        + untagged;
+    let expected: BTreeSet<_> = [&a, &b, &c, &w].into_iter().map(handle).collect();
+    assert_eq!(ml_dsa_44_quorum_roots(descriptor.facts()), expected);
+
+    // Not one sole descriptor entity: nothing to read roots from.
+    let twice = descriptor::named_with_policies::<SimpleArchive>("one", writers.clone())
+        + descriptor::named_with_policies::<SimpleArchive>("two", writers);
+    assert!(ml_dsa_44_quorum_roots(twice.facts()).is_empty());
+    assert!(ml_dsa_44_quorum_roots(&TribleSet::new()).is_empty());
+
+    // Listed is not admitted: one root of the 2-of-3 READ binding, dialled
+    // and authenticated as itself, holds one share and stays unmet until a
+    // second root delegates to it.
+    let mut store = MemoryRepo::default();
+    let collection = register(&mut store, "two of three", linked);
+    let facts = store
+        .snapshot()
+        .unwrap()
+        .get::<TribleSet, SimpleArchive>(collection)
+        .unwrap();
+    let roots = ml_dsa_44_quorum_roots(&facts);
+    assert!(roots.contains(&handle(&a)));
+    store.put::<SigningPublicKey, _>(a.public_key()).unwrap();
+    let read = |store: &mut MemoryRepo, forest: &[KeyedCapabilityProof]| {
+        decide_authenticated_peer(
+            &store.snapshot().unwrap(),
+            collection,
+            handle(&a),
+            ACTION_READ,
+            forest,
+        )
+    };
+    assert_eq!(read(&mut store, &[]), Decision::Unmet);
+    let second = proof(&mut store, collection, &b, &a, read_capability());
+    assert_eq!(read(&mut store, &[second]), Decision::Met);
+}

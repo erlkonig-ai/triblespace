@@ -38,6 +38,8 @@ use crate::prelude::{attributes, entity, exists, find, pattern};
 use crate::repo::BlobStoreGet;
 use crate::trible::{Fragment, TribleSet};
 
+/// Offline proof paths whose principals and signatures are content-addressed blobs.
+pub mod keyed;
 /// Immutable resource-local capability policies, independent of collections.
 pub mod policy;
 
@@ -511,6 +513,22 @@ fn invokes(definition: &TribleSet, action: Id) -> bool {
     exists!(pattern!(definition, [{ capability_action: action }]))
 }
 
+/// Common action attenuation for both proof grammars.
+fn check_child(
+    parent: &TribleSet,
+    child: &TribleSet,
+    step: usize,
+) -> Result<(), CapabilityProofError> {
+    let invoked = find!(action: Id, pattern!(child, [{ capability_action: ?action }]));
+    let delegated = find!(action: Id, pattern!(child, [{ capability_delegate_action: ?action }]));
+    for action in invoked.chain(delegated) {
+        if !exists!(pattern!(parent, [{ capability_delegate_action: action }])) {
+            return Err(CapabilityProofError::UndelegatedAction { step, action });
+        }
+    }
+    Ok(())
+}
+
 /// Read only the definitions this operation actually visits. PATCH-backed
 /// facts clone cheaply, and repeated grants share each immutable decode.
 fn definition<R: BlobStoreGet>(
@@ -544,16 +562,7 @@ where
             .map_err(|_| CapabilityProofError::InvalidSignature { step })?;
         let child = definition(reader, definitions, edge.capability, step)?;
         if let Some(parent) = &parent {
-            let invoked = find!(action: Id, pattern!(&child, [{ capability_action: ?action }]));
-            let delegated = find!(
-                action: Id,
-                pattern!(&child, [{ capability_delegate_action: ?action }])
-            );
-            for action in invoked.chain(delegated) {
-                if !exists!(pattern!(parent, [{ capability_delegate_action: action }])) {
-                    return Err(CapabilityProofError::UndelegatedAction { step, action });
-                }
-            }
+            check_child(parent, &child, step)?;
         }
         let prefix = CapabilityProofPrefix {
             proof,
@@ -627,16 +636,14 @@ where
 /// a walk that does not meet the threshold is a fact about *now*. The two
 /// unmet forms say which arrival would make it worth asking again.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum QuorumOutcome {
+pub enum QuorumOutcome<Dependency = CapabilityHandle> {
     /// Enough roots' shares reach the subject.
     Met,
-    /// Not met, and every proof this reader holds that names the subject was
-    /// read to its end: only a new proof can change the answer.
+    /// The available evidence does not authorize the request.
     Unmet,
-    /// Not met, and a proof naming the subject as a delegate stopped at a
-    /// capability definition this reader does not hold. Those definitions'
-    /// arrival could change the answer, as could a new proof.
-    Undefined(Vec<CapabilityHandle>),
+    /// Reading these missing inputs could change the answer. Inline-key
+    /// proofs name capability definitions; keyed evidence may need other blobs.
+    Undefined(Vec<Dependency>),
 }
 
 impl QuorumOutcome {
@@ -644,13 +651,19 @@ impl QuorumOutcome {
     /// definition an alternative stopped at could still change the answer.
     /// Each definition is named once, however many alternatives stopped at
     /// it. Alternatives after the first met one are not evaluated.
-    pub fn any(alternatives: impl IntoIterator<Item = QuorumOutcome>) -> QuorumOutcome {
+    pub fn any(alternatives: impl IntoIterator<Item = Self>) -> Self {
+        Self::alternatives(alternatives)
+    }
+}
+
+impl<Dependency: PartialEq> QuorumOutcome<Dependency> {
+    pub(crate) fn alternatives(alternatives: impl IntoIterator<Item = Self>) -> Self {
         let mut undefined = Vec::new();
         for outcome in alternatives {
             match outcome {
-                QuorumOutcome::Met => return QuorumOutcome::Met,
-                QuorumOutcome::Unmet => {}
-                QuorumOutcome::Undefined(handles) => {
+                Self::Met => return Self::Met,
+                Self::Unmet => {}
+                Self::Undefined(handles) => {
                     for handle in handles {
                         if !undefined.contains(&handle) {
                             undefined.push(handle);
@@ -660,9 +673,9 @@ impl QuorumOutcome {
             }
         }
         if undefined.is_empty() {
-            QuorumOutcome::Unmet
+            Self::Unmet
         } else {
-            QuorumOutcome::Undefined(undefined)
+            Self::Undefined(undefined)
         }
     }
 }

@@ -111,6 +111,23 @@ impl PublicKey {
     pub fn key_bytes(&self) -> &[u8] {
         self.key.as_ref()
     }
+
+    /// Validate a principal even when it is a grant recipient and has not
+    /// signed an edge yet. Every packed ML-DSA-44 public key of the prescribed
+    /// length encodes a rho seed and ten-bit coefficients (FIPS 204 pkDecode).
+    pub fn validate(&self) -> Result<(), SignatureCheckError> {
+        if self.scheme == SCHEME_ED25519.raw() {
+            ed25519_key(self.key_bytes()).map(drop)
+        } else if self.scheme == SCHEME_ML_DSA_44.raw() {
+            if self.key.len() == ML_DSA_44_SIGNING.public_key_len() {
+                Ok(())
+            } else {
+                Err(SignatureCheckError::InvalidPublicKey)
+            }
+        } else {
+            Err(SignatureCheckError::UnsupportedScheme(self.scheme))
+        }
+    }
 }
 
 /// A [`SigningPublicKey`] blob too short to hold a scheme id.
@@ -204,7 +221,7 @@ pub fn verify(
     }
 }
 
-fn verify_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), SignatureCheckError> {
+fn ed25519_key(key: &[u8]) -> Result<VerifyingKey, SignatureCheckError> {
     let key: [u8; 32] = key
         .try_into()
         .map_err(|_| SignatureCheckError::InvalidPublicKey)?;
@@ -212,6 +229,11 @@ fn verify_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Si
     if !crate::capability::is_valid_capability_principal(&key) {
         return Err(SignatureCheckError::InvalidPublicKey);
     }
+    Ok(key)
+}
+
+fn verify_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), SignatureCheckError> {
+    let key = ed25519_key(key)?;
     let signature = ed25519::Signature::from_slice(signature)
         .map_err(|_| SignatureCheckError::InvalidSignature)?;
     key.verify_strict(message, &signature)

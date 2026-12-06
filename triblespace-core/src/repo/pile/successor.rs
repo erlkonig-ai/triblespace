@@ -1,0 +1,389 @@
+//! Keyed publication and indexed replay. Both keyed kinds use the native
+//! envelope and retain its conservative opaque-frame rewrite semantics.
+
+use super::{
+    envelope_blocks_for_prefixed_payload, mapped_frame, CollectionInsertError, InsertError,
+    PileFile, PileFileSnapshot, ReadError, ENVELOPE_BLOCK_LEN, FRAME_BODY_OFFSET,
+    FRAME_KIND_OFFSET, FRAME_MAGIC,
+};
+use crate::blob::encodings::simplearchive::SimpleArchive;
+use crate::capability::keyed::{
+    KeyedCapabilityProof, KeyedProofError, KEYED_CAPABILITY_PROOF_MAGIC,
+};
+use crate::capability::CapabilityResource;
+use crate::collection::records::{KEYED_COMMIT_BYTES_LEN, KIND_COLLECTION_KEYED_COMMIT};
+use crate::collection::{Collection, CollectionHandle, KeyedCommit, PreparedCollectionCommit};
+use crate::inline::Inline;
+use crate::patch::{Entry, PATCH};
+use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource, StoreChanges};
+use crate::signing::{Signer, SigningFailed, SigningPublicKey, SigningSignature};
+use crate::trible::Fragment;
+use std::collections::{BTreeMap, BTreeSet};
+
+crate::key_segmentation!(Segments, 65, [1, 32, 32]);
+crate::key_schema!(FrameSchema, Segments, 65, [0, 1, 2]);
+
+/// Exact frame identity below the kind and resource. Values locate immutable
+/// frame bytes in the same mapping as the opaque retention log.
+pub(super) type KeyedFrameIndex = PATCH<65, FrameSchema, (usize, usize)>;
+
+#[derive(Clone, Copy)]
+pub(super) enum KeyedFrameKind {
+    Commit,
+    Proof,
+}
+
+impl KeyedFrameKind {
+    fn prefix(self, resource: &[u8; 32]) -> [u8; 33] {
+        let mut prefix = [0; 33];
+        prefix[0] = self as u8;
+        prefix[1..].copy_from_slice(resource);
+        prefix
+    }
+
+    fn key(self, resource: &[u8; 32], digest: &[u8; 32]) -> [u8; 65] {
+        let mut key = [0; 65];
+        key[..33].copy_from_slice(&self.prefix(resource));
+        key[33..].copy_from_slice(digest);
+        key
+    }
+}
+
+pub(super) fn index_keyed_frame(
+    index: &mut KeyedFrameIndex,
+    kind: super::OpaqueKind,
+    digest: &blake3::Hash,
+    frame: &[u8],
+    offset: usize,
+) {
+    let kind = match kind {
+        super::OpaqueKind::Described(KIND_COLLECTION_KEYED_COMMIT) => KeyedFrameKind::Commit,
+        super::OpaqueKind::Described(KEYED_CAPABILITY_PROOF_MAGIC) => KeyedFrameKind::Proof,
+        _ => return,
+    };
+    let resource = frame[FRAME_BODY_OFFSET..FRAME_BODY_OFFSET + 32]
+        .try_into()
+        .expect("an envelope block holds the resource field");
+    index.insert(&Entry::with_value(
+        &kind.key(resource, digest.as_bytes()),
+        (offset, frame.len()),
+    ));
+}
+
+/// Failure to stage or append an explicitly keyed pile record.
+#[derive(Debug)]
+pub enum SuccessorWriteError {
+    Blob(InsertError),
+    Read(ReadError),
+    Sign(SigningFailed),
+    Proof(KeyedProofError),
+    Frame(CollectionInsertError),
+}
+
+impl std::fmt::Display for SuccessorWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blob(error) => write!(f, "store keyed record dependency: {error}"),
+            Self::Read(error) => write!(f, "read keyed proof dependencies: {error}"),
+            Self::Sign(error) => write!(f, "sign keyed COMMIT: {error}"),
+            Self::Proof(error) => write!(f, "verify keyed AUTH: {error}"),
+            Self::Frame(error) => write!(f, "append keyed record: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SuccessorWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Blob(error) => Some(error),
+            Self::Read(error) => Some(error),
+            Self::Sign(error) => Some(error),
+            Self::Proof(error) => Some(error),
+            Self::Frame(error) => Some(error),
+        }
+    }
+}
+
+impl PileFile {
+    /// Append a native keyed COMMIT for an already registered fact collection.
+    ///
+    /// The ordinary fragment dependencies, author key and signature precede
+    /// the record. This stores a signed claim. Use
+    /// [`crate::collection::successor::decide_write`] for admission and close
+    /// or flush at the normal durability boundary.
+    pub fn commit_keyed(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        signer: &Signer,
+        fragment: Fragment,
+    ) -> Result<KeyedCommit, SuccessorWriteError> {
+        let (data, metadata) = PreparedCollectionCommit::from_fragment(fragment)
+            .store_dependencies(self)
+            .map_err(SuccessorWriteError::Blob)?;
+        let (commit, key, signature) =
+            KeyedCommit::sign(signer, collection.handle(), data, metadata)
+                .map_err(SuccessorWriteError::Sign)?;
+        self.put::<SigningPublicKey, _>(key)
+            .map_err(SuccessorWriteError::Blob)?;
+        self.put::<SigningSignature, _>(signature)
+            .map_err(SuccessorWriteError::Blob)?;
+        self.append_successor_body(&commit.to_bytes())?;
+        Ok(commit)
+    }
+
+    /// Append a complete keyed AUTH path after verifying its signatures against
+    /// resident key and signature blobs. An exact repeated proof is a set no-op.
+    /// The capability definitions and policy are interpreted by admission.
+    pub fn insert_keyed_proof(
+        &mut self,
+        proof: &KeyedCapabilityProof,
+    ) -> Result<(), SuccessorWriteError> {
+        let snapshot = self.snapshot().map_err(SuccessorWriteError::Read)?;
+        proof
+            .verify_signatures(&snapshot)
+            .map_err(SuccessorWriteError::Proof)?;
+        self.append_successor_body(proof.as_bytes())
+    }
+
+    /// Retain a keyed COMMIT signed elsewhere, exactly as received. Its
+    /// signature is not checked here; admission decides it. An exact repeated
+    /// claim is a set no-op.
+    pub fn insert_keyed_commit(&mut self, commit: &KeyedCommit) -> Result<(), SuccessorWriteError> {
+        self.append_successor_body(&commit.to_bytes())
+    }
+
+    fn append_successor_body(&mut self, body: &[u8]) -> Result<(), SuccessorWriteError> {
+        let blocks = envelope_blocks_for_prefixed_payload(FRAME_KIND_OFFSET, body.len())
+            .expect("canonical keyed record length is bounded");
+        let mut frame = Vec::with_capacity(blocks as usize * ENVELOPE_BLOCK_LEN);
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.extend_from_slice(&blocks.to_le_bytes());
+        frame.extend_from_slice(body);
+        frame.resize(blocks as usize * ENVELOPE_BLOCK_LEN, 0);
+        self.preserve_exact_frame(&frame)
+            .map_err(SuccessorWriteError::Frame)
+    }
+}
+
+impl PileFileSnapshot {
+    /// Read distinct keyed AUTH paths that name this exact resource, from
+    /// this snapshot alone. Paths are returned in content-ID order. They are
+    /// evidence to pass to admission, where signatures and authority are
+    /// checked against the same snapshot.
+    ///
+    /// Replay indexes the frame locations by resource.
+    pub fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, ReadError> {
+        let mut proofs = BTreeMap::new(); // This read only, keyed by exact proof identity.
+        self.visit_keyed_bodies(
+            KeyedFrameKind::Proof,
+            resource.as_bytes(),
+            |offset, body| {
+                let corrupt = || ReadError::CorruptPile {
+                    valid_length: offset,
+                };
+                let proof = KeyedCapabilityProof::from_padded_bytes(body).map_err(|_| corrupt())?;
+                if !has_minimal_span(body, proof.as_bytes().len()) {
+                    return Err(corrupt());
+                }
+                proofs.insert(proof.id().raw, proof);
+                Ok(())
+            },
+        )?;
+        Ok(proofs.into_values().collect())
+    }
+
+    /// Distinct collection handles named by resident keyed COMMIT frames.
+    ///
+    /// This walks the frozen replay index, not the blob inventory or an admitted
+    /// view. It includes claims with absent descriptors or signing dependencies.
+    /// AUTH resources alone do not introduce collections. Use [`Self::keyed_commits`]
+    /// to decode the distinct claims for each handle; neither operation admits them.
+    pub fn keyed_commit_collections(&self) -> Vec<CollectionHandle> {
+        let mut collections = Vec::new();
+        self.keyed_frames
+            .infixes(&[KeyedFrameKind::Commit as u8], |resource: &[u8; 32]| {
+                collections.push(Inline::new(*resource));
+            });
+        collections
+    }
+
+    /// Read distinct keyed COMMIT claims for this exact collection in
+    /// fingerprint order. Membership still requires a positive WRITE decision.
+    /// Replay indexes the frame locations by collection.
+    pub fn keyed_commits(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<Vec<KeyedCommit>, ReadError> {
+        let mut commits = BTreeMap::new(); // This read only, keyed by exact fingerprint.
+        self.visit_keyed_bodies(KeyedFrameKind::Commit, &collection.raw, |offset, body| {
+            let corrupt = || ReadError::CorruptPile {
+                valid_length: offset,
+            };
+            if !has_minimal_span(body, KEYED_COMMIT_BYTES_LEN) {
+                return Err(corrupt());
+            }
+            let (record, padding) = body.split_at(KEYED_COMMIT_BYTES_LEN);
+            if padding.iter().any(|byte| *byte != 0) {
+                return Err(corrupt());
+            }
+            let commit = KeyedCommit::from_bytes_trusted(record.try_into().expect("fixed size"))
+                .map_err(|_| corrupt())?;
+            commits.insert(commit.fingerprint().raw(), commit);
+            Ok(())
+        })?;
+        Ok(commits.into_values().collect())
+    }
+
+    fn visit_keyed_bodies(
+        &self,
+        kind: KeyedFrameKind,
+        resource: &[u8; 32],
+        mut visit: impl FnMut(usize, &[u8]) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let prefix = kind.prefix(resource);
+        let mut result = Ok(());
+        self.keyed_frames.infixes(&prefix, |digest: &[u8; 32]| {
+            if result.is_ok() {
+                let &(offset, len) = self
+                    .keyed_frames
+                    .get(&kind.key(resource, digest))
+                    .expect("the index located this exact frame");
+                result = visit(
+                    offset,
+                    &mapped_frame(self, offset, len)[FRAME_KIND_OFFSET..],
+                );
+            }
+        });
+        result
+    }
+
+    pub(super) fn keyed_kind_changed(&self, before: &Self, kind: KeyedFrameKind) -> bool {
+        !self
+            .keyed_frames
+            .shares_prefix(&before.keyed_frames, &[kind as u8])
+    }
+
+    /// Whether `collection`'s keyed COMMIT claims differ from `before`'s.
+    pub(super) fn keyed_commits_changed(&self, before: &Self, collection: CollectionHandle) -> bool {
+        !self.keyed_frames.shares_prefix(
+            &before.keyed_frames,
+            &KeyedFrameKind::Commit.prefix(&collection.raw),
+        )
+    }
+
+    pub(super) fn keyed_coverage_changes(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> StoreChanges {
+        let commit = KeyedFrameKind::Commit.prefix(&collection.raw);
+        let mut changes = StoreChanges::NONE;
+        if !self
+            .keyed_frames
+            .shares_prefix(&before.keyed_frames, &commit)
+        {
+            changes = changes.union(StoreChanges::COLLECTION_RECORDS);
+        }
+        let proof = KeyedFrameKind::Proof.prefix(&collection.raw);
+        if self.keyed_frames.has_prefix(&commit) || self.keyed_frames.has_prefix(&proof) {
+            if !self.blobs.shares_root(&before.blobs) {
+                changes = changes.union(StoreChanges::BLOBS);
+            }
+            if !self
+                .keyed_frames
+                .shares_prefix(&before.keyed_frames, &proof)
+            {
+                changes = changes.union(StoreChanges::CAPABILITY_PROOFS);
+            }
+        }
+        changes
+    }
+}
+
+impl PileFileSnapshot {
+    pub(super) fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+        let mut collections = Vec::new();
+        if before.is_some_and(|before| {
+            self.keyed_frames.shares_root(&before.keyed_frames)
+                && self.blobs.shares_root(&before.blobs)
+        }) {
+            return collections;
+        }
+        // Scratch for this observation: proofs may precede every COMMIT.
+        let mut resources = BTreeSet::new();
+        for kind in [KeyedFrameKind::Commit, KeyedFrameKind::Proof] {
+            self.keyed_frames
+                .infixes(&[kind as u8], |resource: &[u8; 32]| {
+                    resources.insert(*resource);
+                });
+        }
+        for resource in resources {
+            let collection = Inline::new(resource);
+            if before
+                .is_none_or(|before| !self.keyed_coverage_changes(before, collection).is_empty())
+            {
+                collections.push(collection);
+            }
+        }
+        collections
+    }
+
+    pub(super) fn keyed_replay_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<(Vec<KeyedCommit>, Vec<KeyedCapabilityProof>), ReadError> {
+        let commits = self.keyed_commits(collection)?;
+        let proofs = self.keyed_proofs(collection.into())?;
+        Ok((commits, proofs))
+    }
+}
+
+fn has_minimal_span(body: &[u8], canonical_len: usize) -> bool {
+    envelope_blocks_for_prefixed_payload(FRAME_KIND_OFFSET, canonical_len).is_some_and(|blocks| {
+        blocks as usize * ENVELOPE_BLOCK_LEN == FRAME_KIND_OFFSET + body.len()
+    })
+}
+
+impl KeyedProofStore for PileFile {
+    type KeyedInsertError = SuccessorWriteError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
+        PileFile::insert_keyed_proof(self, proof)
+    }
+}
+
+impl crate::repo::KeyedCommitStore for PileFile {
+    type KeyedCommitInsertError = SuccessorWriteError;
+
+    fn insert_keyed_commit(&mut self, commit: &KeyedCommit) -> Result<(), Self::KeyedCommitInsertError> {
+        PileFile::insert_keyed_commit(self, commit)
+    }
+}
+
+impl crate::repo::KeyedCommitRead for PileFileSnapshot {
+    type KeyedCommitsError = ReadError;
+
+    fn keyed_commits(&self, collection: CollectionHandle) -> Result<Vec<KeyedCommit>, ReadError> {
+        PileFileSnapshot::keyed_commits(self, collection)
+    }
+}
+
+impl KeyedProofRead for PileFileSnapshot {
+    type KeyedProofsError = ReadError;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        PileFileSnapshot::keyed_proofs(self, resource)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,322 @@
+//! WRITE admission on an immutable descriptor with ML-DSA-44 quorum bindings.
+//! The caller supplies its local blob reader and a portable v6 proof forest.
+
+use super::{
+    descriptor, CollectionHandle, KeyedCommit, KeyedCommitVerificationError, ACTION_WRITE,
+};
+use crate::blob::{encodings::simplearchive::SimpleArchive, Blob, IntoBlob, TryFromBlob};
+use crate::capability::keyed::{
+    checked_definition, KeyedCapabilityProof, KeyedProofError, Principal,
+};
+use crate::capability::policy::{
+    admission_invoke_threshold, capability_handle, resource_policy, validate_threshold,
+    AdmissionPolicyError, KIND_ADMISSION_POLICY_OPEN,
+};
+use crate::capability::{
+    capability_action, CapabilityHandle, CapabilityProofError, CapabilityRequest, QuorumOutcome,
+};
+use crate::id::{id_hex, Id};
+use crate::inline::{encodings::hash::Handle, Inline};
+use crate::metadata;
+use crate::prelude::{attributes, entity, exists, find, pattern};
+use crate::repo::BlobStoreGet;
+use crate::signing::{PublicKey, SigningPublicKey, SigningSignature, SCHEME_ML_DSA_44};
+use crate::trible::{Fragment, TribleSet};
+use std::collections::BTreeSet;
+
+attributes! {
+    /// One policy root identified by its canonical signing-key blob handle.
+    /// Anchor minted with `trible genid` on 2026-12-04.
+    "D36C5EC7E3905953583D9D1D3571B5B2" as pub admission_key_root: Handle<SigningPublicKey>;
+}
+
+/// Every counted issuer and delegate, and the COMMIT signer, must use ML-DSA-44.
+/// Kind minted with `trible genid` on 2026-12-04.
+pub const KIND_ML_DSA_44_QUORUM: Id = id_hex!("C8F85BB64CEDCD4AEF16B898AA127725");
+
+/// Reason a proposed typed binding cannot be constructed.
+#[derive(Debug)]
+pub enum BindingError {
+    InvalidRoot(Principal),
+    Quorum(AdmissionPolicyError),
+}
+
+impl std::fmt::Display for BindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRoot(h) => write!(f, "root {h:?} is not a valid ML-DSA-44 key"),
+            Self::Quorum(err) => std::fmt::Display::fmt(err, f),
+        }
+    }
+}
+impl std::error::Error for BindingError {}
+
+/// Construct one descriptor-local binding. It carries the verified root key
+/// blobs and capability definition as attachments for registration.
+pub fn quorum_binding(
+    definition: Fragment,
+    roots: impl IntoIterator<Item = Blob<SigningPublicKey>>,
+    threshold: u32,
+) -> Result<Fragment, BindingError> {
+    let (_, facts, metafacts, mut blobs) = definition.into_parts();
+    use crate::repo::BlobStorePut;
+    let mut handles = BTreeSet::new(); // Only this binding construction.
+    for blob in roots {
+        let handle = blob.get_handle();
+        let key = PublicKey::try_from_blob(blob.clone()).ok();
+        if !key.is_some_and(|k| k.scheme() == SCHEME_ML_DSA_44.raw() && k.validate().is_ok()) {
+            return Err(BindingError::InvalidRoot(handle));
+        }
+        handles.insert(handle);
+        blobs
+            .put::<SigningPublicKey, _>(blob)
+            .expect("in-memory fragment store");
+    }
+    if handles.is_empty() {
+        return Err(BindingError::Quorum(AdmissionPolicyError::EmptyRoots));
+    }
+    validate_threshold("invoke", threshold, handles.len()).map_err(BindingError::Quorum)?;
+    let definition = IntoBlob::<SimpleArchive>::to_blob(facts);
+    let mut binding = entity! {
+        capability_handle: definition.get_handle(),
+        metadata::tag: KIND_ML_DSA_44_QUORUM,
+        admission_key_root*: handles,
+        admission_invoke_threshold: threshold,
+    };
+    binding.put::<SimpleArchive, _>(definition);
+    *binding.metafacts_mut() += metafacts;
+    binding.blobs_mut().union(blobs);
+    Ok(binding)
+}
+
+/// Locally unreadable inputs that could change the decision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdmissionDependency {
+    Descriptor(CollectionHandle),
+    Definition(CapabilityHandle),
+    Key(Principal),
+    Signature(Inline<Handle<SigningSignature>>),
+}
+
+type Decision = QuorumOutcome<AdmissionDependency>;
+
+fn proof_decision(result: Result<(), KeyedProofError>) -> Decision {
+    let missing = match result {
+        Ok(()) => return Decision::Met,
+        Err(KeyedProofError::UnavailableKey(k)) => AdmissionDependency::Key(k),
+        Err(KeyedProofError::UnavailableSignature(s)) => AdmissionDependency::Signature(s),
+        Err(KeyedProofError::Capability(CapabilityProofError::UnavailableDefinition {
+            handle,
+            ..
+        })) => AdmissionDependency::Definition(handle),
+        Err(_) => return Decision::Unmet,
+    };
+    Decision::Undefined(vec![missing])
+}
+
+/// Check the actual signed COMMIT against the descriptor of the expected
+/// collection. Each binding is an alternative; shares never cross bindings.
+/// Direct membership contributes exactly the verified writer root's own share.
+pub fn decide_write<R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    commit: &KeyedCommit,
+    proofs: &[KeyedCapabilityProof],
+) -> QuorumOutcome<AdmissionDependency> {
+    if commit.collection() != collection {
+        return Decision::Unmet;
+    }
+    match commit.verified_scheme(blobs) {
+        Ok(scheme) if scheme == SCHEME_ML_DSA_44.raw() => {}
+        Err(KeyedCommitVerificationError::KeyUnavailable) => {
+            return Decision::Undefined(vec![AdmissionDependency::Key(commit.public_key())])
+        }
+        Err(KeyedCommitVerificationError::SignatureUnavailable) => {
+            return Decision::Undefined(vec![AdmissionDependency::Signature(commit.signature())])
+        }
+        _ => return Decision::Unmet,
+    }
+    decide_action(
+        blobs,
+        collection,
+        commit.public_key(),
+        ACTION_WRITE,
+        proofs,
+        AdmissionKind::KeyedCommit,
+    )
+}
+
+/// Decide one action for a peer whose identity the transport has already
+/// authenticated as the exact key handle. The caller must pass the requested
+/// collection and action (for sync, READ or WRITE). Authentication alone
+/// supplies no delegation. A root self-share still needs a verified PQ key.
+pub fn decide_authenticated_peer<R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    subject: Principal,
+    action: Id,
+    proofs: &[KeyedCapabilityProof],
+) -> QuorumOutcome<AdmissionDependency> {
+    match crate::capability::keyed::key(blobs, subject) {
+        Ok(key) if key.scheme() == SCHEME_ML_DSA_44.raw() && key.validate().is_ok() => {
+            decide_action(
+                blobs,
+                collection,
+                subject,
+                action,
+                proofs,
+                AdmissionKind::AuthenticatedPeer,
+            )
+        }
+        Err(KeyedProofError::UnavailableKey(k)) => {
+            Decision::Undefined(vec![AdmissionDependency::Key(k)])
+        }
+        _ => Decision::Unmet,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    AuthenticatedPeer,
+    KeyedCommit,
+}
+
+fn binding_invokes<R: BlobStoreGet>(
+    blobs: &R,
+    definition: CapabilityHandle,
+    action: Id,
+) -> Decision {
+    match checked_definition(blobs, definition, 0) {
+        Ok(def) if exists!(pattern!(&def, [{ capability_action: action }])) => Decision::Met,
+        Ok(_) => Decision::Unmet,
+        Err(error) => proof_decision(Err(error)),
+    }
+}
+
+/// The ML-DSA-44 quorum bindings linked from `resource` by `resource_policy`,
+/// each as its definition, threshold and roots. Roots are `None` when the
+/// binding's threshold does not fit its distinct roots, which no reader may
+/// count. The one interpretation both admission and discovery read.
+fn quorum_alternatives<'a>(
+    facts: &'a TribleSet,
+    resource: Id,
+) -> impl Iterator<Item = (CapabilityHandle, u32, Option<BTreeSet<Principal>>)> + 'a {
+    find!(
+        (binding: Id, definition: CapabilityHandle, threshold: u32),
+        pattern!(facts, [
+            { resource @ resource_policy: ?binding },
+            { ?binding @ metadata::tag: KIND_ML_DSA_44_QUORUM,
+                capability_handle: ?definition, admission_invoke_threshold: ?threshold },
+        ])
+    )
+    .map(move |(binding, definition, threshold)| {
+        // Only this interpretation of this binding.
+        let roots: BTreeSet<_> =
+            find!(root: Principal, pattern!(facts, [{ binding @ admission_key_root: ?root }]))
+                .collect();
+        let valid = validate_threshold("invoke", threshold, roots.len()).is_ok();
+        (definition, threshold, valid.then_some(roots))
+    })
+}
+
+/// The root key handles of every ML-DSA-44 quorum binding the descriptor's
+/// collection links, whichever action each binding's definition grants.
+///
+/// Discovery only: a handle here conveys no authority. It names a key a peer
+/// may dial; whether that peer may READ or WRITE is decided afterwards by
+/// [`decide_authenticated_peer`] on the exact collection and action, and only
+/// `Met` permits anything. One root of a 2-of-3 binding is not admitted by
+/// being listed. Empty when the facts have no sole descriptor entity; unlinked
+/// bindings, other kinds and bindings whose threshold does not fit their roots
+/// contribute nothing. The key schemes are not checked here (that needs the
+/// key blobs); admission checks them.
+pub fn ml_dsa_44_quorum_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
+    // Returned to the caller as a transient value; nothing is retained.
+    let Some(resource) = descriptor::sole_descriptor_entity(descriptor) else {
+        return BTreeSet::new();
+    };
+    quorum_alternatives(descriptor, resource)
+        .filter_map(|(_, _, roots)| roots)
+        .flatten()
+        .collect()
+}
+
+fn decide_action<R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    subject: Principal,
+    action: Id,
+    proofs: &[KeyedCapabilityProof],
+    kind: AdmissionKind,
+) -> Decision {
+    let Ok(blob): Result<Blob<SimpleArchive>, _> = blobs.get(collection) else {
+        return Decision::Undefined(vec![AdmissionDependency::Descriptor(collection)]);
+    };
+    if blob.get_handle() != collection {
+        return Decision::Unmet;
+    }
+    let Ok(facts) = TribleSet::try_from_blob(blob) else {
+        return Decision::Unmet;
+    };
+    let Some(resource) = descriptor::sole_descriptor_entity(&facts) else {
+        return Decision::Unmet;
+    };
+    let open = matches!(kind, AdmissionKind::AuthenticatedPeer).then(|| {
+        find!(definition:CapabilityHandle, pattern!(&facts, [
+            { resource @ resource_policy: _?binding },
+            { _?binding @ metadata::tag:KIND_ADMISSION_POLICY_OPEN, capability_handle:?definition },
+        ]))
+        .map(|definition| binding_invokes(blobs, definition, action))
+    });
+    let quorums = quorum_alternatives(&facts, resource).map(|(definition, threshold, roots)| {
+        let Some(mut roots) = roots else {
+            return Decision::Unmet;
+        };
+        match binding_invokes(blobs, definition, action) {
+            Decision::Met => {}
+            other => return other,
+        }
+        let mut supported = u32::from(roots.remove(&subject));
+        if supported == threshold {
+            return Decision::Met;
+        }
+        let mut pending = Vec::new(); // Only this interpretation of this binding.
+        let request = CapabilityRequest::new(collection.into(), action);
+        for proof in proofs {
+            let root = proof.root();
+            if proof.resource() != request.resource()
+                || !roots.contains(&root)
+                || !proof.names_delegate(subject)
+            {
+                continue;
+            }
+            match proof_decision(proof.verify_prefix(
+                blobs,
+                root,
+                subject,
+                request,
+                Some(SCHEME_ML_DSA_44),
+            )) {
+                Decision::Met => {
+                    roots.remove(&root);
+                    supported += 1;
+                    if supported == threshold {
+                        return Decision::Met;
+                    }
+                }
+                Decision::Unmet => {}
+                missing => pending.push((root, missing)),
+            }
+        }
+        Decision::alternatives(
+            pending
+                .into_iter()
+                .filter(|(root, _)| roots.contains(root))
+                .map(|(_, outcome)| outcome),
+        )
+    });
+    Decision::alternatives(open.into_iter().flatten().chain(quorums))
+}
+
+#[cfg(test)]
+mod tests;

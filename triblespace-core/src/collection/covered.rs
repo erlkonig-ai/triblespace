@@ -34,27 +34,31 @@ use ed25519_dalek::VerifyingKey;
 
 use crate::blob::encodings::UnknownBlob;
 use crate::blob::{BlobEncoding, IntoBlob, TryFromBlob};
-use crate::capability::{CapabilityProof, CapabilityProofId};
+use crate::capability::keyed::KeyedCapabilityProof;
+use crate::capability::{CapabilityProof, CapabilityProofId, CapabilityResource};
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
-use crate::patch::{IdentitySchema, PATCH};
+use crate::patch::{Entry, IdentitySchema, PATCH};
 use crate::repo::async_store::AsyncBlobStoreAcquire;
 use crate::repo::{
     BlobChildren, BlobInfo, BlobMetadata, BlobStoreGet, BlobStoreKeep, BlobStoreList,
-    BlobStoreMeta, BlobStorePut, CapabilityProofRead, CapabilityProofStore, PinSnapshot,
-    PinSnapshotSource, SnapshotSource, SnapshotStep, StorageClose, StorageFlush, StoreChanges,
-    StoreDependencies, StoreSnapshot, WantRead, WantRequest, WantStore,
+    BlobStoreMeta, BlobStorePut, CapabilityProofRead, CapabilityProofStore, KeyedProofRead,
+    KeyedProofStore, PinSnapshot, PinSnapshotSource, SnapshotSource, SnapshotStep, StorageClose,
+    StorageFlush, StoreChanges, StoreDependencies, StoreSnapshot, WantRead, WantRequest, WantStore,
 };
 
-use super::coverage::{Coverage, CoverageIndex, StoreWriters};
+use super::coverage::{Coverage, CoverageIndex, RecordAdmission, SourceResolution, StoreWriters};
 use super::held::{HeldBlobs, HeldIndex, HeldRead, HeldSource, HeldStore, HeldView, HeldWork};
 use super::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionStore,
-    CoverageRead,
+    CoverageRead, KeyedCommit,
 };
 
+/// Exact keyed claims and proof candidates for a collection in one observation.
+pub type KeyedReplayEvidence = (Vec<KeyedCommit>, Vec<KeyedCapabilityProof>);
+
 /// What a snapshot exposes so the index can be fed by difference.
-pub trait RecordDelta {
+pub trait RecordDelta: CollectionRead {
     /// Offer every collection record `self` holds that `since` did not -- all
     /// of them for `None` -- in a deterministic order. Consumers must fold
     /// idempotently: an occurrence-backed backend may also offer repeated
@@ -64,6 +68,23 @@ pub trait RecordDelta {
     /// snapshots without comparable occurrence identities may offer the whole
     /// current bag instead. This feed does not describe semantic removals.
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord));
+
+    /// Keyed resources whose coverage or held-inventory inputs changed, or
+    /// all keyed resources when there is no previous observation. Includes
+    /// resources with proofs but no COMMIT yet and changes in blob residency.
+    fn keyed_replay_collections(&self, _before: Option<&Self>) -> Vec<CollectionHandle> {
+        Vec::new()
+    }
+
+    /// Scoped claims and proofs for successor WRITE decisions and held
+    /// inventory. Proofs can precede every claim. Backends without keyed
+    /// evidence have nothing to offer.
+    fn keyed_replay_evidence(
+        &self,
+        _collection: CollectionHandle,
+    ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
+        Ok(Default::default())
+    }
 }
 
 /// A store whose snapshots carry the coverage index, maintained here.
@@ -97,6 +118,7 @@ pub struct Covered<S: SnapshotSource> {
 struct Memo {
     index: CoverageIndex,
     settled: BTreeSet<CollectionHandle>,
+    keyed_settled: PATCH<32, IdentitySchema>,
 }
 
 impl<S: SnapshotSource> Covered<S> {
@@ -207,7 +229,7 @@ where
         let Some((fed, last)) = &self.last else {
             return std::sync::Arc::new(std::sync::Mutex::new(Memo {
                 index: CoverageIndex::with_host(self.host.map(|host| Inline::new(host.to_bytes()))),
-                settled: BTreeSet::new(),
+                ..Memo::default()
             }));
         };
         // Equal observed inputs may share lazy work, even when an older
@@ -221,6 +243,11 @@ where
             return std::sync::Arc::clone(last);
         }
         let mut memo = last.lock().expect("coverage memo is not poisoned").clone();
+        if !memo.keyed_settled.is_empty() {
+            for collection in now.keyed_replay_collections(Some(fed)) {
+                memo.keyed_settled.remove(&collection.raw);
+            }
+        }
         // A blob matters only as the descriptor some parked record is waiting
         // on; when nothing waits, the blob walk is skipped entirely.
         if memo.index.parked_on_lineages() > 0 {
@@ -343,6 +370,30 @@ impl<S: SnapshotSource + CapabilityProofStore> CapabilityProofStore for Covered<
 
     fn insert_proof(&mut self, proof: CapabilityProof) -> Result<(), Self::InsertError> {
         self.inner.insert_proof(proof)
+    }
+}
+
+impl<S: SnapshotSource + KeyedProofStore> KeyedProofStore for Covered<S> {
+    type KeyedInsertError = S::KeyedInsertError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
+        self.inner.insert_keyed_proof(proof)
+    }
+}
+
+impl<S: SnapshotSource + crate::repo::KeyedCommitStore> crate::repo::KeyedCommitStore
+    for Covered<S>
+{
+    type KeyedCommitInsertError = S::KeyedCommitInsertError;
+
+    fn insert_keyed_commit(
+        &mut self,
+        commit: &KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.inner.insert_keyed_commit(commit)
     }
 }
 
@@ -519,7 +570,86 @@ impl<T> CoveredSnapshot<T> {
     }
 }
 
-impl<T: CollectionRead + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
+#[cfg(test)]
+impl<T> CoveredSnapshot<T> {
+    /// A view over `inner` sharing this snapshot's memo, as a later read of
+    /// the same observation would. Lets a test make one read fail.
+    pub(crate) fn sharing_memo<U>(&self, inner: U) -> CoveredSnapshot<U> {
+        CoveredSnapshot {
+            inner,
+            memo: std::sync::Arc::clone(&self.memo),
+            held: std::sync::Arc::clone(&self.held),
+            locators: std::sync::Arc::default(),
+        }
+    }
+}
+
+impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
+    /// Redecide the keyed claims of `collections` not yet settled here.
+    /// Whether a claim the carried memo had accepted is no longer accepted:
+    /// its foundation was believed into rows no redecision retracts, so the
+    /// caller starts over with [`Self::forget`].
+    ///
+    /// Every collection's evidence is read before any keyed decision
+    /// changes, so a failed read changes none: no collection is marked
+    /// settled over a loss its caller never learns of.
+    fn settle_keyed(
+        &self,
+        memo: &mut Memo,
+        writers: &StoreWriters<'_, T>,
+        collections: impl IntoIterator<Item = CollectionHandle>,
+    ) -> Result<bool, T::RecordsError> {
+        let mut evidence = Vec::new();
+        for collection in collections {
+            if memo.keyed_settled.get(&collection.raw).is_some() {
+                continue;
+            }
+            evidence.push((collection, self.inner.keyed_replay_evidence(collection)?));
+        }
+        let mut lost = false;
+        for (collection, (commits, proofs)) in evidence {
+            let accepted: Vec<super::KeyedCommit> = memo
+                .index
+                .accepted_keyed_commits_in(collection)
+                .copied()
+                .collect();
+            memo.index.clear_keyed_in(collection);
+            if commits.is_empty() {
+                lost |= !accepted.is_empty();
+                continue;
+            }
+            let source = writers.source(collection);
+            for commit in commits {
+                use super::successor::{decide_write, AdmissionDependency};
+                use crate::capability::QuorumOutcome;
+                let decision = match source {
+                    SourceResolution::Root => {
+                        decide_write(&self.inner, collection, &commit, &proofs)
+                    }
+                    SourceResolution::Missing(handle) => {
+                        QuorumOutcome::Undefined(vec![AdmissionDependency::Descriptor(handle)])
+                    }
+                    _ => QuorumOutcome::Unmet,
+                };
+                memo.index.observe_keyed_commit(&commit, decision);
+            }
+            lost |= memo.index.lost_keyed_acceptance(collection, &accepted);
+            memo.keyed_settled.insert(&Entry::new(&collection.raw));
+        }
+        Ok(lost)
+    }
+
+    /// Drop everything this snapshot's memo carried, keeping its host, so
+    /// every lineage is decided again from this snapshot alone, exactly as
+    /// a fresh view of it would be. Only a lost acceptance needs this; older
+    /// snapshots keep their own memos and results.
+    fn forget(memo: &mut Memo) {
+        *memo = Memo {
+            index: CoverageIndex::with_host(memo.index.host()),
+            ..Memo::default()
+        };
+    }
+
     /// Offer every record of `collections` this memo has not seen to the
     /// index, selected from the store's own by-collection index, then decide
     /// everything fresh for them. Records of a collection already settled
@@ -540,8 +670,14 @@ impl<T: CollectionRead + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> 
             }
             memo.settled.extend(collections.iter().copied());
         }
-        memo.index
-            .settle_collections(&StoreWriters::new(&self.inner), collections);
+        let writers = StoreWriters::new(&self.inner);
+        memo.index.settle_collections(&writers, collections);
+        if self.settle_keyed(memo, &writers, collections.iter().copied())? {
+            // Nothing was accepted after forgetting, so nothing can be lost
+            // on the second pass.
+            Self::forget(memo);
+            return self.settle_lineage(memo, collections);
+        }
         Ok(())
     }
 
@@ -552,6 +688,15 @@ impl<T: CollectionRead + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> 
     /// call site.)
     pub fn coverage_index(&self) -> CoverageIndex {
         let mut memo = self.memo.lock().expect("coverage memo is not poisoned");
+        while self.settle_everything(&mut memo) {
+            Self::forget(&mut memo);
+        }
+        memo.index.clone()
+    }
+
+    /// Decide every collection of this prefix into `memo`; whether a keyed
+    /// acceptance the memo carried was lost (see [`Self::settle_keyed`]).
+    fn settle_everything(&self, memo: &mut Memo) -> bool {
         let mut all = BTreeSet::new();
         if let Ok(records) = self.inner.records() {
             for record in records.flatten() {
@@ -562,9 +707,17 @@ impl<T: CollectionRead + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> 
             }
         }
         memo.settled.extend(all.iter().copied());
-        memo.index
-            .settle(&StoreWriters::new(&self.inner), std::iter::empty(), false);
-        memo.index.clone()
+        let writers = StoreWriters::new(&self.inner);
+        memo.index.settle(&writers, std::iter::empty(), false);
+        // As with the legacy diagnostic enumeration, ordinary scoped reads
+        // report malformed selected evidence through their fallible API.
+        let mut lost = false;
+        for collection in self.inner.keyed_replay_collections(None) {
+            lost |= self
+                .settle_keyed(memo, &writers, [collection])
+                .unwrap_or(false);
+        }
+        lost
     }
 
     /// The published half of the whole index: which foundation commits each
@@ -588,7 +741,7 @@ impl<T> std::ops::DerefMut for CoveredSnapshot<T> {
     }
 }
 
-impl<T: CollectionRead + BlobStoreGet + CapabilityProofRead> CoverageRead for CoveredSnapshot<T> {
+impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoverageRead for CoveredSnapshot<T> {
     /// Decide this lineage's records if nobody has yet, against this prefix,
     /// and hand out the index as it stands: a persistent-root clone whose
     /// rows for the lineage are complete and whose other lineages may still
@@ -617,6 +770,18 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         self.inner
             .for_each_record_since(since.map(|since| &since.inner), each)
+    }
+
+    fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+        self.inner
+            .keyed_replay_collections(before.map(|before| &before.inner))
+    }
+
+    fn keyed_replay_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
+        self.inner.keyed_replay_evidence(collection)
     }
 }
 
@@ -787,6 +952,28 @@ impl<T: CapabilityProofRead> CapabilityProofRead for CoveredSnapshot<T> {
 
     fn proof(&self, id: CapabilityProofId) -> Result<Option<CapabilityProof>, Self::ProofsError> {
         self.inner.proof(id)
+    }
+}
+
+impl<T: KeyedProofRead> KeyedProofRead for CoveredSnapshot<T> {
+    type KeyedProofsError = T::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.inner.keyed_proofs(resource)
+    }
+}
+
+impl<T: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for CoveredSnapshot<T> {
+    type KeyedCommitsError = T::KeyedCommitsError;
+
+    fn keyed_commits(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<Vec<KeyedCommit>, Self::KeyedCommitsError> {
+        self.inner.keyed_commits(collection)
     }
 }
 

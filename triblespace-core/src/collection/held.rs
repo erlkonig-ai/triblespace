@@ -11,8 +11,8 @@
 //! `held(C)` is every readable blob reachable from C's *roots*: its *seeds*
 //! and the memberships peers reported (below). The seeds are the blobs C's
 //! replicated records name: the descriptor, each COMMIT's data and metadata
-//! archive, each DERIVE's output, and the capability definitions named by the
-//! proofs C's authorization evidence keeps ([`validate_proof_evidence`], the
+//! archive, keyed COMMIT keys/signatures, each DERIVE's output, and the
+//! operands named by the proofs C's authorization evidence keeps ([`validate_proof_evidence`], the
 //! predicate the sync host applies: over C from one of C's policy roots; a
 //! proof whose collection descriptor arrives later is judged on its arrival).
 //! A proof over any other resource, and a valid proof irrelevant to C, seeds
@@ -568,7 +568,7 @@ fn seeds_of(record: &CollectionRecord) -> Option<Vec<Raw>> {
     }
 }
 
-/// Seeds contributed by proofs, and descriptors not resident yet.
+/// Seeds read by the driver (proofs and keyed records), and absent descriptors.
 struct ProofSeeds {
     seeds: Vec<(CollectionHandle, Raw)>,
     /// Collection descriptors that are not resident: their arrival lets a
@@ -579,11 +579,12 @@ struct ProofSeeds {
 
 /// Capability definitions named by the proofs each of `collections` keeps as
 /// authorization evidence ([`validate_proof_evidence`]). `Err` when the
-/// proofs cannot be read.
+/// evidence cannot be read. Keyed COMMIT seeds share this driver step because
+/// decoding their indexed frame bodies must also happen outside the held lock.
 fn proof_seeds<T: HeldSource>(
     snapshot: &T,
     collections: &BTreeSet<CollectionHandle>,
-) -> Result<ProofSeeds, T::ProofsError> {
+) -> Result<ProofSeeds, ()> {
     let mut found = ProofSeeds {
         seeds: Vec::new(),
         unrouted: Vec::new(),
@@ -595,8 +596,8 @@ fn proof_seeds<T: HeldSource>(
     // when a proof first names their collection. One not resident yet judges
     // nothing until it arrives.
     let mut descriptors: BTreeMap<CollectionHandle, Option<TribleSet>> = BTreeMap::new();
-    for proof in snapshot.proofs()? {
-        let proof = proof?;
+    for proof in snapshot.proofs().map_err(|_| ())? {
+        let proof = proof.map_err(|_| ())?;
         // Only the proof's own resource can keep it, when that resource is a
         // tracked collection; the predicate decides.
         let collection: CollectionHandle = Inline::new(proof.resource().into_bytes());
@@ -616,6 +617,47 @@ fn proof_seeds<T: HeldSource>(
         if validate_proof_evidence(collection, descriptor, &proof).is_ok() {
             for handle in proof.blob_references() {
                 found.seeds.push((collection, handle.raw));
+            }
+        }
+    }
+    for &collection in collections {
+        let (commits, proofs) = snapshot.keyed_replay_evidence(collection).map_err(|_| ())?;
+        // A claim's dependencies belong to raw inventory before admission,
+        // just like legacy COMMITs. No blob is read while observing the store.
+        for commit in commits {
+            found.seeds.extend(
+                commit
+                    .blob_references()
+                    .into_iter()
+                    .map(|handle| (collection, handle.raw)),
+            );
+        }
+        if proofs.is_empty() {
+            continue;
+        }
+        let descriptor = descriptors.entry(collection).or_insert_with(|| {
+            let facts = snapshot.get::<TribleSet, SimpleArchive>(collection).ok();
+            if facts.is_none() && !snapshot.contains_blob(collection).unwrap_or(false) {
+                found.unrouted.push(collection.raw);
+            }
+            facts
+        });
+        let Some(descriptor) = descriptor else {
+            continue;
+        };
+        let roots = super::successor::ml_dsa_44_quorum_roots(descriptor);
+        for proof in proofs {
+            // Evidence for C must name C and start at one of its roots.
+            // A valid individual share is retained without requiring quorum.
+            if proof.resource() == collection.into()
+                && roots.contains(&proof.root())
+                && proof.verify_signatures(snapshot).is_ok()
+            {
+                found.seeds.extend(
+                    proof
+                        .blob_references()
+                        .map(|handle| (collection, handle.raw)),
+                );
             }
         }
     }
@@ -858,7 +900,7 @@ impl<T: HeldSource> State<T> {
         &mut self,
         judged: &BTreeSet<CollectionHandle>,
         read_at: u64,
-        found: Result<ProofSeeds, T::ProofsError>,
+        found: Result<ProofSeeds, ()>,
     ) {
         let woken = |state: &Self, collection: &Raw| {
             state
@@ -957,6 +999,16 @@ impl<T: HeldSource> HeldIndex<T> {
         let at = state.fed_count + 1;
 
         if let Some(fed) = state.fed.take() {
+            // The keyed frame index reports exact changed resources, including
+            // proof-only resources and arrivals of detached signing material.
+            // Let the driver read their bodies outside the held lock.
+            for collection in now.keyed_replay_collections(Some(&fed)) {
+                if state.held.get(&collection.raw).is_some() {
+                    state
+                        .unjudged
+                        .replace(&Entry::with_value(&collection.raw, at));
+                }
+            }
             if changes.contains(StoreChanges::COLLECTION_RECORDS) {
                 // Scratch: the seeds of the new records of settled
                 // collections, with their collections.

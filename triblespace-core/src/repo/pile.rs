@@ -87,12 +87,14 @@ mod prefix_tests;
 mod record_kind;
 mod record_index;
 mod repair;
+mod successor;
 mod turnstile;
 #[cfg(test)]
 mod turnstile_tests;
 use record_index::CollectionRecordIndex;
 pub use record_kind::{described_kinds, description_blobs, RecordKind, KIND_PILE_RECORD};
 pub use repair::{RepairDefect, RepairStep, ResyncingRecords, SkippedRange};
+pub use successor::SuccessorWriteError;
 
 /// Self-description handle of the physical pile frame used for `record`.
 ///
@@ -3046,10 +3048,10 @@ pub struct PileFile {
     opaque_records: usize,
     /// Byte ranges `(offset, len)` of every opaque frame in the applied prefix,
     /// in file order. A retained rewrite copies them by their own length and
-    /// keeps whatever resident blob they may name; a later binary that knows
-    /// the kind reads them from the rewritten pile exactly as it would have
-    /// from the source.
-    opaque_frames: Vec<(usize, usize)>,
+    /// keeps whatever resident blob they may name.
+    opaque_frames: Arc<Vec<(usize, usize)>>,
+    /// Successor claims and proofs selected by exact collection or resource.
+    keyed_frames: successor::KeyedFrameIndex,
     /// Byte ranges `(offset, len)` of every retired capability-proof frame in
     /// the applied prefix, in file order. Inert to replay, but capability
     /// records, so a retained rewrite copies them exactly too. Shared with
@@ -3100,6 +3102,7 @@ pub struct PileFileSnapshot {
     mmap: Arc<MmapRaw>,
     covered_len: usize,
     opaque_records: usize,
+    keyed_frames: successor::KeyedFrameIndex,
     /// Physical occurrences keyed by `hash || offset_be`.
     ///
     /// Projecting this relation at its 32-byte segment boundary is the
@@ -3139,6 +3142,7 @@ impl PileFileSnapshot {
         mmap: Arc<MmapRaw>,
         covered_len: usize,
         opaque_records: usize,
+        keyed_frames: successor::KeyedFrameIndex,
         blobs: PileBlobIndex,
         collection_records: CollectionRecordIndex,
         legacy_collection_headers: LegacyCollectionHeaderIndex,
@@ -3152,6 +3156,7 @@ impl PileFileSnapshot {
             mmap,
             covered_len,
             opaque_records,
+            keyed_frames,
             blobs,
             collection_records,
             legacy_collection_headers,
@@ -3492,10 +3497,13 @@ impl super::StoreSnapshot for PileFileSnapshot {
         }
         if !Arc::ptr_eq(&self.record_origin, &previous.record_origin)
             || previous.collection_records != self.collection_records
+            || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
         {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
         }
-        if previous.capability_proofs != self.capability_proofs {
+        if previous.capability_proofs != self.capability_proofs
+            || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Proof)
+        {
             changes = changes.union(super::StoreChanges::CAPABILITY_PROOFS);
         }
         if previous.wants != self.wants {
@@ -3516,12 +3524,25 @@ impl super::StoreSnapshot for PileFileSnapshot {
             !self
                 .collection_records
                 .shares_root(&previous.collection_records)
+                || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
         } else {
-            dependencies.records.iter().any(|selector| {
-                !self
+            let mut native_changed = false;
+            for selector in dependencies.records.iter() {
+                native_changed |= !self
                     .collection_records
-                    .shares_selected(&previous.collection_records, &selector)
-            })
+                    .shares_selected(&previous.collection_records, &selector);
+                match selector {
+                    CollectionRecordSelector::Collection(collection) => {
+                        changes = changes.union(self.keyed_coverage_changes(previous, collection));
+                    }
+                    // Keyed claims are foundations of their collection too.
+                    CollectionRecordSelector::Foundations(collection) => {
+                        native_changed |= self.keyed_commits_changed(previous, collection);
+                    }
+                    _ => {}
+                }
+            }
+            native_changed
         };
         if records_changed {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
@@ -3539,9 +3560,10 @@ impl super::StoreSnapshot for PileFileSnapshot {
             changes = changes.union(super::StoreChanges::BLOBS);
         }
         if dependencies.capability_proofs
-            && !self
+            && (!self
                 .capability_proofs
                 .shares_root(&previous.capability_proofs)
+                || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Proof))
         {
             changes = changes.union(super::StoreChanges::CAPABILITY_PROOFS);
         }
@@ -4049,7 +4071,8 @@ impl PileFile {
             legacy_collection_headers: LegacyCollectionHeaderIndex::new(),
             retired_equations: CollectionOccurrenceIndex::new(),
             opaque_records: 0,
-            opaque_frames: Vec::new(),
+            opaque_frames: Arc::new(Vec::new()),
+            keyed_frames: PATCH::new(),
             retired_proof_frames: Arc::new(Vec::new()),
             exact_frame_digests: PATCH::<32, IdentitySchema>::new(),
             wants: PATCH::<WANT_REQUEST_BYTES_LEN, IdentitySchema>::new(),
@@ -4140,6 +4163,7 @@ impl PileFile {
             self.mmap.clone(),
             self.applied_length,
             self.opaque_records,
+            self.keyed_frames.clone(),
             self.blobs.clone(),
             self.collection_records.clone(),
             self.legacy_collection_headers.clone(),
@@ -4347,15 +4371,23 @@ impl PileFile {
                 Applied::RetiredCollectionEquation
             }
             PileRecordContent::RetiredCollectionDeriveV4 => Applied::RetiredCollectionDeriveV4,
-            PileRecordContent::Opaque { .. } => {
+            PileRecordContent::Opaque { kind } => {
                 self.opaque_records = self
                     .opaque_records
                     .checked_add(1)
                     .expect("opaque pile-record count overflow");
                 let frame_len = next_applied_length - start_offset;
-                self.opaque_frames.push((start_offset, frame_len));
+                Arc::make_mut(&mut self.opaque_frames).push((start_offset, frame_len));
+                let digest = blake3::hash(&slice[..frame_len]);
+                successor::index_keyed_frame(
+                    &mut self.keyed_frames,
+                    kind,
+                    &digest,
+                    &slice[..frame_len],
+                    start_offset,
+                );
                 self.exact_frame_digests
-                    .insert(&Entry::new(blake3::hash(&slice[..frame_len]).as_bytes()));
+                    .insert(&Entry::new(digest.as_bytes()));
                 Applied::Opaque
             }
         };
@@ -4599,6 +4631,7 @@ impl PileFile {
             std::ptr::drop_in_place(&mut this.legacy_collection_headers);
             std::ptr::drop_in_place(&mut this.retired_equations);
             std::ptr::drop_in_place(&mut this.opaque_frames);
+            std::ptr::drop_in_place(&mut this.keyed_frames);
             std::ptr::drop_in_place(&mut this.retired_proof_frames);
             std::ptr::drop_in_place(&mut this.exact_frame_digests);
             std::ptr::drop_in_place(&mut this.wants);
@@ -4982,12 +5015,11 @@ impl PileFile {
     }
 
     /// Append one frame whose kind this binary does not model, or one retired
-    /// capability proof, exactly as it was read, unless this pile already
-    /// holds a byte-identical one.
+    /// capability proof, unless this pile already holds a byte-identical one.
     ///
-    /// This is an internal physical-rewrite primitive. The frame is
-    /// self-delimiting, so a reader of this pile skips or decodes it exactly
-    /// as a reader of the source would; nothing about it is interpreted here.
+    /// The frame is self-delimiting. Physical rewrites supply existing frame
+    /// bytes, and the explicit successor writer supplies canonical frames.
+    /// This append path does not interpret their authority.
     fn preserve_exact_frame(&mut self, frame: &[u8]) -> Result<(), CollectionInsertError> {
         let retired_proof = matches!(
             decode_record(frame, 0),
@@ -5037,6 +5069,17 @@ impl PileFile {
 }
 
 impl crate::collection::covered::RecordDelta for PileFileSnapshot {
+    fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+        PileFileSnapshot::keyed_replay_collections(self, before)
+    }
+
+    fn keyed_replay_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedReplayEvidence, ReadError> {
+        PileFileSnapshot::keyed_replay_evidence(self, collection)
+    }
+
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         // Offsets are comparable only within the same append-only source.
         // Independent observations offer the current bag to this idempotent
@@ -10087,8 +10130,8 @@ mod tests {
     }
 
     /// A KEYED COMMIT framed as a current record (recovery prefix, the
-    /// complete 192-byte record, zero padding to one block). Nothing writes
-    /// these yet; this reader does not know the kind and must cross it.
+    /// complete 192-byte record, zero padding to one block). Ordinary replay
+    /// crosses these frames without offering them to legacy collection readers.
     #[test]
     fn keyed_commit_records_are_opaque_to_this_reader() {
         use crate::collection::records::{KeyedCommit, KIND_COLLECTION_KEYED_COMMIT};
@@ -10652,7 +10695,7 @@ mod tests {
         assert!(destination_after.ends_with(&frame));
         let frame_offset = destination_after.len() - frame.len();
         assert_eq!(destination.opaque_records, 1);
-        assert_eq!(destination.opaque_frames, vec![(frame_offset, frame.len())]);
+        assert_eq!(*destination.opaque_frames, vec![(frame_offset, frame.len())]);
         let carried: Blob<UnknownBlob> = destination.snapshot().unwrap().get(retained).unwrap();
         assert_eq!(carried.bytes.as_ref(), b"possibly owned");
         let stats = source
@@ -10671,7 +10714,7 @@ mod tests {
         let mut reopened = Pile::open(&destination_path).unwrap();
         reopened.refresh().unwrap();
         assert_eq!(reopened.opaque_records, 1);
-        assert_eq!(reopened.opaque_frames, vec![(frame_offset, frame.len())]);
+        assert_eq!(*reopened.opaque_frames, vec![(frame_offset, frame.len())]);
         reopened.close().unwrap();
 
         // The fence is Yard-wide: an opaque record in the young generation
