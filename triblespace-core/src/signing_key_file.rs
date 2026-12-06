@@ -47,6 +47,9 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+#[cfg(unix)]
+pub mod switch;
+
 #[cfg(target_vendor = "apple")]
 mod platform_acl {
     use std::ffi::c_void;
@@ -992,6 +995,29 @@ impl ParentDirectory {
         let status = unsafe { status.assume_init() };
         #[allow(clippy::unnecessary_cast)]
         Ok(Some((status.st_dev as u64, status.st_ino as u64)))
+    }
+
+    /// Open an existing name for appending, without following a symlink.
+    #[cfg(unix)]
+    fn open_append(&self, file_name: &OsStr) -> io::Result<File> {
+        let file_name = unix_name(file_name)?;
+        // SAFETY: the arguments remain valid for the duration of the call.
+        let descriptor = unsafe {
+            libc::openat(
+                self.file.as_raw_fd(),
+                file_name.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_APPEND
+                    | libc::O_CLOEXEC
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK,
+            )
+        };
+        if descriptor == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new owned descriptor.
+        Ok(unsafe { File::from_raw_fd(descriptor) })
     }
 
     /// Atomically replace `to` with `from`.

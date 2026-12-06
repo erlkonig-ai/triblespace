@@ -81,6 +81,64 @@ pub enum Command {
         /// Key file to convert.
         path: PathBuf,
     },
+    /// The cutover's key switch, driven by a frozen manifest and the cutover
+    /// journal beside the key.
+    ///
+    /// Moves the retired Ed25519 key from self.key to self.ed25519.key and the
+    /// prepared key from self.key.next to self.key, by no-replace links and
+    /// unlinks of names whose file another name still holds. The direction is
+    /// the journal's last intent. Every argument is explicit; there is no
+    /// default directory or manifest. Unix only.
+    #[cfg(unix)]
+    Switch {
+        /// The directory holding self.key, self.ed25519.key, self.key.next and
+        /// the journal; it must be the one the manifest names for HOST.
+        #[arg(long)]
+        dir: PathBuf,
+        /// The frozen manifest. M, the digest every journal record carries, is
+        /// the BLAKE3 digest of this file.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// This host's row in the manifest.
+        #[arg(long)]
+        host: String,
+        #[command(subcommand)]
+        action: SwitchAction,
+    },
+}
+
+/// What `switch` does.
+#[cfg(unix)]
+#[derive(Parser)]
+pub enum SwitchAction {
+    /// Print the journal reading and the state of the names. Changes nothing.
+    Status,
+    /// Create the journal. The names must be at state 1 and no journal may
+    /// exist.
+    Init,
+    /// Append an intent.
+    Intent {
+        #[command(subcommand)]
+        direction: IntentDirection,
+    },
+    /// Walk to the state the last intent asks for: 5 forward, 1 back.
+    Run,
+    /// Append the decision D. Needs a forward intent and state 5. After it a
+    /// rollback intent is refused.
+    ForwardOnly,
+}
+
+#[cfg(unix)]
+#[derive(Parser)]
+pub enum IntentDirection {
+    /// Walk forward to state 5.
+    Forward,
+    /// Walk back to state 1.
+    Rollback {
+        /// Who authorised the rollback (the coordinator's decision).
+        #[arg(long)]
+        authorised_by: String,
+    },
 }
 
 fn scheme_name(scheme: Id) -> &'static str {
@@ -201,7 +259,20 @@ pub fn run(command: Command) -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(unix)]
+        Command::Switch {
+            dir,
+            manifest,
+            host,
+            action,
+        } => run_switch(&dir, &manifest, &host, action),
     }
+}
+
+#[cfg(unix)]
+fn run_switch(dir: &Path, manifest: &Path, host: &str, action: SwitchAction) -> Result<()> {
+    let _ = (dir, manifest, host, action);
+    bail!("not implemented")
 }
 
 /// Load a signing key from an explicit path, the TRIBLES_SIGNING_KEY env var,
