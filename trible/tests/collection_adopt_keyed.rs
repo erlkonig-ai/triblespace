@@ -18,7 +18,6 @@ use tempfile::TempDir;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::blob::{Blob, IntoBlob};
 use triblespace_core::capability::capability_action;
-use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::capability::policy::AdmissionPolicy;
 use triblespace_core::collection::migration::{carry_keyed, CommitPair, KeyedSigner};
 use triblespace_core::collection::successor::quorum_binding;
@@ -33,7 +32,7 @@ use triblespace_core::metadata;
 use triblespace_core::repo::pile::Pile;
 use triblespace_core::repo::{BlobStorePut, SnapshotSource};
 use triblespace_core::signing::{
-    Signer, SigningPublicKey, SigningSignature, SCHEME_ED25519, SCHEME_ML_DSA_44,
+    SigningPublicKey, SigningSignature, SCHEME_ED25519, SCHEME_ML_DSA_44,
 };
 use triblespace_core::trible::Fragment;
 
@@ -138,7 +137,11 @@ impl Fixture {
         let adopter =
             triblespace_core::signing_key_file::init_typed(&adopter_key, SCHEME_ML_DSA_44).unwrap();
         let legacy = SigningKey::from_bytes(&[9; 32]);
-        let other = Signer::ml_dsa_44_from_seed(&[0x31; 32]).unwrap();
+        // The other signer's key is a typed file, so the Granted case can
+        // issue its grant through the command line.
+        let other_key = dir.path().join("other.key");
+        let other =
+            triblespace_core::signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44).unwrap();
 
         let rows = [
             row(0xA0),
@@ -181,17 +184,6 @@ impl Fixture {
                 .unwrap();
         }
         pile.put::<SigningPublicKey, _>(other.public_key()).unwrap();
-        if successor == Successor::Granted {
-            let (proof, signature) = KeyedCapabilityProof::new(
-                target.handle().into(),
-                &other,
-                write_capability(),
-                adopter.public_key().get_handle(),
-            )
-            .unwrap();
-            pile.put::<SigningSignature, _>(signature).unwrap();
-            pile.insert_keyed_proof(&proof).unwrap();
-        }
         carry_keyed(
             &mut pile,
             target.handle(),
@@ -200,6 +192,26 @@ impl Fixture {
         )
         .unwrap();
         pile.close().unwrap();
+        if successor == Successor::Granted {
+            // The root issues the adopter's WRITE grant with the ordinary
+            // command, on the closed pile; adoption reopens it.
+            let output = trible()
+                .args(["pile", "collection", "grant-write"])
+                .arg(&path)
+                .arg(handle_text(target.handle()))
+                .arg(hex::encode(adopter.public_key().get_handle().raw))
+                .arg("--key")
+                .arg(&other_key)
+                .output()
+                .unwrap();
+            let output_text = text(&output);
+            assert!(output.status.success(), "{output_text}");
+            assert!(output_text.contains("(stored)"), "{output_text}");
+            assert!(
+                output_text.contains("recipient admitted for WRITE: yes"),
+                "{output_text}"
+            );
+        }
 
         Self {
             _dir: dir,
