@@ -253,21 +253,22 @@ fn a_resumed_keyed_adopt_signs_each_pair_once_and_a_second_apply_nothing() {
     let resumed = fixture.adopt(&["--apply"]);
     let resumed_text = text(&resumed);
     assert!(resumed.status.success(), "{resumed_text}");
-    assert!(
-        resumed_text.contains("appended 4 record(s)"),
-        "{resumed_text}"
-    );
-
+    // The identity check first: per content pair under the adopter's handle,
+    // so a re-signed pair (two) and a skipped one (none) each name themselves.
     let settled = fixture.claims();
-    for pair in p {
+    for (name, pair) in ["A", "B", "C", "D", "E1", "E2"].iter().zip(p) {
         assert_eq!(
             settled.get(&(*pair, fixture.adopter)).copied(),
             Some(1),
-            "exactly one adopter claim for {pair:?}: {settled:?}"
+            "exactly one adopter claim for pair {name}: {settled:?}"
         );
     }
     assert_eq!(settled.get(&(p[0], fixture.other)).copied(), Some(1));
     assert_eq!(settled.len(), 7);
+    assert!(
+        resumed_text.contains("appended 4 record(s)"),
+        "{resumed_text}"
+    );
 
     let again = fixture.adopt(&["--apply"]);
     let again_text = text(&again);
