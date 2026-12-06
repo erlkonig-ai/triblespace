@@ -1,10 +1,23 @@
-//! Durable Ed25519 signing-key files.
+//! Durable signing-key files.
 //!
 //! Loading and initialization are deliberately separate operations. Ordinary
 //! loading never creates a key or falls back to an ephemeral identity. Explicit
 //! initialization writes a private mode-0600 temporary file without an
 //! access-granting ACL beside the destination, makes its contents durable, and
 //! installs it atomically without replacing an existing winner.
+//!
+//! Two encodings exist. The untyped legacy file is exactly 64 hexadecimal
+//! characters of an Ed25519 key, read by [`load_existing`] and written by
+//! [`init`]. A typed file names its format version and signature scheme and
+//! carries the key's handle as a consistency check:
+//!
+//! ```text
+//! triblespace-signing-key-v1:<SCHEME, 32 uppercase hex>:<secret, lowercase hex>:<HANDLE, 64 uppercase hex>
+//! ```
+//!
+//! It is read by [`load_typed`] and written by [`init_typed`] and
+//! [`convert_ed25519_in_place`]. The typed loader refuses an untyped file with
+//! [`Error::LegacyUntyped`]; no loader infers a scheme from a length.
 
 use std::env;
 use std::error::Error as StdError;
@@ -16,6 +29,9 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
+
+use crate::id::{Id, RawId};
+use crate::signing::{Signer, SigningFailed, SCHEME_ED25519, SCHEME_ML_DSA_44};
 use rand::RngCore;
 use zeroize::Zeroizing;
 
@@ -304,6 +320,7 @@ pub enum Operation {
     RemoveTemporary,
     OpenParent,
     SyncParent,
+    Remove,
 }
 
 impl fmt::Display for Operation {
@@ -322,6 +339,7 @@ impl fmt::Display for Operation {
             Self::RemoveTemporary => "remove temporary file for",
             Self::OpenParent => "open parent directory of",
             Self::SyncParent => "sync parent directory of",
+            Self::Remove => "remove",
         };
         f.write_str(label)
     }
@@ -353,6 +371,37 @@ pub enum Error {
     Entropy { source: rand::Error },
     /// All bounded same-directory temporary names already existed.
     TemporaryNameExhausted { path: PathBuf },
+    /// A typed key file is not in the one canonical spelling of its format
+    /// version.
+    InvalidTypedFormat { path: PathBuf },
+    /// A typed key file names a format version this build does not know.
+    UnsupportedVersion { path: PathBuf },
+    /// A typed key file, or a request, names a signature scheme this build
+    /// cannot sign with.
+    UnsupportedScheme { path: PathBuf, scheme: RawId },
+    /// A typed key file's handle field is not the handle of the key it holds.
+    HandleMismatch { path: PathBuf },
+    /// The typed loader found an untyped legacy key file. It is never loaded
+    /// under a guessed scheme; convert it explicitly.
+    LegacyUntyped { path: PathBuf },
+    /// An existing typed key file holds a key of another scheme than the one
+    /// requested.
+    SchemeMismatch {
+        path: PathBuf,
+        expected: RawId,
+        found: RawId,
+    },
+    /// A typed key file holds a key whose handle is not the expected one.
+    UnexpectedHandle {
+        path: PathBuf,
+        expected: [u8; 32],
+        found: [u8; 32],
+    },
+    /// The scheme could not derive a key from the stored secret.
+    KeyDerivation { path: PathBuf },
+    /// An in-place conversion found a name holding another identity, a typed
+    /// key of another scheme, or a typed legacy backup.
+    ConversionConflict { path: PathBuf },
 }
 
 impl Error {
@@ -416,6 +465,65 @@ impl fmt::Display for Error {
                 "could not reserve a temporary file beside {}",
                 path.display()
             ),
+            Self::InvalidTypedFormat { path } => write!(
+                f,
+                "signing-key file {} is not a canonical typed key file",
+                path.display()
+            ),
+            Self::UnsupportedVersion { path } => write!(
+                f,
+                "signing-key file {} has a format version this build does not support",
+                path.display()
+            ),
+            Self::UnsupportedScheme { path, scheme } => write!(
+                f,
+                "signing-key file {} names signature scheme {}, which this build cannot sign with",
+                path.display(),
+                hex::encode_upper(scheme)
+            ),
+            Self::HandleMismatch { path } => write!(
+                f,
+                "signing-key file {} has a handle field that does not match its key",
+                path.display()
+            ),
+            Self::LegacyUntyped { path } => write!(
+                f,
+                "signing-key file {} is an untyped legacy Ed25519 key; convert it explicitly with `trible pile signing-key convert --scheme ed25519 {}`",
+                path.display(),
+                path.display()
+            ),
+            Self::SchemeMismatch {
+                path,
+                expected,
+                found,
+            } => write!(
+                f,
+                "signing-key file {} holds a key of scheme {}, not the requested {}",
+                path.display(),
+                hex::encode_upper(found),
+                hex::encode_upper(expected)
+            ),
+            Self::UnexpectedHandle {
+                path,
+                expected,
+                found,
+            } => write!(
+                f,
+                "signing-key file {} holds handle {}, expected {}",
+                path.display(),
+                hex::encode_upper(found),
+                hex::encode_upper(expected)
+            ),
+            Self::KeyDerivation { path } => write!(
+                f,
+                "could not derive a key from signing-key file {}",
+                path.display()
+            ),
+            Self::ConversionConflict { path } => write!(
+                f,
+                "signing-key conversion stopped: {} holds another identity, scheme or encoding than the key being converted",
+                path.display()
+            ),
         }
     }
 }
@@ -430,7 +538,16 @@ impl StdError for Error {
             | Self::InsecureAccessControlList { .. }
             | Self::InvalidFormat { .. }
             | Self::InvalidPath { .. }
-            | Self::TemporaryNameExhausted { .. } => None,
+            | Self::TemporaryNameExhausted { .. }
+            | Self::InvalidTypedFormat { .. }
+            | Self::UnsupportedVersion { .. }
+            | Self::UnsupportedScheme { .. }
+            | Self::HandleMismatch { .. }
+            | Self::LegacyUntyped { .. }
+            | Self::SchemeMismatch { .. }
+            | Self::UnexpectedHandle { .. }
+            | Self::KeyDerivation { .. }
+            | Self::ConversionConflict { .. } => None,
         }
     }
 }
@@ -466,29 +583,7 @@ pub fn load_existing(path: &Path) -> Result<SigningKey, Error> {
 }
 
 fn decode_signing_key(mut file: File, path: &Path) -> Result<SigningKey, Error> {
-    let metadata = file
-        .metadata()
-        .map_err(|source| Error::io(Operation::Inspect, path, source))?;
-    if !metadata.file_type().is_file() {
-        return Err(Error::NotRegularFile {
-            path: path.to_owned(),
-        });
-    }
-
-    #[cfg(unix)]
-    {
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(Error::InsecurePermissions {
-                path: path.to_owned(),
-                mode,
-            });
-        }
-    }
-
-    platform_acl::ensure_private(&file, path)?;
-
-    if metadata.len() != ENCODED_SEED_LEN as u64 {
+    if check_private_file(&file, path)? != ENCODED_SEED_LEN as u64 {
         return Err(Error::InvalidFormat {
             path: path.to_owned(),
         });
@@ -519,6 +614,33 @@ fn decode_signing_key(mut file: File, path: &Path) -> Result<SigningKey, Error> 
     }
     let key = SigningKey::from_bytes(&seed);
     Ok(key)
+}
+
+/// The file checks shared by every key loader: a regular file, no group or
+/// world permission, no nontrivial ACL. Returns the file's length.
+fn check_private_file(file: &File, path: &Path) -> Result<u64, Error> {
+    let metadata = file
+        .metadata()
+        .map_err(|source| Error::io(Operation::Inspect, path, source))?;
+    if !metadata.file_type().is_file() {
+        return Err(Error::NotRegularFile {
+            path: path.to_owned(),
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(Error::InsecurePermissions {
+                path: path.to_owned(),
+                mode,
+            });
+        }
+    }
+
+    platform_acl::ensure_private(file, path)?;
+    Ok(metadata.len())
 }
 
 /// Explicitly initialize a durable signing-key file, or load its valid winner.
@@ -659,6 +781,15 @@ impl ParentDirectory {
     }
 
     fn load_existing(&self, file_name: &OsStr, destination: &Path) -> Result<SigningKey, Error> {
+        self.load_with(file_name, destination, decode_signing_key)
+    }
+
+    fn load_with<T>(
+        &self,
+        file_name: &OsStr,
+        destination: &Path,
+        decode: fn(File, &Path) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         #[cfg(unix)]
         {
             let file_name = unix_name(file_name)
@@ -708,7 +839,7 @@ impl ParentDirectory {
             }
             // SAFETY: `openat` returned a new owned descriptor.
             let file = unsafe { File::from_raw_fd(descriptor) };
-            decode_signing_key(file, destination)
+            decode(file, destination)
         }
 
         #[cfg(not(unix))]
@@ -725,7 +856,7 @@ impl ParentDirectory {
                 .read(true)
                 .open(path)
                 .map_err(|source| Error::io(Operation::Open, destination, source))?;
-            decode_signing_key(file, destination)
+            decode(file, destination)
         }
     }
 
@@ -973,6 +1104,342 @@ impl Drop for TemporaryGuard<'_> {
             let _ = self.parent.remove(&self.name);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Typed key files (format v1)
+// ---------------------------------------------------------------------------
+
+/// Leading bytes of every typed key file; the format version follows them.
+pub const TYPED_TAG_PREFIX: &str = "triblespace-signing-key-v";
+
+/// Suffix of the legacy name kept by [`convert_ed25519_in_place`].
+pub const CONVERT_LEGACY_SUFFIX: &str = ".legacy";
+
+/// Suffix of the temporary typed name used by [`convert_ed25519_in_place`].
+pub const CONVERT_TYPED_SUFFIX: &str = ".typed";
+
+const TYPED_V1_VERSION: &[u8] = b"1";
+const SCHEME_HEX_LEN: usize = 32;
+const SECRET_LEN: usize = 32;
+const SECRET_HEX_LEN: usize = 2 * SECRET_LEN;
+const HANDLE_LEN: usize = 32;
+const HANDLE_HEX_LEN: usize = 2 * HANDLE_LEN;
+const TYPED_V1_LEN: usize = TYPED_TAG_PREFIX.len()
+    + TYPED_V1_VERSION.len()
+    + 1
+    + SCHEME_HEX_LEN
+    + 1
+    + SECRET_HEX_LEN
+    + 1
+    + HANDLE_HEX_LEN;
+/// Files longer than this are refused before they are read.
+const MAX_KEY_FILE_LEN: u64 = 4096;
+
+/// Whether this build can sign under `scheme`. Both supported schemes store a
+/// 32-byte secret: the RFC 8032 Ed25519 private key, or the FIPS 204 ML-DSA-44
+/// seed `ξ`.
+fn is_supported_scheme(scheme: &RawId) -> bool {
+    *scheme == SCHEME_ED25519.raw() || *scheme == SCHEME_ML_DSA_44.raw()
+}
+
+fn signer_from_secret(scheme: &RawId, secret: &[u8; SECRET_LEN]) -> Result<Signer, SigningFailed> {
+    if *scheme == SCHEME_ED25519.raw() {
+        Ok(Signer::Ed25519(SigningKey::from_bytes(secret)))
+    } else if *scheme == SCHEME_ML_DSA_44.raw() {
+        Signer::ml_dsa_44_from_seed(secret)
+    } else {
+        Err(SigningFailed)
+    }
+}
+
+/// The identity of a signer: the BLAKE3 handle of its
+/// [`SigningPublicKey`](crate::signing::SigningPublicKey) blob.
+pub fn signer_handle(signer: &Signer) -> [u8; HANDLE_LEN] {
+    signer.public_key().get_handle().raw
+}
+
+fn is_upper_hex(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F'))
+}
+
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn push_upper_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in bytes.iter().copied() {
+        out.push(DIGITS[usize::from(byte >> 4)]);
+        out.push(DIGITS[usize::from(byte & 0x0f)]);
+    }
+}
+
+/// The one canonical v1 spelling of a key: the tag, the scheme id in
+/// uppercase hex, the secret in lowercase hex and the handle in uppercase hex,
+/// joined by `:` with no other bytes.
+fn encode_typed_v1(
+    scheme: &RawId,
+    secret: &[u8; SECRET_LEN],
+    handle: &[u8; HANDLE_LEN],
+) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(TYPED_V1_LEN));
+    out.extend_from_slice(TYPED_TAG_PREFIX.as_bytes());
+    out.extend_from_slice(TYPED_V1_VERSION);
+    out.push(b':');
+    push_upper_hex(&mut out, scheme);
+    out.push(b':');
+    let mut secret_hex = Zeroizing::new([0u8; SECRET_HEX_LEN]);
+    encode_hex(secret, &mut secret_hex);
+    out.extend_from_slice(&secret_hex[..]);
+    out.push(b':');
+    push_upper_hex(&mut out, handle);
+    debug_assert_eq!(out.len(), TYPED_V1_LEN);
+    out
+}
+
+fn decode_typed(file: File, path: &Path) -> Result<Signer, Error> {
+    let length = check_private_file(&file, path)?;
+    if length > MAX_KEY_FILE_LEN {
+        return Err(Error::InvalidTypedFormat {
+            path: path.to_owned(),
+        });
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(length as usize + 1));
+    file.take(MAX_KEY_FILE_LEN + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::io(Operation::Read, path, source))?;
+    parse_typed(&bytes, path)
+}
+
+fn parse_typed(bytes: &[u8], path: &Path) -> Result<Signer, Error> {
+    // RED: not implemented yet.
+    let _ = bytes;
+    Err(Error::InvalidTypedFormat {
+        path: path.to_owned(),
+    })
+}
+
+/// Load an existing typed key file.
+///
+/// The file checks are those of [`load_existing`]: a regular file, opened
+/// without following symlinks, with no group or world permission and no
+/// nontrivial ACL. The content must be the one canonical spelling of a known
+/// format version and scheme, and its handle field must equal the handle of
+/// the key it holds. An untyped legacy file is refused with
+/// [`Error::LegacyUntyped`]; no scheme is ever inferred from a length.
+pub fn load_typed(path: &Path) -> Result<Signer, Error> {
+    let (parent_path, file_name) = destination_parts(path)?;
+    let parent = ParentDirectory::open(parent_path, path)?;
+    parent.load_with(file_name, path, decode_typed)
+}
+
+/// [`load_typed`], refusing a key whose handle is not `expected`.
+pub fn load_typed_expecting(path: &Path, expected: &[u8; HANDLE_LEN]) -> Result<Signer, Error> {
+    // RED: not implemented yet.
+    let _ = expected;
+    load_typed(path)
+}
+
+fn expect_scheme(signer: Signer, scheme: Id, path: &Path) -> Result<Signer, Error> {
+    if signer.scheme() == scheme {
+        Ok(signer)
+    } else {
+        Err(Error::SchemeMismatch {
+            path: path.to_owned(),
+            expected: scheme.raw(),
+            found: signer.scheme().raw(),
+        })
+    }
+}
+
+/// Explicitly initialize a typed key file of `scheme`, or load its valid
+/// winner.
+///
+/// Durability is that of [`init`]: one parent handle for every child
+/// operation, a same-directory `O_EXCL | O_NOFOLLOW` mode-0600 temporary file
+/// stripped of an inherited ACL, synced before a no-replace hard-link install,
+/// then the temporary name removed and the parent synced. Concurrent
+/// initializers race only at the link; a loser loads the winner.
+///
+/// Unlike [`init`], an existing file is returned only if it is typed and of
+/// `scheme`. A legacy file is [`Error::LegacyUntyped`] and a typed file of
+/// another scheme is [`Error::SchemeMismatch`]; both are left untouched.
+pub fn init_typed(path: &Path, scheme: Id) -> Result<Signer, Error> {
+    init_typed_with_hook(path, scheme, |_| {})
+}
+
+fn init_typed_with_hook<F>(path: &Path, scheme: Id, before_install: F) -> Result<Signer, Error>
+where
+    F: FnOnce(&OsStr),
+{
+    // RED: not implemented yet.
+    let _ = (scheme, before_install);
+    Err(Error::InvalidTypedFormat {
+        path: path.to_owned(),
+    })
+}
+
+fn encode_secret(
+    scheme: &RawId,
+    secret: &[u8; SECRET_LEN],
+    path: &Path,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let signer = signer_from_secret(scheme, secret).map_err(|_| Error::KeyDerivation {
+        path: path.to_owned(),
+    })?;
+    Ok(encode_typed_v1(scheme, secret, &signer_handle(&signer)))
+}
+
+/// Write `contents` to a new name in `parent` the way [`init`] does: private
+/// temporary, sync, no-replace link, remove the temporary, sync the parent.
+/// An existing destination is left as it is; the caller reloads it.
+fn write_new_file<F>(
+    path: &Path,
+    parent: &ParentDirectory,
+    file_name: &OsStr,
+    contents: &[u8],
+    before_install: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&OsStr),
+{
+    let (mut temporary, guard) = create_temporary(path, parent, file_name)?;
+    if let Err(source) = temporary.write_all(contents) {
+        drop(temporary);
+        return cleanup_after_error(
+            Error::io(Operation::WriteTemporary, path, source),
+            guard,
+            parent,
+            path,
+        );
+    }
+    if let Err(source) = temporary.sync_all() {
+        drop(temporary);
+        return cleanup_after_error(
+            Error::io(Operation::SyncTemporary, path, source),
+            guard,
+            parent,
+            path,
+        );
+    }
+    drop(temporary);
+
+    before_install(guard.name());
+
+    match parent.install(guard.name(), file_name) {
+        Ok(()) => {}
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return cleanup_after_error(
+                Error::io(Operation::Install, path, source),
+                guard,
+                parent,
+                path,
+            );
+        }
+    }
+    cleanup_temporary(guard, parent, path)
+}
+
+/// The three names of an in-place conversion.
+#[derive(Clone, Copy)]
+enum Role {
+    Path,
+    Legacy,
+    Typed,
+}
+
+/// What one name of an in-place conversion holds.
+enum Held {
+    Absent,
+    Legacy(SigningKey),
+    Typed(Signer),
+}
+
+impl Held {
+    fn handle(&self) -> Option<[u8; HANDLE_LEN]> {
+        match self {
+            Self::Absent => None,
+            Self::Legacy(key) => Some(signer_handle(&Signer::Ed25519(key.clone()))),
+            Self::Typed(signer) => Some(signer_handle(signer)),
+        }
+    }
+}
+
+fn classify(parent: &ParentDirectory, name: &OsStr, path: &Path) -> Result<Held, Error> {
+    match parent.load_with(name, path, decode_typed) {
+        Ok(signer) => Ok(Held::Typed(signer)),
+        Err(error) if error.is_not_found() => Ok(Held::Absent),
+        Err(Error::LegacyUntyped { .. }) => parent.load_existing(name, path).map(Held::Legacy),
+        Err(error) => Err(error),
+    }
+}
+
+/// Convert an Ed25519 key file that stays in use to the typed encoding, in
+/// place, keeping its key material and so its identity.
+///
+/// With P = `path`, L = P + [`CONVERT_LEGACY_SUFFIX`] and
+/// T = P + [`CONVERT_TYPED_SUFFIX`], the steps are: write T (installed like
+/// [`init_typed`]); link P to L; unlink P; link T to P; unlink T. Every link is
+/// no-replace and the parent is synced after each step. At every point each
+/// present name holds the same identity, in one encoding or the other, so an
+/// interrupted conversion is resumed by calling this again: the next step is
+/// read from which names exist. L is left in place as a byte-identical backup.
+///
+/// Any name that holds another identity, or a typed key of another scheme,
+/// stops the conversion with [`Error::ConversionConflict`] and nothing is
+/// changed. After the conversion an old binary can no longer load P, so
+/// convert only once the new build is installed.
+pub fn convert_ed25519_in_place(path: &Path) -> Result<Signer, Error> {
+    match convert_steps(path, usize::MAX)? {
+        Some(signer) => Ok(signer),
+        None => unreachable!("an unbounded conversion always finishes or fails"),
+    }
+}
+
+/// At most this many steps make one conversion; more means the names keep
+/// changing under it.
+const CONVERT_MAX_ROUNDS: usize = 16;
+
+fn convert_steps(path: &Path, max_steps: usize) -> Result<Option<Signer>, Error> {
+    // RED: not implemented yet.
+    let _ = max_steps;
+    Err(Error::ConversionConflict {
+        path: path.to_owned(),
+    })
+}
+
+fn link_name(
+    parent: &ParentDirectory,
+    from: &OsStr,
+    to: &OsStr,
+    to_path: &Path,
+) -> Result<(), Error> {
+    match parent.install(from, to) {
+        Ok(()) => {}
+        // Another name appeared meanwhile; the next round reads it.
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => return Err(Error::io(Operation::Install, to_path, source)),
+    }
+    parent
+        .sync()
+        .map_err(|source| Error::io(Operation::SyncParent, to_path, source))
+}
+
+fn remove_name(parent: &ParentDirectory, name: &OsStr, path: &Path) -> Result<(), Error> {
+    match parent.remove(name) {
+        Ok(()) => {}
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(Error::io(Operation::Remove, path, source)),
+    }
+    parent
+        .sync()
+        .map_err(|source| Error::io(Operation::SyncParent, path, source))
 }
 
 #[cfg(test)]
@@ -1292,5 +1759,520 @@ mod tests {
             Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound
         ));
         assert!(!path.exists());
+    }
+
+    // ---- typed key files (design r3 §1, §2.1, §2.5; witnesses W4, W5, W14) ----
+
+    use crate::signing::SCHEME_MAYO_TWO_ROUND3;
+
+    /// The public test seed of the core fixture `keyed_commit_ml_dsa_44.txt`.
+    const FIXTURE_SEED: [u8; 32] = [9; 32];
+    const FIXTURE: &str = include_str!("signing/keyed_commit_ml_dsa_44.txt");
+    /// Design §1.2, written out by hand from the fixture.
+    const WORKED_EXAMPLE: &str = "triblespace-signing-key-v1:4F17CEBE3E215C5FF276FBA80CD2EAC2:0909090909090909090909090909090909090909090909090909090909090909:E55608373EF8AF1BDDD9967ED9B2C8059AEBEFBBD3F73D12B64216EF789BF7CE";
+    const LEGACY_HEX: &[u8; 64] =
+        b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    fn fixture_field(name: &str) -> String {
+        FIXTURE
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .unwrap()
+            .to_owned()
+    }
+
+    fn typed_bytes(scheme: Id, secret: &[u8; 32]) -> Vec<u8> {
+        encode_secret(&scheme.raw(), secret, Path::new("test"))
+            .unwrap()
+            .to_vec()
+    }
+
+    fn handle_of(signer: &Signer) -> String {
+        hex::encode_upper(signer_handle(signer))
+    }
+
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn worked_example_is_the_one_canonical_spelling_of_the_fixture_key() {
+        let encoded = typed_bytes(SCHEME_ML_DSA_44, &FIXTURE_SEED);
+        assert_eq!(encoded.len(), 189);
+        assert_eq!(std::str::from_utf8(&encoded).unwrap(), WORKED_EXAMPLE);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("example.key");
+        private_write(&path, WORKED_EXAMPLE.as_bytes());
+        let signer = load_typed(&path).unwrap();
+        assert_eq!(signer.scheme(), SCHEME_ML_DSA_44);
+        assert_eq!(handle_of(&signer), fixture_field("key_handle"));
+        assert_eq!(
+            hex::encode_upper(signer.public_key().bytes.as_ref()),
+            fixture_field("key_blob")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_init_writes_a_private_canonical_file_for_each_scheme() {
+        for (scheme, scheme_hex) in [
+            (SCHEME_ED25519, "256722573DE22BDD66058A08559F39FD"),
+            (SCHEME_ML_DSA_44, "4F17CEBE3E215C5FF276FBA80CD2EAC2"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("self.key");
+            let signer = init_typed(&path, scheme).unwrap();
+            assert_eq!(signer.scheme(), scheme);
+
+            let metadata = fs::metadata(&path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), 189);
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let fields: Vec<_> = text.split(':').collect();
+            assert_eq!(fields.len(), 4);
+            assert_eq!(fields[0], "triblespace-signing-key-v1");
+            assert_eq!(fields[1], scheme_hex);
+            assert!(is_lower_hex(fields[2].as_bytes()) && fields[2].len() == 64);
+            assert_eq!(fields[3], handle_of(&signer));
+
+            assert_eq!(handle_of(&load_typed(&path).unwrap()), handle_of(&signer));
+            assert_eq!(names(directory.path()), vec!["self.key".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn typed_loader_refuses_an_untyped_legacy_file_and_the_legacy_loader_still_reads_it() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            ("lower.key", LEGACY_HEX.to_vec()),
+            ("upper.key", LEGACY_HEX.to_ascii_uppercase()),
+        ] {
+            let path = directory.path().join(name);
+            private_write(&path, &contents);
+            assert!(matches!(
+                load_typed(&path),
+                Err(Error::LegacyUntyped { .. })
+            ));
+            assert_eq!(load_existing(&path).unwrap().to_bytes()[1], 1);
+            assert_eq!(fs::read(&path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn the_legacy_loader_refuses_a_typed_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("typed.key");
+        private_write(&path, WORKED_EXAMPLE.as_bytes());
+        assert!(matches!(
+            load_existing(&path),
+            Err(Error::InvalidFormat { .. })
+        ));
+    }
+
+    #[test]
+    fn a_flipped_secret_or_handle_bit_is_a_handle_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        for scheme in [SCHEME_ED25519, SCHEME_ML_DSA_44] {
+            let good = typed_bytes(scheme, &FIXTURE_SEED);
+            // Byte 60 is the first secret digit ("0" -> "1" flips one seed bit).
+            // Byte 188 is the last handle digit.
+            for (offset, flipped) in [(60usize, b'1'), (188, b'0')] {
+                let mut bytes = good.clone();
+                assert_ne!(bytes[offset], flipped);
+                bytes[offset] = flipped;
+                let path = directory.path().join(format!("flip-{offset}.key"));
+                private_write(&path, &bytes);
+                assert!(
+                    matches!(load_typed(&path), Err(Error::HandleMismatch { .. })),
+                    "offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_versions_and_schemes_have_their_own_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let body = WORKED_EXAMPLE
+            .strip_prefix("triblespace-signing-key-v1")
+            .unwrap();
+        for version in ["2", "10", "1a"] {
+            let path = directory.path().join(format!("v{version}.key"));
+            private_write(
+                &path,
+                format!("triblespace-signing-key-v{version}{body}").as_bytes(),
+            );
+            assert!(
+                matches!(load_typed(&path), Err(Error::UnsupportedVersion { .. })),
+                "version {version}"
+            );
+        }
+
+        for scheme in [SCHEME_MAYO_TWO_ROUND3.raw(), [0xAB; 16]] {
+            let text = WORKED_EXAMPLE.replace(
+                "4F17CEBE3E215C5FF276FBA80CD2EAC2",
+                &hex::encode_upper(scheme),
+            );
+            let path = directory.path().join("scheme.key");
+            private_write(&path, text.as_bytes());
+            assert!(matches!(
+                load_typed(&path),
+                Err(Error::UnsupportedScheme { scheme: found, .. }) if found == scheme
+            ));
+        }
+    }
+
+    #[test]
+    fn only_the_canonical_spelling_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let scheme = "4F17CEBE3E215C5FF276FBA80CD2EAC2";
+        let secret = "09".repeat(32);
+        let handle = fixture_field("key_handle");
+        let tag = "triblespace-signing-key-v1";
+        let cases = [
+            format!("{tag}:{}:{secret}:{handle}", scheme.to_lowercase()),
+            format!("{tag}:{scheme}:{}:{handle}", "0A".repeat(32)),
+            format!("{tag}:{scheme}:{secret}:{}", handle.to_lowercase()),
+            format!("{tag}:{scheme}:{secret}:{handle}\n"),
+            format!(" {tag}:{scheme}:{secret}:{handle}"),
+            format!("{tag}:{scheme}:{secret}:{handle}:"),
+            format!("{tag}:{scheme};{secret}:{handle}"),
+            format!("{tag}:{scheme}:{secret}:{}", &handle[..63]),
+            format!("{tag}:{scheme}:{secret}"),
+            format!("{tag}:"),
+            "triblespace-signing-key-v:".to_owned(),
+            String::new(),
+            "x".repeat(5000),
+            format!("{tag}:{scheme}:{secret}:{handle}{}", "0".repeat(5000)),
+        ];
+        for (index, text) in cases.iter().enumerate() {
+            let path = directory.path().join(format!("case-{index}.key"));
+            private_write(&path, text.as_bytes());
+            assert!(
+                matches!(load_typed(&path), Err(Error::InvalidTypedFormat { .. })),
+                "case {index}"
+            );
+        }
+        // Control: the canonical spelling of the same key loads.
+        let path = directory.path().join("canonical.key");
+        private_write(&path, WORKED_EXAMPLE.as_bytes());
+        assert_eq!(
+            signer_handle(&load_typed(&path).unwrap()).to_vec(),
+            hex::decode(handle).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_loader_keeps_the_file_checks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        private_write(&key, WORKED_EXAMPLE.as_bytes());
+        for mode in [0o640, 0o604] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(
+                load_typed(&key),
+                Err(Error::InsecurePermissions { mode: found, .. }) if found == mode
+            ));
+        }
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = directory.path().join("link");
+        symlink(&key, &link).unwrap();
+        assert!(matches!(
+            load_typed(&link),
+            Err(Error::NotRegularFile { .. })
+        ));
+        assert!(matches!(
+            load_typed(directory.path()),
+            Err(Error::NotRegularFile { .. })
+        ));
+
+        // The shape checks come after the file checks: a world-readable legacy
+        // file is refused for its mode, not reported as legacy.
+        let legacy = directory.path().join("legacy");
+        private_write(&legacy, LEGACY_HEX);
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_typed(&legacy),
+            Err(Error::InsecurePermissions { .. })
+        ));
+
+        // Control: the same typed file at mode 0600, by its own name, loads.
+        load_typed(&key).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn typed_loader_rejects_extended_access_control_lists() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        private_write(&key, WORKED_EXAMPLE.as_bytes());
+        add_darwin_acl(&key, "everyone allow read");
+        assert!(matches!(
+            load_typed(&key),
+            Err(Error::InsecureAccessControlList { .. })
+        ));
+    }
+
+    #[test]
+    fn typed_init_returns_only_a_typed_key_of_the_requested_scheme() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let typed = directory.path().join("typed.key");
+        let first = init_typed(&typed, SCHEME_ML_DSA_44).unwrap();
+        let before = fs::read(&typed).unwrap();
+        let again = init_typed(&typed, SCHEME_ML_DSA_44).unwrap();
+        assert_eq!(handle_of(&again), handle_of(&first));
+        assert!(matches!(
+            init_typed(&typed, SCHEME_ED25519),
+            Err(Error::SchemeMismatch { expected, found, .. })
+                if expected == SCHEME_ED25519.raw() && found == SCHEME_ML_DSA_44.raw()
+        ));
+        assert_eq!(fs::read(&typed).unwrap(), before);
+
+        let legacy = directory.path().join("legacy.key");
+        private_write(&legacy, LEGACY_HEX);
+        for scheme in [SCHEME_ED25519, SCHEME_ML_DSA_44] {
+            assert!(matches!(
+                init_typed(&legacy, scheme),
+                Err(Error::LegacyUntyped { .. })
+            ));
+        }
+        assert_eq!(fs::read(&legacy).unwrap(), LEGACY_HEX);
+
+        let garbage = directory.path().join("garbage.key");
+        private_write(&garbage, b"garbage");
+        assert!(matches!(
+            init_typed(&garbage, SCHEME_ML_DSA_44),
+            Err(Error::InvalidTypedFormat { .. })
+        ));
+        assert_eq!(fs::read(&garbage).unwrap(), b"garbage");
+
+        let unsupported = directory.path().join("mayo.key");
+        assert!(matches!(
+            init_typed(&unsupported, SCHEME_MAYO_TWO_ROUND3),
+            Err(Error::UnsupportedScheme { .. })
+        ));
+        assert!(!unsupported.exists());
+    }
+
+    #[test]
+    fn concurrent_typed_initializers_load_one_winner() {
+        const THREADS: usize = 8;
+        let directory = tempfile::tempdir().unwrap();
+        let path = Arc::new(directory.path().join("raced.key"));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut workers = Vec::new();
+        for _ in 0..THREADS {
+            let path = Arc::clone(&path);
+            let barrier = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                barrier.wait();
+                signer_handle(&init_typed(&path, SCHEME_ML_DSA_44).unwrap())
+            }));
+        }
+        let winners: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert!(winners.iter().all(|handle| handle == &winners[0]));
+        assert_eq!(signer_handle(&load_typed(&path).unwrap()), winners[0]);
+        assert_eq!(names(directory.path()), vec!["raced.key".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_init_keeps_one_parent_when_lexical_symlink_is_retargeted() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original");
+        let redirected = directory.path().join("redirected");
+        let lexical = directory.path().join("lexical");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&redirected).unwrap();
+        symlink(&original, &lexical).unwrap();
+
+        let lexical_key = lexical.join("retargeted.key");
+        let initialized = init_typed_with_hook(&lexical_key, SCHEME_ML_DSA_44, |_| {
+            fs::remove_file(&lexical).unwrap();
+            symlink(&redirected, &lexical).unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(
+            signer_handle(&initialized),
+            signer_handle(&load_typed(&original.join("retargeted.key")).unwrap())
+        );
+        assert!(!redirected.join("retargeted.key").exists());
+        assert_eq!(names(&original), vec!["retargeted.key".to_owned()]);
+        assert!(names(&redirected).is_empty());
+    }
+
+    #[test]
+    fn an_expected_handle_is_checked() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("self.key");
+        let own = signer_handle(&init_typed(&path, SCHEME_ML_DSA_44).unwrap());
+        assert_eq!(
+            signer_handle(&load_typed_expecting(&path, &own).unwrap()),
+            own
+        );
+
+        let other_path = directory.path().join("other.key");
+        let other = signer_handle(&init_typed(&other_path, SCHEME_ML_DSA_44).unwrap());
+        // The old pinned value was an Ed25519 public key, not a typed handle.
+        let ed25519_public = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        for expected in [other, ed25519_public] {
+            match load_typed_expecting(&path, &expected) {
+                Err(Error::UnexpectedHandle {
+                    expected: named,
+                    found,
+                    ..
+                }) => {
+                    assert_eq!(named, expected);
+                    assert_eq!(found, own);
+                }
+                Err(error) => panic!("unexpected error {error}"),
+                Ok(_) => panic!("a mismatching handle was accepted"),
+            }
+        }
+    }
+
+    /// The names an interrupted conversion leaves, after k steps.
+    const CONVERSION_STATES: [&[&str]; 6] = [
+        &["self.key"],
+        &["self.key", "self.key.typed"],
+        &["self.key", "self.key.legacy", "self.key.typed"],
+        &["self.key.legacy", "self.key.typed"],
+        &["self.key", "self.key.legacy", "self.key.typed"],
+        &["self.key", "self.key.legacy"],
+    ];
+
+    fn identity_at(path: &Path) -> Option<[u8; 32]> {
+        match load_typed(path) {
+            Ok(signer) => {
+                assert_eq!(signer.scheme(), SCHEME_ED25519);
+                Some(signer_handle(&signer))
+            }
+            Err(Error::LegacyUntyped { .. }) => Some(signer_handle(&Signer::Ed25519(
+                load_existing(path).unwrap(),
+            ))),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => panic!("{}: {error}", path.display()),
+        }
+    }
+
+    #[test]
+    fn conversion_resumes_after_every_step_and_keeps_the_identity() {
+        let expected = signer_handle(&Signer::Ed25519(SigningKey::from_bytes(&[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31,
+        ])));
+        for (steps, state) in CONVERSION_STATES.iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("self.key");
+            private_write(&path, LEGACY_HEX);
+
+            let finished = convert_steps(&path, steps).unwrap();
+            assert_eq!(finished.is_some(), steps == 5, "after {steps} steps");
+            assert_eq!(
+                names(directory.path()),
+                state.to_vec(),
+                "after {steps} steps"
+            );
+            for name in state.iter() {
+                assert_eq!(
+                    identity_at(&directory.path().join(name)),
+                    Some(expected),
+                    "{name} after {steps} steps"
+                );
+            }
+
+            // Resume, then resume again: both finish in the same final state.
+            for _ in 0..2 {
+                let signer = convert_ed25519_in_place(&path).unwrap();
+                assert_eq!(signer.scheme(), SCHEME_ED25519);
+                assert_eq!(signer_handle(&signer), expected);
+                assert_eq!(
+                    names(directory.path()),
+                    vec!["self.key".to_owned(), "self.key.legacy".to_owned()]
+                );
+                assert_eq!(signer_handle(&load_typed(&path).unwrap()), expected);
+                assert_eq!(
+                    fs::read(directory.path().join("self.key.legacy")).unwrap(),
+                    LEGACY_HEX
+                );
+            }
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_refuses_names_that_hold_something_else() {
+        let other_seed = [5u8; 32];
+        let cases: [(&str, Vec<u8>); 4] = [
+            // T holds another Ed25519 key.
+            ("self.key.typed", typed_bytes(SCHEME_ED25519, &other_seed)),
+            // T holds the right seed under another scheme.
+            (
+                "self.key.typed",
+                typed_bytes(SCHEME_ML_DSA_44, &{
+                    let mut seed = [0u8; 32];
+                    hex::decode_to_slice(LEGACY_HEX, &mut seed).unwrap();
+                    seed
+                }),
+            ),
+            // L holds another legacy key.
+            ("self.key.legacy", b"05".repeat(32)),
+            // T holds a legacy file.
+            ("self.key.typed", LEGACY_HEX.to_vec()),
+        ];
+        for (index, (name, contents)) in cases.into_iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("self.key");
+            private_write(&path, LEGACY_HEX);
+            private_write(&directory.path().join(name), &contents);
+            let before = names(directory.path());
+            assert!(
+                matches!(
+                    convert_ed25519_in_place(&path),
+                    Err(Error::ConversionConflict { .. })
+                ),
+                "case {index}"
+            );
+            assert_eq!(names(directory.path()), before, "case {index}");
+            assert_eq!(fs::read(&path).unwrap(), LEGACY_HEX, "case {index}");
+        }
+
+        // A typed ML-DSA-44 key at P is not an Ed25519 key to convert.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("self.key");
+        init_typed(&path, SCHEME_ML_DSA_44).unwrap();
+        assert!(matches!(
+            convert_ed25519_in_place(&path),
+            Err(Error::ConversionConflict { .. })
+        ));
+
+        // A missing key is not created.
+        let missing = directory.path().join("missing.key");
+        assert!(matches!(
+            convert_ed25519_in_place(&missing),
+            Err(error) if error.is_not_found()
+        ));
+        assert!(!missing.exists());
     }
 }
