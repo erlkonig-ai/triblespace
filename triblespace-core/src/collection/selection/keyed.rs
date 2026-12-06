@@ -97,8 +97,9 @@ pub fn keyed_config_handle(key: &Blob<SigningPublicKey>) -> Result<CollectionHan
 /// As [`super::config_facts`]: a pile that holds no descriptor there reads
 /// as an empty configuration rather than as an error, and whether the
 /// descriptor is there is observed, never fetched. Only the keyed claims the
-/// snapshot admits are read, so a claim by any key but the configuration's
-/// own root is not.
+/// snapshot admits are read: those signed by the configuration's own root,
+/// and those whose signer the root granted WRITE through a valid proof the
+/// snapshot holds. A claim by a key with no such grant is not read.
 pub fn keyed_config_facts<S>(
     snapshot: &S,
     config: CollectionHandle,
@@ -151,6 +152,11 @@ where
 /// COMMIT signed by `signer`. Every head nothing supersedes is superseded,
 /// whatever it says, so a deliberate write settles a conflict; a reader
 /// still sees a conflict until someone writes.
+///
+/// `Ok` acknowledges that the signed claim was appended to the pile. Whether
+/// a reader sees it is decided by admission when that reader settles its
+/// coverage, and the append becomes durable at the pile's ordinary close or
+/// flush.
 pub fn write_keyed_sync_selection(
     pile: &mut Pile,
     config: Collection<SimpleArchive>,
@@ -185,6 +191,11 @@ pub fn write_keyed_sync_selection(
 /// As [`super::write_sync_addresses`], with the register anchored by the
 /// endpoint's key handle and the state committed as a keyed COMMIT signed by
 /// `signer`.
+///
+/// `Ok` acknowledges that the signed claim was appended to the pile. Whether
+/// a reader sees it is decided by admission when that reader settles its
+/// coverage, and the append becomes durable at the pile's ordinary close or
+/// flush.
 pub fn write_keyed_sync_addresses(
     pile: &mut Pile,
     config: Collection<SimpleArchive>,
