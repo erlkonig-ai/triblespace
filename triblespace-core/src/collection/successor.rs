@@ -176,15 +176,37 @@ pub fn decide_authenticated_peer<R: BlobStoreGet>(
 }
 
 /// Decide whether a known keyed signer may author keyed COMMITs on
-/// `collection`, before it has signed one.
+/// `collection`, before it has signed one: exactly the authority
+/// [`decide_write`] checks for an actual claim by this key, without a claim.
+///
+/// This is the pre-append check for a writer that signs only what it then
+/// appends, such as an adoption. It is not [`decide_authenticated_peer`] for
+/// WRITE: that is the transport's question, where an OPEN binding counts; an
+/// OPEN binding never licenses a keyed claim, so it does not count here. The
+/// key must be a valid ML-DSA-44 key; a key blob this store does not hold is
+/// missing evidence, never a pass.
 pub fn decide_keyed_writer<R: BlobStoreGet>(
     blobs: &R,
     collection: CollectionHandle,
     signer: Principal,
     proofs: &[KeyedCapabilityProof],
 ) -> QuorumOutcome<AdmissionDependency> {
-    // Red stub: the transport's semantics, OPEN included.
-    decide_authenticated_peer(blobs, collection, signer, ACTION_WRITE, proofs)
+    match crate::capability::keyed::key(blobs, signer) {
+        Ok(key) if key.scheme() == SCHEME_ML_DSA_44.raw() && key.validate().is_ok() => {
+            decide_action(
+                blobs,
+                collection,
+                signer,
+                ACTION_WRITE,
+                proofs,
+                AdmissionKind::KeyedCommit,
+            )
+        }
+        Err(KeyedProofError::UnavailableKey(k)) => {
+            Decision::Undefined(vec![AdmissionDependency::Key(k)])
+        }
+        _ => Decision::Unmet,
+    }
 }
 
 #[derive(Clone, Copy)]
