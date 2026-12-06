@@ -70,7 +70,10 @@ fn typed_init_prints_scheme_and_handle_and_show_agrees_without_the_secret() {
     assert!(!String::from_utf8_lossy(&show.stderr).contains(secret_hex(&file)));
 
     let other = trible(&["init", "--scheme", "ed25519"], &[&pile]);
-    assert!(!other.status.success(), "another scheme's file was accepted");
+    assert!(
+        !other.status.success(),
+        "another scheme's file was accepted"
+    );
     assert_eq!(std::fs::read_to_string(&key).unwrap(), file);
 }
 
@@ -83,9 +86,14 @@ fn untyped_init_says_so_and_typed_commands_leave_it_intact() {
     let init = trible(&["init"], &[&pile]);
     assert!(init.status.success());
     let text = stdout(&init);
+    // Without --scheme the output is main's two lines, unchanged.
     assert_eq!(
-        field(&text, "format"),
-        "untyped legacy Ed25519 (no scheme tag)"
+        text,
+        format!(
+            "path: {}\npublic-key: {}\n",
+            key.display(),
+            field(&text, "public-key")
+        )
     );
     let original = std::fs::read(&key).unwrap();
     assert_eq!(original.len(), 64);
@@ -104,7 +112,10 @@ fn untyped_init_says_so_and_typed_commands_leave_it_intact() {
     let legacy = trible(&["show", "--legacy-ed25519"], &[&key]);
     assert!(legacy.status.success(), "{legacy:?}");
     let legacy_text = stdout(&legacy);
-    assert_eq!(field(&legacy_text, "public-key"), field(&text, "public-key"));
+    assert_eq!(
+        field(&legacy_text, "public-key"),
+        field(&text, "public-key")
+    );
     assert!(!legacy_text.contains(std::str::from_utf8(&original).unwrap()));
     assert_eq!(std::fs::read(&key).unwrap(), original);
 }
@@ -153,6 +164,8 @@ fn convert_keeps_the_identity_and_the_legacy_bytes() {
     assert!(convert.status.success(), "{convert:?}");
     let text = stdout(&convert);
     assert_eq!(field(&text, "handle"), expected);
+    assert_eq!(field(&text, "conversion"), "converted");
+    assert_eq!(field(&text, "kept"), kept.display().to_string());
     assert!(!text.contains(std::str::from_utf8(&original).unwrap()));
     assert_eq!(std::fs::read(&kept).unwrap(), original);
     assert!(!staged.exists());
@@ -170,7 +183,38 @@ fn convert_keeps_the_identity_and_the_legacy_bytes() {
 
     let again = trible(&["convert", "--scheme", "ed25519"], &[&key]);
     assert!(again.status.success(), "{again:?}");
-    assert_eq!(field(&stdout(&again), "handle"), expected);
+    let again_text = stdout(&again);
+    assert_eq!(field(&again_text, "handle"), expected);
+    assert_eq!(
+        field(&again_text, "conversion"),
+        "already typed, nothing changed"
+    );
+    assert_eq!(
+        field(&again_text, "legacy"),
+        format!("{} (a matching legacy key)", kept.display())
+    );
+    assert!(!again_text.lines().any(|line| line.starts_with("kept:")));
     assert_eq!(std::fs::read_to_string(&key).unwrap(), file);
     assert_eq!(std::fs::read(&kept).unwrap(), original);
+}
+
+#[test]
+fn convert_of_a_typed_key_changes_nothing_and_claims_no_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let pile = directory.path().join("data.pile");
+    let key = directory.path().join("self.key");
+    let init = trible(&["init", "--scheme", "ed25519"], &[&pile]);
+    assert!(init.status.success(), "{init:?}");
+    let file = std::fs::read(&key).unwrap();
+
+    let convert = trible(&["convert", "--scheme", "ed25519"], &[&key]);
+    assert!(convert.status.success(), "{convert:?}");
+    let text = stdout(&convert);
+    assert_eq!(field(&text, "conversion"), "already typed, nothing changed");
+    assert_eq!(field(&text, "legacy"), "none");
+    assert!(!text.lines().any(|line| line.starts_with("kept:")));
+    assert_eq!(field(&text, "handle"), field(&stdout(&init), "handle"));
+    assert_eq!(std::fs::read(&key).unwrap(), file);
+    assert!(!directory.path().join("self.key.legacy").exists());
+    assert!(!directory.path().join("self.key.typed").exists());
 }

@@ -174,8 +174,9 @@ pub fn run(command: Command) -> Result<()> {
             scheme: ConvertScheme::Ed25519,
             path,
         } => {
-            let signer = signing_key_file::convert_ed25519_in_place(&path)?;
-            print_typed(&path, &signer);
+            let conversion = signing_key_file::convert_ed25519_in_place(&path)?;
+            let signer = conversion.signer();
+            print_typed(&path, signer);
             let mut kept = path.clone().into_os_string();
             kept.push(signing_key_file::CONVERT_LEGACY_SUFFIX);
             println!("kept: {}", PathBuf::from(kept).display());

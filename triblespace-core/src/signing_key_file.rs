@@ -25,6 +25,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
@@ -1498,18 +1499,67 @@ fn classify(parent: &ParentDirectory, name: &OsStr, path: &Path) -> Result<Held,
 /// stops the conversion with [`Error::ConversionConflict`] and nothing is
 /// changed. After the conversion an old binary can no longer load P, so
 /// convert only once the new build is installed.
-pub fn convert_ed25519_in_place(path: &Path) -> Result<Signer, Error> {
-    match convert_steps(path, usize::MAX)? {
-        Some(signer) => Ok(signer),
-        None => unreachable!("an unbounded conversion always finishes or fails"),
+pub fn convert_ed25519_in_place(path: &Path) -> Result<Conversion, Error> {
+    match convert_with_hook(path, |_| ControlFlow::Continue(()))? {
+        Some(conversion) => Ok(conversion),
+        None => unreachable!("an uninterrupted conversion always finishes or fails"),
     }
+}
+
+/// A point in an in-place conversion where a test hook runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Step {
+    /// PATH.legacy has been linked to the key path's file and synced.
+    BackedUp,
+    /// PATH.typed has been written and synced.
+    Staged,
+    /// The parent directory is about to be synced before a success is
+    /// reported. A `Break` here stands for a failed sync.
+    Syncing,
+}
+
+/// What [`convert_ed25519_in_place`] found or did.
+pub enum Conversion {
+    /// The path held an untyped Ed25519 key. It now holds the typed encoding
+    /// of the same key, and PATH.legacy is the original file.
+    Converted(Signer),
+    /// The path already held a typed Ed25519 key. Nothing was changed.
+    AlreadyTyped {
+        signer: Signer,
+        /// What PATH.legacy holds, as found.
+        legacy: LegacyBackup,
+    },
+}
+
+impl Conversion {
+    /// The key the path holds after the call.
+    pub fn signer(&self) -> &Signer {
+        match self {
+            Self::Converted(signer) | Self::AlreadyTyped { signer, .. } => signer,
+        }
+    }
+}
+
+/// What PATH.legacy holds beside an already-typed key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyBackup {
+    /// No PATH.legacy.
+    Absent,
+    /// An untyped Ed25519 key of the same identity. Identity alone does not
+    /// show it is the byte-for-byte original or that this call kept it.
+    MatchingLegacyKey,
+    /// Something else: another identity, a typed file, or no key at all.
+    Other,
 }
 
 /// At most this many steps make one conversion; more means the names keep
 /// changing under it.
 const CONVERT_MAX_ROUNDS: usize = 16;
 
-fn convert_steps(path: &Path, max_steps: usize) -> Result<Option<Signer>, Error> {
+fn convert_with_hook<F>(path: &Path, mut hook: F) -> Result<Option<Conversion>, Error>
+where
+    F: FnMut(Step) -> ControlFlow<()>,
+{
     let (parent_path, p_name) = destination_parts(path)?;
     let parent = ParentDirectory::open(parent_path, path)?;
     let mut l_name = p_name.to_owned();
@@ -1559,7 +1609,9 @@ fn convert_steps(path: &Path, max_steps: usize) -> Result<Option<Signer>, Error>
             _ => None,
         };
         match (p, &l, &t) {
-            (Held::Typed(signer), _, Held::Absent) => return Ok(Some(signer)),
+            (Held::Typed(signer), _, Held::Absent) => {
+                return Ok(Some(Conversion::Converted(signer)))
+            }
             (Held::Absent, Held::Absent, Held::Absent) => {
                 return Err(Error::io(
                     Operation::Inspect,
@@ -1567,7 +1619,6 @@ fn convert_steps(path: &Path, max_steps: usize) -> Result<Option<Signer>, Error>
                     io::Error::from(io::ErrorKind::NotFound),
                 ));
             }
-            _ if steps == max_steps => return Ok(None),
             (Held::Typed(_), _, Held::Typed(_)) => {
                 // Step 5: P holds the typed key; drop the temporary name.
                 remove_name(&parent, &t_name, &t_path)?;
@@ -1597,6 +1648,15 @@ fn convert_steps(path: &Path, max_steps: usize) -> Result<Option<Signer>, Error>
             }
         }
         steps += 1;
+        if hook(if steps == 1 {
+            Step::BackedUp
+        } else {
+            Step::Staged
+        })
+        .is_break()
+        {
+            return Ok(None);
+        }
     }
     Err(Error::ConversionConflict {
         path: path.to_owned(),
@@ -2337,14 +2397,23 @@ mod tests {
         }
     }
 
-    /// The names an interrupted conversion leaves, after k steps.
-    const CONVERSION_STATES: [&[&str]; 6] = [
-        &["self.key"],
-        &["self.key", "self.key.typed"],
-        &["self.key", "self.key.legacy", "self.key.typed"],
-        &["self.key.legacy", "self.key.typed"],
-        &["self.key", "self.key.legacy", "self.key.typed"],
-        &["self.key", "self.key.legacy"],
+    const LEGACY_SEED: [u8; 32] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31,
+    ];
+
+    fn legacy_identity() -> [u8; 32] {
+        signer_handle(&Signer::Ed25519(SigningKey::from_bytes(&LEGACY_SEED)))
+    }
+
+    /// The names a conversion leaves when it stops after the backup link and
+    /// after the typed file is staged.
+    const CONVERSION_STATES: [(Step, &[&str]); 2] = [
+        (Step::BackedUp, &["self.key", "self.key.legacy"]),
+        (
+            Step::Staged,
+            &["self.key", "self.key.legacy", "self.key.typed"],
+        ),
     ];
 
     fn identity_at(path: &Path) -> Option<[u8; 32]> {
@@ -2361,107 +2430,421 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn inode(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).unwrap().ino()
+    }
+
+    /// Every name in `directory` with its bytes.
+    fn snapshot(directory: &Path) -> Vec<(String, Vec<u8>)> {
+        names(directory)
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(directory.join(&name)).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    /// The finished state: P typed with the original identity, L the original
+    /// file (the same inode the key path had before), no T.
+    #[cfg(unix)]
+    fn assert_converted(directory: &Path, original: &[u8], original_inode: u64) {
+        let path = directory.join("self.key");
+        let legacy = directory.join("self.key.legacy");
+        assert_eq!(
+            names(directory),
+            vec!["self.key".to_owned(), "self.key.legacy".to_owned()]
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), original);
+        assert_eq!(inode(&legacy), original_inode);
+        let signer = load_typed(&path).unwrap();
+        assert_eq!(signer.scheme(), SCHEME_ED25519);
+        assert_eq!(signer_handle(&signer), legacy_identity());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn conversion_resumes_after_every_step_and_keeps_the_identity() {
-        let expected = signer_handle(&Signer::Ed25519(SigningKey::from_bytes(&[
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30, 31,
-        ])));
-        for (steps, state) in CONVERSION_STATES.iter().enumerate() {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("self.key");
-            private_write(&path, LEGACY_HEX);
+    fn conversion_resumes_after_each_step_and_keeps_the_original_file() {
+        let expected = legacy_identity();
+        for original in [LEGACY_HEX.to_vec(), LEGACY_HEX.to_ascii_uppercase()] {
+            for stop in 0..=CONVERSION_STATES.len() {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("self.key");
+                private_write(&path, &original);
+                let original_inode = inode(&path);
 
-            let finished = convert_steps(&path, steps).unwrap();
-            assert_eq!(finished.is_some(), steps == 5, "after {steps} steps");
-            assert_eq!(
-                names(directory.path()),
-                state.to_vec(),
-                "after {steps} steps"
-            );
-            for name in state.iter() {
-                assert_eq!(
-                    identity_at(&directory.path().join(name)),
-                    Some(expected),
-                    "{name} after {steps} steps"
-                );
-            }
+                if stop > 0 {
+                    let (stop_at, state) = CONVERSION_STATES[stop - 1];
+                    let stopped = convert_with_hook(&path, |step| {
+                        if step == stop_at {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .unwrap();
+                    assert!(stopped.is_none(), "stop after {stop}");
+                    assert_eq!(names(directory.path()), state.to_vec(), "stop after {stop}");
+                    for name in state.iter() {
+                        assert_eq!(
+                            identity_at(&directory.path().join(name)),
+                            Some(expected),
+                            "{name} after {stop}"
+                        );
+                    }
+                    assert_eq!(fs::read(&path).unwrap(), original, "stop after {stop}");
+                }
 
-            // Resume, then resume again: both finish in the same final state.
-            for _ in 0..2 {
-                let signer = convert_ed25519_in_place(&path).unwrap();
-                assert_eq!(signer.scheme(), SCHEME_ED25519);
-                assert_eq!(signer_handle(&signer), expected);
-                assert_eq!(
-                    names(directory.path()),
-                    vec!["self.key".to_owned(), "self.key.legacy".to_owned()]
+                let first = convert_ed25519_in_place(&path).unwrap();
+                assert!(
+                    matches!(first, Conversion::Converted(_)),
+                    "stop after {stop}"
                 );
-                assert_eq!(signer_handle(&load_typed(&path).unwrap()), expected);
-                assert_eq!(
-                    fs::read(directory.path().join("self.key.legacy")).unwrap(),
-                    LEGACY_HEX
+                assert_eq!(signer_handle(first.signer()), expected);
+                assert_converted(directory.path(), &original, original_inode);
+
+                let again = convert_ed25519_in_place(&path).unwrap();
+                assert!(
+                    matches!(
+                        again,
+                        Conversion::AlreadyTyped {
+                            legacy: LegacyBackup::MatchingLegacyKey,
+                            ..
+                        }
+                    ),
+                    "stop after {stop}"
                 );
+                assert_eq!(signer_handle(again.signer()), expected);
+                assert_converted(directory.path(), &original, original_inode);
             }
-            #[cfg(unix)]
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn conversion_refuses_names_that_hold_something_else() {
-        let other_seed = [5u8; 32];
-        let cases: [(&str, Vec<u8>); 4] = [
-            // T holds another Ed25519 key.
-            ("self.key.typed", typed_bytes(SCHEME_ED25519, &other_seed)),
-            // T holds the right seed under another scheme.
-            (
-                "self.key.typed",
-                typed_bytes(SCHEME_ML_DSA_44, &{
-                    let mut seed = [0u8; 32];
-                    hex::decode_to_slice(LEGACY_HEX, &mut seed).unwrap();
-                    seed
-                }),
+    fn the_key_path_holds_the_identity_at_every_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("self.key");
+        private_write(&path, LEGACY_HEX);
+        let original_inode = inode(&path);
+        let mut checked = 0;
+        let conversion = convert_with_hook(&path, |_| {
+            assert_eq!(identity_at(&path), Some(legacy_identity()));
+            assert!(load_existing(&path).is_ok() || load_typed(&path).is_ok());
+            checked += 1;
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
+        assert!(checked >= 2);
+        assert!(matches!(conversion, Conversion::Converted(_)));
+        assert_converted(directory.path(), LEGACY_HEX, original_inode);
+    }
+
+    /// An ordinary initializer at the key path either loads the converted key
+    /// or refuses its encoding; it never installs another identity.
+    fn check_racing_inits(path: &Path) {
+        match init(path) {
+            Ok(key) => assert_eq!(
+                signer_handle(&Signer::Ed25519(key)),
+                legacy_identity(),
+                "init returned another identity"
             ),
-            // L holds another legacy key.
-            ("self.key.legacy", b"05".repeat(32)),
-            // T holds a legacy file.
-            ("self.key.typed", LEGACY_HEX.to_vec()),
-        ];
-        for (index, (name, contents)) in cases.into_iter().enumerate() {
+            Err(Error::InvalidFormat { .. }) => {}
+            Err(error) => panic!("init: {error}"),
+        }
+        match init_typed(path, SCHEME_ED25519) {
+            Ok(signer) => assert_eq!(signer_handle(&signer), legacy_identity()),
+            Err(Error::LegacyUntyped { .. }) => {}
+            Err(error) => panic!("init_typed: {error}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_init_at_any_step_of_a_conversion_never_makes_another_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("self.key");
+        private_write(&path, LEGACY_HEX);
+        let original_inode = inode(&path);
+        let conversion = convert_with_hook(&path, |_| {
+            check_racing_inits(&path);
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(conversion, Conversion::Converted(_)));
+        assert_converted(directory.path(), LEGACY_HEX, original_inode);
+        check_racing_inits(&path);
+        assert_converted(directory.path(), LEGACY_HEX, original_inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_conversion_waits_for_the_first() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("self.key");
+        private_write(&path, LEGACY_HEX);
+        let original_inode = inode(&path);
+        let mut other = None;
+        let first = convert_with_hook(&path, |step| {
+            if step == Step::BackedUp {
+                let path = path.clone();
+                let (done, finished) = mpsc::channel();
+                other = Some(thread::spawn(move || {
+                    let result = convert_ed25519_in_place(&path);
+                    let _ = done.send(());
+                    result
+                }));
+                assert!(
+                    finished.recv_timeout(Duration::from_millis(500)).is_err(),
+                    "a second conversion ran inside the first"
+                );
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(first, Conversion::Converted(_)));
+        let second = other.unwrap().join().unwrap().unwrap();
+        assert!(matches!(
+            second,
+            Conversion::AlreadyTyped {
+                legacy: LegacyBackup::MatchingLegacyKey,
+                ..
+            }
+        ));
+        assert_converted(directory.path(), LEGACY_HEX, original_inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_conversions_and_inits_keep_one_identity() {
+        for round in 0..20 {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("self.key");
             private_write(&path, LEGACY_HEX);
-            private_write(&directory.path().join(name), &contents);
-            let before = names(directory.path());
+            let original_inode = inode(&path);
+            let barrier = Arc::new(Barrier::new(6));
+            let converters: Vec<_> = (0..4)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = Arc::clone(&barrier);
+                    thread::spawn(move || {
+                        barrier.wait();
+                        convert_ed25519_in_place(&path)
+                    })
+                })
+                .collect();
+            let initializers: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = Arc::clone(&barrier);
+                    thread::spawn(move || {
+                        barrier.wait();
+                        for _ in 0..8 {
+                            check_racing_inits(&path);
+                        }
+                    })
+                })
+                .collect();
+            let mut converted = 0;
+            for converter in converters {
+                match converter.join().unwrap() {
+                    Ok(Conversion::Converted(signer)) => {
+                        assert_eq!(signer_handle(&signer), legacy_identity());
+                        converted += 1;
+                    }
+                    Ok(Conversion::AlreadyTyped { signer, legacy }) => {
+                        assert_eq!(signer_handle(&signer), legacy_identity());
+                        assert_eq!(legacy, LegacyBackup::MatchingLegacyKey, "round {round}");
+                    }
+                    Err(error) => panic!("round {round}: {error}"),
+                }
+            }
+            for initializer in initializers {
+                initializer.join().unwrap();
+            }
+            assert_eq!(converted, 1, "round {round}");
+            assert_converted(directory.path(), LEGACY_HEX, original_inode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_already_typed_key_is_a_reported_no_op() {
+        let cases: [(Option<Vec<u8>>, LegacyBackup); 4] = [
+            (None, LegacyBackup::Absent),
+            (Some(LEGACY_HEX.to_vec()), LegacyBackup::MatchingLegacyKey),
+            (
+                Some(LEGACY_HEX.to_ascii_uppercase()),
+                LegacyBackup::MatchingLegacyKey,
+            ),
+            (Some(b"05".repeat(32)), LegacyBackup::Other),
+        ];
+        for (index, (legacy, expected)) in cases.into_iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("self.key");
+            private_write(&path, &typed_bytes(SCHEME_ED25519, &LEGACY_SEED));
+            if let Some(bytes) = &legacy {
+                private_write(&directory.path().join("self.key.legacy"), bytes);
+            }
+            let before = snapshot(directory.path());
+            match convert_ed25519_in_place(&path) {
+                Ok(Conversion::AlreadyTyped { signer, legacy }) => {
+                    assert_eq!(signer_handle(&signer), legacy_identity());
+                    assert_eq!(legacy, expected, "case {index}");
+                }
+                Ok(Conversion::Converted(_)) => panic!("case {index}: reported as converted"),
+                Err(error) => panic!("case {index}: {error}"),
+            }
+            assert_eq!(snapshot(directory.path()), before, "case {index}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum Refusal {
+        NotFound,
+        Conflict,
+        Insecure,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn states_a_conversion_cannot_leave_are_refused_and_left_alone() {
+        use Refusal::*;
+        let typed_same = typed_bytes(SCHEME_ED25519, &LEGACY_SEED);
+        let typed_other = typed_bytes(SCHEME_ED25519, &[5u8; 32]);
+        let typed_other_scheme = typed_bytes(SCHEME_ML_DSA_44, &LEGACY_SEED);
+        let legacy = LEGACY_HEX.to_vec();
+        let p = |bytes: &Vec<u8>| ("self.key", bytes.clone(), 0o600);
+        let l = |bytes: &Vec<u8>| ("self.key.legacy", bytes.clone(), 0o600);
+        let t = |bytes: &Vec<u8>| ("self.key.typed", bytes.clone(), 0o600);
+        // (files by name with mode, whether L is a link to P, the refusal)
+        let cases: Vec<(Vec<(&str, Vec<u8>, u32)>, bool, Refusal)> = vec![
+            // T alone or L alone: no key to convert, and none is made.
+            (vec![t(&typed_same)], false, NotFound),
+            (vec![l(&legacy)], false, NotFound),
+            (vec![l(&legacy), t(&typed_same)], false, NotFound),
+            // L a byte-identical copy, not the key path's own file.
+            (vec![p(&legacy), l(&legacy)], false, Conflict),
+            // L the same identity in another hex case.
+            (
+                vec![p(&legacy), l(&LEGACY_HEX.to_ascii_uppercase())],
+                false,
+                Conflict,
+            ),
+            // L another identity.
+            (vec![p(&legacy), l(&b"05".repeat(32))], false, Conflict),
+            // T staged, or a bad T, before any backup: refused before L is made.
+            (vec![p(&legacy), t(&typed_same)], false, Conflict),
+            (vec![p(&legacy), t(&typed_other)], false, Conflict),
+            // T another key, another scheme, or a legacy file, beside the backup.
+            (vec![p(&legacy), t(&typed_other)], true, Conflict),
+            (vec![p(&legacy), t(&typed_other_scheme)], true, Conflict),
+            (vec![p(&legacy), t(&legacy)], true, Conflict),
+            // T with the right bytes but readable by others.
+            (
+                vec![p(&legacy), ("self.key.typed", typed_same.clone(), 0o644)],
+                true,
+                Insecure,
+            ),
+            // T left beside an already typed key.
+            (vec![p(&typed_same), t(&typed_same)], false, Conflict),
+            (
+                vec![p(&typed_same), l(&legacy), t(&typed_same)],
+                false,
+                Conflict,
+            ),
+            // A typed key of another scheme.
+            (vec![p(&typed_other_scheme)], false, Conflict),
+        ];
+        for (index, (files, linked, refusal)) in cases.into_iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("self.key");
+            for (name, bytes, mode) in &files {
+                let file = directory.path().join(name);
+                fs::write(&file, bytes).unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(*mode)).unwrap();
+            }
+            if linked {
+                fs::hard_link(&path, directory.path().join("self.key.legacy")).unwrap();
+            }
+            let before = snapshot(directory.path());
+            let result = convert_ed25519_in_place(&path);
+            let matched = match (&result, refusal) {
+                (Err(error), NotFound) => error.is_not_found(),
+                (Err(Error::ConversionConflict { .. }), Conflict) => true,
+                (Err(Error::InsecurePermissions { .. }), Insecure) => true,
+                _ => false,
+            };
+            assert!(
+                matched,
+                "case {index}: expected {refusal:?}, got {:?}",
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            );
+            assert_eq!(snapshot(directory.path()), before, "case {index}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_success_syncs_the_parent_first() {
+        // A rename the parent sync did not make durable looks converted on
+        // retry; the retry still syncs before it reports, and a failed sync is
+        // an error, not a success.
+        for already_typed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("self.key");
+            private_write(&path, LEGACY_HEX);
+            if already_typed {
+                convert_ed25519_in_place(&path).unwrap();
+            }
+            let mut synced = false;
+            let result = convert_with_hook(&path, |step| {
+                if step == Step::Syncing {
+                    synced = true;
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap()
+            .unwrap();
+            assert!(synced, "already typed: {already_typed}");
+            assert_eq!(
+                matches!(result, Conversion::AlreadyTyped { .. }),
+                already_typed
+            );
+
+            let failed = convert_with_hook(&path, |step| {
+                if step == Step::Syncing {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
             assert!(
                 matches!(
-                    convert_ed25519_in_place(&path),
-                    Err(Error::ConversionConflict { .. })
+                    failed,
+                    Err(Error::Io {
+                        operation: Operation::SyncParent,
+                        ..
+                    })
                 ),
-                "case {index}"
+                "already typed: {already_typed}"
             );
-            assert_eq!(names(directory.path()), before, "case {index}");
-            assert_eq!(fs::read(&path).unwrap(), LEGACY_HEX, "case {index}");
         }
-
-        // A typed ML-DSA-44 key at P is not an Ed25519 key to convert.
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("self.key");
-        init_typed(&path, SCHEME_ML_DSA_44).unwrap();
-        assert!(matches!(
-            convert_ed25519_in_place(&path),
-            Err(Error::ConversionConflict { .. })
-        ));
-
-        // A missing key is not created.
-        let missing = directory.path().join("missing.key");
-        assert!(matches!(
-            convert_ed25519_in_place(&missing),
-            Err(error) if error.is_not_found()
-        ));
-        assert!(!missing.exists());
     }
 }
