@@ -139,7 +139,7 @@ pub(super) fn run(
     let capability = IntoBlob::<SimpleArchive>::to_blob(definition.clone()).get_handle();
 
     let mut pile = open_refreshed(&path)?;
-    let res = (|| -> Result<()> {
+    let res = (|| -> Result<Vec<String>> {
         let snapshot = pile
             .snapshot()
             .map_err(|error| anyhow!("pile snapshot: {error:?}"))?;
@@ -223,34 +223,43 @@ pub(super) fn run(
             }
         };
 
-        println!("collection: blake3:{}", handle_hex(collection));
-        println!("root:       {} (ML-DSA-44)", key_handle_text(root_handle));
-        println!("recipient:  {}", key_handle_text(recipient));
-        println!("action:     {label}");
-        println!("proof:      {proof_line}");
+        let mut receipt = vec![
+            format!("collection: blake3:{}", handle_hex(collection)),
+            format!("root:       {} (ML-DSA-44)", key_handle_text(root_handle)),
+            format!("recipient:  {}", key_handle_text(recipient)),
+            format!("action:     {label}"),
+            format!("proof:      {proof_line}"),
+        ];
         for (threshold, roots) in &shares {
-            println!(
+            receipt.push(format!(
                 "root share: one share toward a binding of threshold {threshold} with {roots} \
                  distinct root(s)"
-            );
+            ));
         }
-        match admitted {
-            QuorumOutcome::Met => println!("recipient admitted for {label}: yes"),
-            QuorumOutcome::Undefined(missing) => println!(
+        receipt.push(match admitted {
+            QuorumOutcome::Met => format!("recipient admitted for {label}: yes"),
+            QuorumOutcome::Undefined(missing) => format!(
                 "recipient admitted for {label}: unknown (this pile does not hold {})",
                 missing_text(&missing)
             ),
-            _ => println!(
+            _ => format!(
                 "recipient admitted for {label}: NO (a binding needs shares from as many \
                  distinct roots as its threshold; this grant is one share)"
             ),
-        }
-        Ok(())
+        });
+        Ok(receipt)
     })();
     let close_res = pile
         .close()
         .map_err(|error| anyhow!("pile close: {error:?}"));
-    res.and(close_res)
+    // The receipt says "stored" and "admitted": print it only once the pile
+    // has closed, so a failed close never reads as success.
+    let receipt = res?;
+    close_res?;
+    for line in receipt {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// Sign the direct grant and store it with its detached signature, the root's
