@@ -567,7 +567,20 @@ fn read_keyed_target<S>(
 where
     S: BlobStoreGet + KeyedCommitRead,
 {
-    let _ = (snapshot, target, survey);
+    for commit in snapshot.keyed_commits(target)? {
+        // As for a legacy target record: a claim whose signature does not
+        // verify against resident blobs asserts nothing, so its content still
+        // counts as missing and a carry signs the record its key does sign.
+        if commit.verify(snapshot).is_err() {
+            survey.target_invalid += 1;
+            continue;
+        }
+        let pair = (commit.data(), commit.metadata());
+        survey.target_content.insert(pair);
+        if Some(commit.public_key()) == survey.keyed_signer {
+            survey.target_by_signer.insert(pair);
+        }
+    }
     Ok(())
 }
 
@@ -585,8 +598,10 @@ pub fn carry_keyed(
     signer: &Signer,
     pairs: &BTreeSet<CommitPair>,
 ) -> Result<usize, SuccessorWriteError> {
-    let _ = (pile, target, signer, pairs);
-    Ok(0)
+    for (data, metadata) in pairs {
+        pile.commit_keyed_content(target, signer, *data, *metadata)?;
+    }
+    Ok(pairs.len())
 }
 
 /// Which of these content pairs name blobs this store does not hold.
