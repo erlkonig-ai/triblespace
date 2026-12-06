@@ -1,34 +1,184 @@
-use anyhow::Result;
-use clap::Parser;
+use anyhow::{bail, Result};
+use clap::{Parser, ValueEnum};
 use ed25519_dalek::SigningKey;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use triblespace_core::id::Id;
+use triblespace_core::signing::{Signer, SCHEME_ED25519, SCHEME_ML_DSA_44};
 use triblespace_core::signing_key_file;
+
+/// A signature scheme a typed key file can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Scheme {
+    /// Ed25519 (RFC 8032).
+    #[value(name = "ed25519")]
+    Ed25519,
+    /// ML-DSA-44 (FIPS 204), stored as its 32-byte seed.
+    #[value(name = "ml-dsa-44")]
+    MlDsa44,
+}
+
+impl Scheme {
+    fn id(self) -> Id {
+        match self {
+            Scheme::Ed25519 => SCHEME_ED25519,
+            Scheme::MlDsa44 => SCHEME_ML_DSA_44,
+        }
+    }
+}
+
+/// The schemes `convert` accepts: only Ed25519 has an untyped legacy form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ConvertScheme {
+    /// Ed25519 (RFC 8032).
+    #[value(name = "ed25519")]
+    Ed25519,
+}
 
 #[derive(Parser)]
 pub enum Command {
     /// Explicitly initialize the durable signing identity used beside a pile.
+    ///
+    /// Without --scheme this writes an untyped legacy Ed25519 key, as it always
+    /// has. With --scheme it writes a typed key file naming its scheme and
+    /// handle; an existing file of another scheme, or an untyped one, is left
+    /// intact and reported.
     Init {
         /// Pile whose lexical parent supplies the default self.key path.
         pile: PathBuf,
         /// Explicit key path instead of TRIBLESPACE_KEY or self.key beside the pile.
         #[arg(long)]
         key: Option<PathBuf>,
+        /// Write a typed key file of this scheme.
+        #[arg(long, value_enum)]
+        scheme: Option<Scheme>,
     },
+    /// Print the scheme and handle of a typed key file. Never prints the secret.
+    Show {
+        /// Key file to inspect.
+        path: PathBuf,
+        /// Fail unless the file's handle is this one (64 hex characters).
+        #[arg(long, value_name = "HANDLE", conflicts_with = "legacy_ed25519")]
+        expect: Option<String>,
+        /// Read an untyped legacy file, which the operator names as Ed25519,
+        /// and print its public key and the handle it has once typed.
+        #[arg(long)]
+        legacy_ed25519: bool,
+    },
+    /// Convert an untyped Ed25519 key file to the typed format in place.
+    ///
+    /// Keeps the original as PATH.legacy. Resumes from any interruption by
+    /// looking at which of PATH, PATH.legacy and PATH.typed exist. Run it only
+    /// with a build that reads typed files: older builds cannot load PATH after.
+    Convert {
+        /// Scheme of the key being converted; only ed25519 has an untyped form.
+        #[arg(long, value_enum)]
+        scheme: ConvertScheme,
+        /// Key file to convert.
+        path: PathBuf,
+    },
+}
+
+fn scheme_name(scheme: Id) -> &'static str {
+    if scheme == SCHEME_ED25519 {
+        "ed25519"
+    } else if scheme == SCHEME_ML_DSA_44 {
+        "ml-dsa-44"
+    } else {
+        "unknown"
+    }
+}
+
+fn print_typed(path: &Path, signer: &Signer) {
+    let scheme = signer.scheme();
+    println!("path: {}", path.display());
+    println!("format: typed v1");
+    println!(
+        "scheme: {} {}",
+        scheme_name(scheme),
+        hex::encode_upper(scheme.raw())
+    );
+    println!(
+        "handle: {}",
+        hex::encode_upper(signing_key_file::signer_handle(signer))
+    );
+}
+
+fn parse_handle(text: &str) -> Result<[u8; 32]> {
+    let mut handle = [0u8; 32];
+    if text.len() != 64 || hex::decode_to_slice(text, &mut handle).is_err() {
+        bail!("--expect takes a handle of 64 hex characters");
+    }
+    Ok(handle)
 }
 
 pub fn run(command: Command) -> Result<()> {
     match command {
-        Command::Init { pile, key } => {
+        Command::Init {
+            pile,
+            key,
+            scheme: None,
+        } => {
             let path = signing_key_file::resolve_path(key.as_deref(), &pile);
             let signer = signing_key_file::init(&path)?;
             println!("path: {}", path.display());
+            println!("format: untyped legacy Ed25519 (no scheme tag)");
             println!(
                 "public-key: {}",
                 hex::encode_upper(signer.verifying_key().to_bytes())
             );
+            Ok(())
+        }
+        Command::Init {
+            pile,
+            key,
+            scheme: Some(scheme),
+        } => {
+            let path = signing_key_file::resolve_path(key.as_deref(), &pile);
+            let signer = signing_key_file::init_typed(&path, scheme.id())?;
+            print_typed(&path, &signer);
+            Ok(())
+        }
+        Command::Show {
+            path,
+            expect: _,
+            legacy_ed25519: true,
+        } => {
+            let key = signing_key_file::load_existing(&path)?;
+            let public_key = key.verifying_key().to_bytes();
+            let signer = Signer::Ed25519(key);
+            println!("path: {}", path.display());
+            println!("format: untyped legacy Ed25519 (no scheme tag)");
+            println!("public-key: {}", hex::encode_upper(public_key));
+            println!(
+                "typed-handle: {}",
+                hex::encode_upper(signing_key_file::signer_handle(&signer))
+            );
+            Ok(())
+        }
+        Command::Show {
+            path,
+            expect,
+            legacy_ed25519: false,
+        } => {
+            let signer = match expect {
+                Some(text) => signing_key_file::load_typed_expecting(&path, &parse_handle(&text)?)?,
+                None => signing_key_file::load_typed(&path)?,
+            };
+            print_typed(&path, &signer);
+            Ok(())
+        }
+        Command::Convert {
+            scheme: ConvertScheme::Ed25519,
+            path,
+        } => {
+            let signer = signing_key_file::convert_ed25519_in_place(&path)?;
+            print_typed(&path, &signer);
+            let mut kept = path.clone().into_os_string();
+            kept.push(signing_key_file::CONVERT_LEGACY_SUFFIX);
+            println!("kept: {}", PathBuf::from(kept).display());
             Ok(())
         }
     }
