@@ -293,6 +293,23 @@ impl MigrationSurvey {
             .collect()
     }
 
+    /// Planned pairs the signer has a claim for whose key or signature blob
+    /// this store does not hold yet.
+    pub fn undecided(&self, _scope: Scope) -> BTreeSet<CommitPair> {
+        BTreeSet::new() // Red stub.
+    }
+
+    /// Target claims by other signers whose key or signature blob this store
+    /// does not hold yet.
+    pub fn target_unavailable(&self) -> usize {
+        0 // Red stub.
+    }
+
+    /// What keeps this migration from being complete for this signer.
+    pub fn outstanding(&self, scope: Scope) -> BTreeSet<CommitPair> {
+        self.missing(scope) // Red stub.
+    }
+
     /// Records that would be appended while adding no content the target lacks.
     ///
     /// Re-authoring content the target already holds under someone else. Large

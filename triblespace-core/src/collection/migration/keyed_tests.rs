@@ -291,3 +291,267 @@ fn every_carried_keyed_claim_is_admitted_on_the_successor() {
     drop(snapshot);
     pile.close().unwrap();
 }
+
+/// Register a descriptor named `name` with `bindings`, carrying the WRITE
+/// definition blob, and return its handle.
+fn register(pile: &mut Pile, name: &str, bindings: Fragment) -> CollectionHandle {
+    pile.register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+        name, bindings,
+    ))
+    .unwrap()
+    .handle()
+}
+
+/// `signer`'s claim for `pair` on `target` as it would be signed, with its key
+/// and signature blobs resident, so `decide_write` can judge an actual claim.
+fn signed_claim(
+    pile: &mut Pile,
+    target: CollectionHandle,
+    signer: &Signer,
+    pair: CommitPair,
+) -> crate::collection::KeyedCommit {
+    use crate::repo::BlobStorePut;
+    use crate::signing::SigningSignature;
+    let (commit, key, signature) =
+        crate::collection::KeyedCommit::sign(signer, target, pair.0, pair.1).unwrap();
+    pile.put::<SigningPublicKey, _>(key).unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    commit
+}
+
+/// Keyed claims in the target per `(pair, key handle)`, whether or not they
+/// verify: a claim whose signature has not arrived is still a claim.
+fn raw_claims(fixture: &Fixture) -> BTreeMap<(CommitPair, KeyedSigner), usize> {
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    let snapshot = pile.snapshot().unwrap();
+    let mut claims = BTreeMap::new();
+    for commit in snapshot.keyed_commits(fixture.target).unwrap() {
+        *claims
+            .entry(((commit.data(), commit.metadata()), commit.public_key()))
+            .or_default() += 1;
+    }
+    drop(snapshot);
+    pile.close().unwrap();
+    claims
+}
+
+/// Fix 1: the pre-append authority check decides a known signer as keyed
+/// COMMIT admission decides its claims. An OPEN WRITE binding admits an
+/// authenticated peer, never a keyed claim, so it must not admit the adopter.
+#[test]
+fn an_open_only_successor_refuses_the_keyed_writer_as_its_claims_would_be() {
+    use crate::capability::policy::AdmissionPolicy;
+    use crate::collection::successor::{decide_authenticated_peer, decide_keyed_writer};
+    use crate::collection::{write_capability, ACTION_WRITE};
+    use crate::repo::BlobStorePut;
+    let fixture = Fixture::new();
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    let mut open = AdmissionPolicy::Open.binding(write_capability());
+    open.put::<SimpleArchive, _>(write_definition().facts().clone());
+    let target = register(&mut pile, "wiki", open);
+    pile.put::<SigningPublicKey, _>(fixture.adopter.public_key())
+        .unwrap();
+    let claim = signed_claim(&mut pile, target, &fixture.adopter, fixture.a);
+    let snapshot = pile.snapshot().unwrap();
+    let proofs = snapshot.keyed_proofs(target.into()).unwrap();
+    let adopter = Fixture::handle(&fixture.adopter);
+    // The transport's question, answered yes by OPEN.
+    assert_eq!(
+        decide_authenticated_peer(&snapshot, target, adopter, ACTION_WRITE, &proofs),
+        QuorumOutcome::Met
+    );
+    // The claim's question, answered no.
+    assert_eq!(
+        decide_write(&snapshot, target, &claim, &proofs),
+        QuorumOutcome::Unmet
+    );
+    assert_eq!(
+        decide_keyed_writer(&snapshot, target, adopter, &proofs),
+        QuorumOutcome::Unmet,
+        "the adopter is refused exactly as its claims would be"
+    );
+    drop(snapshot);
+    pile.close().unwrap();
+}
+
+/// Fix 1, the other side: a writer granted WRITE by a root through a keyed
+/// proof is admitted before it signs, as its claims are; a signer with no
+/// grant is not.
+#[test]
+fn a_granted_keyed_writer_is_admitted_as_its_claims_are() {
+    use crate::capability::keyed::KeyedCapabilityProof;
+    use crate::collection::successor::decide_keyed_writer;
+    use crate::collection::write_capability;
+    use crate::repo::BlobStorePut;
+    use crate::signing::SigningSignature;
+    let fixture = Fixture::new();
+    let stranger = Signer::ml_dsa_44_from_seed(&[0x23; 32]).unwrap();
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    let binding = quorum_binding(write_definition(), [fixture.other.public_key()], 1).unwrap();
+    let target = register(&mut pile, "wiki", binding);
+    for signer in [&fixture.adopter, &fixture.other, &stranger] {
+        pile.put::<SigningPublicKey, _>(signer.public_key())
+            .unwrap();
+    }
+    let (proof, signature) = KeyedCapabilityProof::new(
+        target.into(),
+        &fixture.other,
+        write_capability(),
+        Fixture::handle(&fixture.adopter),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+    let granted = signed_claim(&mut pile, target, &fixture.adopter, fixture.a);
+    let ungranted = signed_claim(&mut pile, target, &stranger, fixture.a);
+    let snapshot = pile.snapshot().unwrap();
+    let proofs = snapshot.keyed_proofs(target.into()).unwrap();
+    assert_eq!(
+        decide_write(&snapshot, target, &granted, &proofs),
+        QuorumOutcome::Met
+    );
+    assert_eq!(
+        decide_keyed_writer(
+            &snapshot,
+            target,
+            Fixture::handle(&fixture.adopter),
+            &proofs
+        ),
+        QuorumOutcome::Met
+    );
+    assert_eq!(
+        decide_write(&snapshot, target, &ungranted, &proofs),
+        QuorumOutcome::Unmet
+    );
+    assert_eq!(
+        decide_keyed_writer(&snapshot, target, Fixture::handle(&stranger), &proofs),
+        QuorumOutcome::Unmet
+    );
+    drop(snapshot);
+    pile.close().unwrap();
+}
+
+/// Fix 2: the adopter's own claim for B is in the target but its signature
+/// has not arrived. It is undecided, not invalid: signing B again would leave
+/// two claims once the signature arrives. Another signer's claim for C with
+/// its signature withheld is unrelated and does not block the adoption.
+#[test]
+fn an_own_claim_awaiting_its_signature_is_undecided_and_not_signed_again() {
+    use crate::repo::BlobStorePut;
+    use crate::signing::SigningSignature;
+    let fixture = Fixture::new();
+    let adopter = Fixture::handle(&fixture.adopter);
+
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    pile.put::<SigningPublicKey, _>(fixture.adopter.public_key())
+        .unwrap();
+    let (own, _, own_signature) = crate::collection::KeyedCommit::sign(
+        &fixture.adopter,
+        fixture.target,
+        fixture.b.0,
+        fixture.b.1,
+    )
+    .unwrap();
+    pile.insert_keyed_commit(&own).unwrap();
+    let (theirs, _, _) = crate::collection::KeyedCommit::sign(
+        &fixture.other,
+        fixture.target,
+        fixture.c.0,
+        fixture.c.1,
+    )
+    .unwrap();
+    pile.insert_keyed_commit(&theirs).unwrap();
+
+    let survey = fixture.survey(&mut pile);
+    assert_eq!(
+        survey.net_new(Scope::Admitted),
+        BTreeSet::from([fixture.a, fixture.c, fixture.d, fixture.e1, fixture.e2]),
+        "B is not signed again; C is, since another signer's pending claim holds nothing"
+    );
+    assert_eq!(
+        survey.undecided(Scope::Admitted),
+        BTreeSet::from([fixture.b]),
+        "B waits for its signature"
+    );
+    assert_eq!(
+        survey.target_invalid_signatures(),
+        0,
+        "nothing failed to verify"
+    );
+    assert_eq!(
+        survey.target_unavailable(),
+        1,
+        "C's claim waits, and is not ours"
+    );
+    assert_eq!(
+        survey.outstanding(Scope::Admitted),
+        fixture.all(),
+        "nothing is complete before the carry"
+    );
+    let resume = survey.net_new(Scope::Admitted);
+    carry_keyed(&mut pile, fixture.target, &fixture.adopter, &resume).unwrap();
+    let survey = fixture.survey(&mut pile);
+    assert_eq!(
+        survey.outstanding(Scope::Admitted),
+        BTreeSet::from([fixture.b]),
+        "B is not complete while it is undecided"
+    );
+    assert!(survey.net_new(Scope::Admitted).is_empty());
+    pile.close().unwrap();
+    assert_eq!(
+        raw_claims(&fixture).get(&(fixture.b, adopter)).copied(),
+        Some(1)
+    );
+
+    // The signature arrives: B is held, once.
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    pile.put::<SigningSignature, _>(own_signature).unwrap();
+    let survey = fixture.survey(&mut pile);
+    assert!(survey.undecided(Scope::Admitted).is_empty());
+    assert!(survey.net_new(Scope::Admitted).is_empty());
+    assert!(survey.outstanding(Scope::Admitted).is_empty());
+    pile.close().unwrap();
+    let settled = fixture.claims();
+    for pair in fixture.all() {
+        assert_eq!(
+            settled.get(&(pair, adopter)).copied(),
+            Some(1),
+            "exactly one adopter claim for {pair:?}"
+        );
+    }
+}
+
+/// Fix 3: completion is adopter-relative. Once the adopter has carried all
+/// but A, the target holds every pair (A under the other signer), so nothing
+/// is missing; the migration is still not complete until the adopter signs A.
+#[test]
+fn a_pair_held_only_by_another_signer_keeps_the_adoption_incomplete() {
+    let fixture = Fixture::new();
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    let mut first = fixture.all();
+    first.remove(&fixture.a);
+    carry_keyed(&mut pile, fixture.target, &fixture.adopter, &first).unwrap();
+
+    let survey = fixture.survey(&mut pile);
+    assert!(
+        survey.missing(Scope::Admitted).is_empty(),
+        "the other signer holds A"
+    );
+    assert_eq!(survey.net_new(Scope::Admitted), BTreeSet::from([fixture.a]));
+    assert_eq!(
+        survey.outstanding(Scope::Admitted),
+        BTreeSet::from([fixture.a]),
+        "not complete while the adopter has not signed A"
+    );
+
+    carry_keyed(
+        &mut pile,
+        fixture.target,
+        &fixture.adopter,
+        &BTreeSet::from([fixture.a]),
+    )
+    .unwrap();
+    let survey = fixture.survey(&mut pile);
+    assert!(survey.outstanding(Scope::Admitted).is_empty());
+    pile.close().unwrap();
+}

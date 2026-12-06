@@ -175,6 +175,18 @@ pub fn decide_authenticated_peer<R: BlobStoreGet>(
     }
 }
 
+/// Decide whether a known keyed signer may author keyed COMMITs on
+/// `collection`, before it has signed one.
+pub fn decide_keyed_writer<R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    signer: Principal,
+    proofs: &[KeyedCapabilityProof],
+) -> QuorumOutcome<AdmissionDependency> {
+    // Red stub: the transport's semantics, OPEN included.
+    decide_authenticated_peer(blobs, collection, signer, ACTION_WRITE, proofs)
+}
+
 #[derive(Clone, Copy)]
 enum AdmissionKind {
     AuthenticatedPeer,
