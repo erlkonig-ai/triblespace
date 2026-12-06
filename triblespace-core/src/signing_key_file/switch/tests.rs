@@ -1134,3 +1134,347 @@ fn signer_classes_are_by_identity_not_name() {
         "{result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Failed syncs and retries (Astra's review 499ff0b2). A visible line or name
+// is not a synced one: a retry must make what it relies on durable first.
+// ---------------------------------------------------------------------------
+
+/// A hook that breaks at every point `fail` accepts, and records every point.
+fn failing<'a>(
+    fail: impl Fn(Point) -> bool + 'a,
+    seen: &'a mut Vec<Point>,
+) -> impl FnMut(Point) -> ControlFlow<()> + 'a {
+    move |point| {
+        seen.push(point);
+        if fail(point) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// Walk until the step `from -> to` has been taken, then fail the parent
+/// directory sync after it. The step's name change is visible, not durable.
+fn fail_directory_sync_after(fixture: &Fixture, from: u8, to: u8) {
+    let (from, to) = (
+        State::from_number(from).unwrap(),
+        State::from_number(to).unwrap(),
+    );
+    let mut stepped = false;
+    let result = run_with_hook(fixture.dir(), &fixture.manifest(), |point| {
+        if point == (Point::Recorded { from, to }) {
+            stepped = true;
+        }
+        if stepped && point == Point::DirectorySync {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(
+        matches!(result, Err(SwitchError::Key(_))),
+        "{from:?}->{to:?}: {result:?}"
+    );
+    assert_eq!(fixture.state(), to.number());
+}
+
+fn names_without_journal(fixture: &Fixture) -> Vec<(String, u64, Vec<u8>)> {
+    fixture
+        .snapshot()
+        .into_iter()
+        .filter(|(name, _, _)| name != JOURNAL_NAME)
+        .collect()
+}
+
+/// A fixture walking `direction`, with its intent recorded.
+fn walking(direction: Direction) -> Fixture {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    if direction == Direction::Rollback {
+        fixture.switched();
+        intend(fixture.dir(), &manifest, &Fixture::rollback()).unwrap();
+    } else {
+        init(fixture.dir(), &manifest).unwrap();
+        intend(fixture.dir(), &manifest, &Intent::Forward).unwrap();
+    }
+    fixture
+}
+
+/// A link whose directory sync failed is visible but not durable. The retry
+/// that would unlink its alias's other name must sync the directory first;
+/// when that sync fails, no name changes.
+#[test]
+fn a_retry_syncs_the_directory_before_unlinking_across_a_failed_link_sync() {
+    let links = [
+        (Direction::Forward, 1, 2),
+        (Direction::Forward, 3, 4),
+        (Direction::Rollback, 5, 4),
+        (Direction::Rollback, 3, 2),
+    ];
+    for (direction, from, to) in links {
+        let label = format!("{direction:?} link {from}->{to}");
+        let fixture = walking(direction);
+        let manifest = fixture.manifest();
+        fail_directory_sync_after(&fixture, from, to);
+
+        let names = names_without_journal(&fixture);
+        let mut seen = Vec::new();
+        let result = run_with_hook(
+            fixture.dir(),
+            &manifest,
+            failing(|point| point == Point::DirectorySync, &mut seen),
+        );
+        assert!(
+            matches!(result, Err(SwitchError::Key(_))),
+            "{label}: {result:?}"
+        );
+        assert_eq!(names_without_journal(&fixture), names, "{label}");
+        assert_eq!(fixture.state(), to, "{label}");
+        assert!(
+            !seen
+                .iter()
+                .any(|point| matches!(point, Point::Recorded { .. })),
+            "{label}: a step was recorded before the directory was synced: {seen:?}"
+        );
+        fixture.assert_both_keys_named();
+
+        let target = if direction == Direction::Forward {
+            State::Five
+        } else {
+            State::One
+        };
+        assert_eq!(run(fixture.dir(), &manifest).unwrap(), target, "{label}");
+        fixture.assert_both_keys_named();
+    }
+}
+
+/// The last unlink of a walk succeeded and its directory sync failed. A retry
+/// sees the terminal state, and must not report it reached until the
+/// directory is synced.
+#[test]
+fn a_terminal_state_after_a_failed_directory_sync_is_not_reported_reached() {
+    for (direction, from, to) in [(Direction::Forward, 4, 5), (Direction::Rollback, 2, 1)] {
+        let label = format!("{direction:?} {from}->{to}");
+        let fixture = walking(direction);
+        let manifest = fixture.manifest();
+        fail_directory_sync_after(&fixture, from, to);
+
+        let mut seen = Vec::new();
+        let result = run_with_hook(
+            fixture.dir(),
+            &manifest,
+            failing(|point| point == Point::DirectorySync, &mut seen),
+        );
+        assert!(
+            matches!(result, Err(SwitchError::Key(_))),
+            "{label}: {result:?}"
+        );
+        assert_eq!(fixture.state(), to, "{label}");
+
+        let mut seen = Vec::new();
+        let reached = run_with_hook(fixture.dir(), &manifest, failing(|_| false, &mut seen));
+        assert_eq!(
+            reached.unwrap(),
+            Some(State::from_number(to).unwrap()),
+            "{label}"
+        );
+        assert!(seen.contains(&Point::DirectorySync), "{label}: {seen:?}");
+        fixture.assert_both_keys_named();
+    }
+}
+
+/// The decision D is not taken on a state 5 whose last unlink was never
+/// made durable: the directory sync that fails stops it, and the journal
+/// gains no line.
+#[test]
+fn forward_only_is_not_decided_on_an_unsynced_switch() {
+    let fixture = walking(Direction::Forward);
+    let manifest = fixture.manifest();
+    fail_directory_sync_after(&fixture, 4, 5);
+    let journal = fixture.journal_bytes();
+    let mut seen = Vec::new();
+    let result = decide_forward_only_with_hook(
+        fixture.dir(),
+        &manifest,
+        failing(|point| point == Point::DirectorySync, &mut seen),
+    );
+    assert!(matches!(result, Err(SwitchError::Key(_))), "{result:?}");
+    assert_eq!(fixture.journal_bytes(), journal);
+
+    assert!(decide_forward_only(fixture.dir(), &manifest).unwrap());
+}
+
+/// A complete `forward-only` line whose sync failed is visible. A retry
+/// acknowledges D only after syncing that journal and checking state 5
+/// again.
+#[test]
+fn a_visible_forward_only_whose_sync_failed_is_not_acknowledged_unsynced() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    fixture.switched();
+    let result = decide_forward_only_with_hook(fixture.dir(), &manifest, |point| {
+        if point == Point::JournalSync {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(
+        matches!(result, Err(SwitchError::Journal { .. })),
+        "{result:?}"
+    );
+    let text = String::from_utf8(fixture.journal_bytes()).unwrap();
+    assert!(text.ends_with(" forward-only\n"), "{text}");
+
+    // The retry's own sync of the journal fails: D is not acknowledged.
+    let mut seen = Vec::new();
+    let result = decide_forward_only_with_hook(
+        fixture.dir(),
+        &manifest,
+        failing(|point| point == Point::ReadSync, &mut seen),
+    );
+    assert!(result.is_err(), "acknowledged an unsynced D: {result:?}");
+
+    // It succeeds: D is acknowledged as already held, after the sync.
+    let mut seen = Vec::new();
+    let result =
+        decide_forward_only_with_hook(fixture.dir(), &manifest, failing(|_| false, &mut seen));
+    assert!(!result.unwrap());
+    assert!(seen.contains(&Point::ReadSync), "{seen:?}");
+
+    // A held D is acknowledged only with the files at state 5.
+    fs::hard_link(fixture.path(KEY_NAME), fixture.path(NEXT_NAME)).unwrap();
+    assert_eq!(fixture.state(), 4);
+    let result = decide_forward_only(fixture.dir(), &manifest);
+    assert!(
+        matches!(result, Err(SwitchError::NotSwitched(_))),
+        "{result:?}"
+    );
+}
+
+/// An intent whose sync failed is visible. A run that would report the walk
+/// finished without appending a step must sync the journal first.
+#[test]
+fn a_visible_intent_whose_sync_failed_is_synced_before_a_run_reports_reached() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    fixture.switched();
+    intend(fixture.dir(), &manifest, &Fixture::rollback()).unwrap();
+    let result = intend_with_hook(fixture.dir(), &manifest, &Intent::Forward, |point| {
+        if point == Point::JournalSync {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(
+        matches!(result, Err(SwitchError::Journal { .. })),
+        "{result:?}"
+    );
+    let names = names_without_journal(&fixture);
+
+    let mut seen = Vec::new();
+    let result = run_with_hook(
+        fixture.dir(),
+        &manifest,
+        failing(|point| point == Point::ReadSync, &mut seen),
+    );
+    assert!(
+        result.is_err(),
+        "reported a walk under an unsynced intent: {result:?}"
+    );
+    assert_eq!(names_without_journal(&fixture), names);
+
+    let mut seen = Vec::new();
+    let reached = run_with_hook(fixture.dir(), &manifest, failing(|_| false, &mut seen));
+    assert_eq!(reached.unwrap(), Some(State::Five));
+    assert!(seen.contains(&Point::ReadSync), "{seen:?}");
+}
+
+/// Pad the journal with `intent forward` records to exactly `length` bytes.
+fn pad_journal(fixture: &Fixture, manifest: &Manifest, length: u64) {
+    let tail = format!(
+        " {} {COORDINATOR} intent forward\n",
+        hex::encode_upper(manifest.digest())
+    );
+    let mut remaining = length - fixture.journal_bytes().len() as u64;
+    let line = tail.len() as u64 + 1;
+    let lines = remaining / line;
+    assert!(lines >= 1);
+    let extra = remaining % line;
+    let mut bytes = Vec::with_capacity(remaining as usize);
+    bytes.extend_from_slice("1".repeat(1 + extra as usize).as_bytes());
+    bytes.extend_from_slice(tail.as_bytes());
+    for _ in 1..lines {
+        bytes.extend_from_slice(b"1");
+        bytes.extend_from_slice(tail.as_bytes());
+    }
+    remaining -= bytes.len() as u64;
+    assert_eq!(remaining, 0);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.path(JOURNAL_NAME))
+        .unwrap();
+    file.write_all(&bytes).unwrap();
+    assert_eq!(fixture.journal_bytes().len() as u64, length);
+}
+
+/// The length of the record line `record` would get now.
+fn line_length(manifest: &Manifest, record: &Record) -> u64 {
+    record_line(manifest, record).unwrap().len() as u64
+}
+
+/// An append never grows the journal past the length its reader accepts: it
+/// refuses and leaves the last readable journal as it was. A record that
+/// fits exactly is still appended and read.
+#[test]
+fn the_journal_never_grows_past_what_it_can_read() {
+    let fixture = walking(Direction::Forward);
+    let manifest = fixture.manifest();
+    // Room for one byte less than the shortest record either action appends.
+    let line = line_length(&manifest, &Record::IntentForward);
+    let step = line_length(
+        &manifest,
+        &Record::Step {
+            from: State::One,
+            to: State::Two,
+        },
+    );
+    pad_journal(&fixture, &manifest, MAX_JOURNAL_LEN - line.min(step) + 1);
+    let journal = fixture.journal_bytes();
+    let names = names_without_journal(&fixture);
+
+    let result = intend(fixture.dir(), &manifest, &Intent::Forward);
+    assert!(
+        matches!(result, Err(SwitchError::JournalFull { .. })),
+        "{result:?}"
+    );
+    let result = run(fixture.dir(), &manifest);
+    assert!(
+        matches!(result, Err(SwitchError::JournalFull { .. })),
+        "{result:?}"
+    );
+    assert!(fixture.journal_bytes() == journal, "the journal changed");
+    assert_eq!(names_without_journal(&fixture), names);
+    let reading = status(fixture.dir(), &manifest).unwrap();
+    assert!(
+        matches!(reading.journal, JournalReading::Known(_)),
+        "{:?}",
+        reading.journal
+    );
+
+    // Exactly at the limit: appended, and still read.
+    let fixture = walking(Direction::Forward);
+    let manifest = fixture.manifest();
+    pad_journal(&fixture, &manifest, MAX_JOURNAL_LEN - line);
+    intend(fixture.dir(), &manifest, &Intent::Forward).unwrap();
+    assert_eq!(fixture.journal_bytes().len() as u64, MAX_JOURNAL_LEN);
+    let reading = status(fixture.dir(), &manifest).unwrap();
+    assert!(
+        matches!(reading.journal, JournalReading::Known(_)),
+        "{:?}",
+        reading.journal
+    );
+}

@@ -107,6 +107,9 @@ pub enum SwitchError {
     NotSwitched(Observation),
     /// A name's inode changed between classing and the step.
     Changed { name: &'static str },
+    /// Appending a record would grow the journal past the length its reader
+    /// accepts. Nothing was written.
+    JournalFull { length: u64 },
     /// An appended journal record could not be written or synced.
     Journal {
         operation: &'static str,
@@ -161,6 +164,10 @@ impl fmt::Display for SwitchError {
             Self::Changed { name } => write!(
                 f,
                 "{name} changed between classing and the step; nothing more was changed"
+            ),
+            Self::JournalFull { length } => write!(
+                f,
+                "the cutover journal holds {length} bytes and one more record would pass {MAX_JOURNAL_LEN}; nothing was written"
             ),
             Self::Journal { operation, source } => {
                 write!(f, "failed to {operation} the cutover journal: {source}")
@@ -760,6 +767,12 @@ pub(crate) enum Point {
     /// The step has been taken and the directory synced. A `Break` stops the
     /// walk here.
     Stepped { from: State, to: State },
+    /// A journal that was read is about to be synced before the switch relies
+    /// on it. A `Break` stands for a failed sync.
+    ReadSync,
+    /// The parent directory is about to be synced. A `Break` stands for a
+    /// failed sync.
+    DirectorySync,
 }
 
 impl fmt::Display for Record {
@@ -944,6 +957,28 @@ fn record_line(manifest: &Manifest, record: &Record) -> Result<String, SwitchErr
     ))
 }
 
+fn injected() -> io::Error {
+    io::Error::other("injected sync failure")
+}
+
+/// Sync the parent directory, so the names it holds now are durable.
+fn sync_parent<F>(parent: &ParentDirectory, dir: &Path, hook: &mut F) -> Result<(), SwitchError>
+where
+    F: FnMut(Point) -> ControlFlow<()>,
+{
+    let failed = |source| {
+        SwitchError::from(Error::io(
+            Operation::SyncParent,
+            &dir.join(KEY_NAME),
+            source,
+        ))
+    };
+    if hook(Point::DirectorySync).is_break() {
+        return Err(failed(injected()));
+    }
+    parent.sync().map_err(failed)
+}
+
 /// Append one record to the journal read at `inode` and sync it.
 fn append<F>(
     parent: &ParentDirectory,
@@ -973,7 +1008,7 @@ where
     if hook(Point::JournalSync).is_break() {
         return Err(SwitchError::Journal {
             operation: "sync",
-            source: io::Error::other("injected sync failure"),
+            source: injected(),
         });
     }
     file.sync_all().map_err(failed("sync"))
@@ -1134,9 +1169,7 @@ where
             return Ok(None);
         }
         action.take(&parent, &observation)?;
-        parent
-            .sync()
-            .map_err(|source| Error::io(Operation::SyncParent, &dir.join(KEY_NAME), source))?;
+        sync_parent(&parent, dir, &mut hook)?;
         if hook(Point::Stepped { from: state, to }).is_break() {
             return Ok(None);
         }
@@ -1147,6 +1180,17 @@ where
 /// Append the decision D (`forward-only`). Needs a forward intent and the
 /// files at state 5. Returns `false` when the journal already held it.
 pub fn decide_forward_only(dir: &Path, manifest: &Manifest) -> Result<bool, SwitchError> {
+    decide_forward_only_with_hook(dir, manifest, |_| ControlFlow::Continue(()))
+}
+
+pub(crate) fn decide_forward_only_with_hook<F>(
+    dir: &Path,
+    manifest: &Manifest,
+    mut hook: F,
+) -> Result<bool, SwitchError>
+where
+    F: FnMut(Point) -> ControlFlow<()>,
+{
     let parent = lock(dir, manifest)?;
     let (journal, inode) = read_journal(&parent, dir, manifest).known()?;
     if journal.forward_only() {
@@ -1156,9 +1200,7 @@ pub fn decide_forward_only(dir: &Path, manifest: &Manifest) -> Result<bool, Swit
     if journal.direction() != Some(Direction::Forward) || observation.state() != Some(State::Five) {
         return Err(SwitchError::NotSwitched(observation));
     }
-    append(&parent, manifest, inode, &Record::ForwardOnly, &mut |_| {
-        ControlFlow::Continue(())
-    })?;
+    append(&parent, manifest, inode, &Record::ForwardOnly, &mut hook)?;
     Ok(true)
 }
 
