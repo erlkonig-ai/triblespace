@@ -8,12 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - `pile signing-key init --scheme ed25519|ml-dsa-44` writes a typed key
   file and prints its scheme and handle. Without `--scheme`, init still
-  writes an untyped Ed25519 key and now says so on a `format:` line.
+  writes an untyped Ed25519 key and prints the same two lines as before.
   `pile signing-key show` prints a typed file's scheme and handle, never its
   secret, and `--expect HANDLE` refuses any other handle;
   `--legacy-ed25519` reads an untyped file. `pile signing-key convert
   --scheme ed25519` converts an untyped Ed25519 key in place, keeping the
-  original as `PATH.legacy`.
+  original file as `PATH.legacy`, and says `already typed, nothing changed`
+  for a key that is already typed.
 
 - `pile collection list` discovers keyed-only COMMIT collections from Core's
   native replay index. Raw keyed and legacy references share one row, even
