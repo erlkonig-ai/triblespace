@@ -32,16 +32,20 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::SigningKey;
 
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::capability::{CapabilityResource, QuorumOutcome};
 use triblespace_core::collection::migration::{
     self, CommitPair, MigrationSurvey, Scope, SourceSurvey,
 };
 use triblespace_core::collection::records::CollectionHandle;
-use triblespace_core::collection::Collection;
+use triblespace_core::collection::successor::decide_authenticated_peer;
+use triblespace_core::collection::{Collection, ACTION_WRITE};
 use triblespace_core::repo::pile::{Pile, PileSnapshot};
-use triblespace_core::repo::SnapshotSource;
+use triblespace_core::repo::{KeyedProofRead, SnapshotSource};
+use triblespace_core::signing::Signer;
+use triblespace_core::signing_key_file;
 
 use super::super::open_refreshed;
 use super::{
@@ -85,6 +89,12 @@ pub struct AdoptArgs {
     /// The key decides the size of the write: re-signing is deterministic, so
     /// the target's own writer reproduces records already there and appends
     /// only what is new, while any other key re-authors everything.
+    ///
+    /// A typed key file selects keyed adoption: each pair is signed as a keyed
+    /// claim by the typed key, and only pairs this key handle does not already
+    /// hold in the target are signed, because ML-DSA-44 signing is hedged and
+    /// a second signature is a second record. An untyped legacy file keeps the
+    /// Ed25519 adoption.
     #[arg(long)]
     pub key: Option<PathBuf>,
     /// Append the records. Without it nothing is written.
@@ -312,8 +322,8 @@ fn report(
     snapshot: &PileSnapshot,
     survey: &MigrationSurvey,
     scope: Scope,
-    signer: VerifyingKey,
-    signer_admitted: Option<bool>,
+    signer: &str,
+    admission: &Admission,
     list: bool,
 ) -> Result<()> {
     println!("target: {}", label(snapshot, survey.target()));
@@ -322,17 +332,16 @@ fn report(
         survey.target_pairs(),
         survey.target_pairs_by_signer(),
     );
-    println!("signer: {}", hex::encode_upper(signer.to_bytes()));
-    match signer_admitted {
-        Some(true) => println!("        admitted as a writer on the target: yes"),
-        Some(false) => println!(
+    println!("signer: {signer}");
+    match admission {
+        Admission::Yes => println!("        admitted as a writer on the target: yes"),
+        Admission::No => println!(
             "        admitted as a writer on the target: NO — everything carried under this key \
              would be resident and invisible"
         ),
-        None => println!(
-            "        admitted as a writer on the target: unknown (this build cannot read the \
-             target's descriptor)"
-        ),
+        Admission::Unknown(reason) => {
+            println!("        admitted as a writer on the target: unknown ({reason})")
+        }
     }
     println!();
 
@@ -434,13 +443,134 @@ fn report(
     Ok(())
 }
 
+/// Whether the signing key may write the target, as far as this pile shows.
+enum Admission {
+    Yes,
+    No,
+    Unknown(String),
+}
+
+/// The key a carry signs with. The key file decides: a typed file is keyed
+/// adoption, an untyped legacy file the Ed25519 one.
+enum Adopter {
+    Legacy(SigningKey),
+    Keyed(Signer),
+}
+
+impl Adopter {
+    fn load(path: &Path) -> Result<Self> {
+        match signing_key_file::load_typed(path) {
+            Ok(signer) => Ok(Self::Keyed(signer)),
+            Err(signing_key_file::Error::LegacyUntyped { .. }) => {
+                signing_key_file::load_existing(path)
+                    .map(Self::Legacy)
+                    .map_err(|error| {
+                        anyhow!("load migrating signing key {}: {error}", path.display())
+                    })
+            }
+            Err(error) => Err(anyhow!(
+                "load migrating signing key {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    /// How the report names the signer: the Ed25519 public key, or the key
+    /// handle a keyed claim names.
+    fn label(&self) -> String {
+        match self {
+            Self::Legacy(key) => hex::encode_upper(key.verifying_key().to_bytes()),
+            Self::Keyed(signer) => format!(
+                "key handle blake3:{} (keyed)",
+                hex::encode(signer.public_key().get_handle().raw)
+            ),
+        }
+    }
+
+    fn survey(
+        &self,
+        snapshot: &PileSnapshot,
+        sources: &[CollectionHandle],
+        target: CollectionHandle,
+    ) -> Result<MigrationSurvey> {
+        match self {
+            Self::Legacy(key) => {
+                migration::survey(snapshot, sources, target, Some(key.verifying_key()))
+                    .map_err(|error| anyhow!("survey collection records: {error:?}"))
+            }
+            Self::Keyed(signer) => migration::survey_keyed(
+                snapshot,
+                sources,
+                target,
+                Some(signer.public_key().get_handle()),
+            )
+            .map_err(|error| anyhow!("survey collection records: {error}")),
+        }
+    }
+
+    /// Legacy: the target's Ed25519 policy. Keyed: the pre-append authority
+    /// check on a known signer, `decide_authenticated_peer` for WRITE with the
+    /// exact resource's keyed proofs. Missing evidence is unknown, never yes.
+    fn admission(&self, snapshot: &PileSnapshot, target: CollectionHandle) -> Result<Admission> {
+        match self {
+            Self::Legacy(key) => Ok(
+                match Collection::<SimpleArchive>::open(snapshot, target)
+                    .ok()
+                    .and_then(|collection| {
+                        collection
+                            .writer_is_admitted(snapshot, key.verifying_key())
+                            .ok()
+                    }) {
+                    Some(true) => Admission::Yes,
+                    Some(false) => Admission::No,
+                    None => Admission::Unknown(
+                        "this build cannot read the target's descriptor".to_owned(),
+                    ),
+                },
+            ),
+            Self::Keyed(signer) => {
+                let proofs = snapshot
+                    .keyed_proofs(CapabilityResource::from(target))
+                    .map_err(|error| anyhow!("read keyed proofs: {error:?}"))?;
+                Ok(
+                    match decide_authenticated_peer(
+                        snapshot,
+                        target,
+                        signer.public_key().get_handle(),
+                        ACTION_WRITE,
+                        &proofs,
+                    ) {
+                        QuorumOutcome::Met => Admission::Yes,
+                        QuorumOutcome::Undefined(missing) => Admission::Unknown(format!(
+                            "evidence this pile does not hold: {missing:?}"
+                        )),
+                        _ => Admission::No,
+                    },
+                )
+            }
+        }
+    }
+
+    fn carry(
+        &self,
+        pile: &mut Pile,
+        target: CollectionHandle,
+        pairs: &BTreeSet<CommitPair>,
+    ) -> Result<usize> {
+        match self {
+            Self::Legacy(key) => migration::carry(pile, target, key, pairs)
+                .map_err(|error| anyhow!("carry into {}: {error}", handle_hex(target))),
+            Self::Keyed(signer) => migration::carry_keyed(pile, target, signer, pairs)
+                .map_err(|error| anyhow!("carry into {}: {error}", handle_hex(target))),
+        }
+    }
+}
+
 /// Carry content between collections.
 pub fn run_adopt(args: AdoptArgs) -> Result<()> {
-    let key_path =
-        triblespace_core::signing_key_file::resolve_path(args.key.as_deref(), &args.pile);
-    let signing_key = triblespace_core::signing_key_file::load_existing(&key_path)
-        .map_err(|error| anyhow!("load migrating signing key {}: {error}", key_path.display()))?;
-    let signer = signing_key.verifying_key();
+    let key_path = signing_key_file::resolve_path(args.key.as_deref(), &args.pile);
+    let adopter = Adopter::load(&key_path)?;
+    let signer = adopter.label();
 
     let mut pile = open_refreshed(&args.pile)?;
     let res = (|| -> Result<()> {
@@ -461,8 +591,7 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
         let mut inadmissible = Vec::new();
 
         for group in &groups {
-            let survey = migration::survey(&snapshot, &group.sources, group.target, Some(signer))
-                .map_err(|error| anyhow!("survey collection records: {error:?}"))?;
+            let survey = adopter.survey(&snapshot, &group.sources, group.target)?;
             let target_name = named(&snapshot, group.target);
             for source in &group.sources {
                 let source_name = named(&snapshot, *source);
@@ -470,10 +599,8 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
                     cross_name.push((*source, group.target));
                 }
             }
-            let signer_admitted = Collection::<SimpleArchive>::open(&snapshot, group.target)
-                .ok()
-                .and_then(|collection| collection.writer_is_admitted(&snapshot, signer).ok());
-            if signer_admitted != Some(true) {
+            let signer_admitted = adopter.admission(&snapshot, group.target)?;
+            if !matches!(signer_admitted, Admission::Yes) {
                 inadmissible.push(group.target);
             }
             unadmitted_total += survey.unadmitted().len();
@@ -494,8 +621,8 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
                 &snapshot,
                 survey,
                 scope,
-                signer,
-                *signer_admitted,
+                &signer,
+                signer_admitted,
                 args.list,
             )?;
             total_net_new += survey.net_new(scope).len();
@@ -556,13 +683,10 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
         drop(snapshot);
         let mut appended = 0usize;
         for ((survey, _), group) in surveys.iter().zip(groups.iter()) {
-            appended += migration::carry(
-                &mut pile,
-                group.target,
-                &signing_key,
-                &survey.net_new(scope),
-            )
-            .map_err(|error| anyhow!("carry into {}: {error}", handle_hex(group.target)))?;
+            // Exactly what this key does not hold yet. For a keyed signer that
+            // is also the resume rule: signing is hedged, so anything more
+            // would be a second record of a pair already signed.
+            appended += adopter.carry(&mut pile, group.target, &survey.net_new(scope))?;
         }
         // Flush before measuring: an unflushed append has not reached the
         // file yet, and a byte figure that is not the file's is not evidence.
@@ -581,8 +705,7 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
             .map_err(|error| anyhow!("pile snapshot: {error:?}"))?;
         let mut outstanding = 0usize;
         for group in &groups {
-            let after = migration::survey(&snapshot, &group.sources, group.target, Some(signer))
-                .map_err(|error| anyhow!("verify collection records: {error:?}"))?;
+            let after = adopter.survey(&snapshot, &group.sources, group.target)?;
             let left = after.missing(scope).len();
             outstanding += left;
             println!(
@@ -656,8 +779,9 @@ pub fn run_adopted_exact(
         return Ok(());
     }
 
-    let survey = migration::survey(&snapshot, &sources, target, None)
-        .map_err(|error| anyhow!("survey collection records: {error:?}"))?;
+    // Keyed claims are held content too: a keyed successor holds nothing else.
+    let survey = migration::survey_keyed(&snapshot, &sources, target, None)
+        .map_err(|error| anyhow!("survey collection records: {error}"))?;
     println!("        holds {} content pair(s)", survey.target_pairs());
     println!();
 

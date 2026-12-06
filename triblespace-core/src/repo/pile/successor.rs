@@ -12,7 +12,9 @@ use crate::capability::keyed::{
 };
 use crate::capability::CapabilityResource;
 use crate::collection::records::{KEYED_COMMIT_BYTES_LEN, KIND_COLLECTION_KEYED_COMMIT};
-use crate::collection::{Collection, CollectionHandle, KeyedCommit, PreparedCollectionCommit};
+use crate::collection::{
+    Collection, CollectionData, CollectionHandle, KeyedCommit, PreparedCollectionCommit,
+};
 use crate::inline::Inline;
 use crate::patch::{Entry, PATCH};
 use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource, StoreChanges};
@@ -120,9 +122,28 @@ impl PileFile {
         let (data, metadata) = PreparedCollectionCommit::from_fragment(fragment)
             .store_dependencies(self)
             .map_err(SuccessorWriteError::Blob)?;
-        let (commit, key, signature) =
-            KeyedCommit::sign(signer, collection.handle(), data, metadata)
-                .map_err(SuccessorWriteError::Sign)?;
+        self.commit_keyed_content(collection.handle(), signer, data, metadata)
+    }
+
+    /// Append a native keyed COMMIT asserting content already named by its
+    /// handles, as a carry re-signs it: nothing is decoded or minted, and the
+    /// data and metadata blobs need not be resident. The author key and
+    /// signature precede the record, as in [`Self::commit_keyed`], which signs
+    /// through this.
+    ///
+    /// ML-DSA-44 is hedged: signing the same content twice appends two
+    /// distinct records. A caller that may repeat itself decides what to sign
+    /// from what the signer already holds, as
+    /// [`crate::collection::migration::MigrationSurvey::net_new`] does.
+    pub fn commit_keyed_content(
+        &mut self,
+        collection: CollectionHandle,
+        signer: &Signer,
+        data: CollectionData,
+        metadata: Inline<crate::inline::encodings::hash::Handle<SimpleArchive>>,
+    ) -> Result<KeyedCommit, SuccessorWriteError> {
+        let (commit, key, signature) = KeyedCommit::sign(signer, collection, data, metadata)
+            .map_err(SuccessorWriteError::Sign)?;
         self.put::<SigningPublicKey, _>(key)
             .map_err(SuccessorWriteError::Blob)?;
         self.put::<SigningSignature, _>(signature)
