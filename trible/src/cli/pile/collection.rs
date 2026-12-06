@@ -102,10 +102,10 @@ pub enum Command {
     },
     /// List every collection the pile references, named ones first.
     ///
-    /// A collection is "referenced" when some commit, merge, or derive record
-    /// in the pile names it. Roots are listed by the name they carry, then
-    /// derivations by their source, then any collection whose descriptor
-    /// claims no anchor or is not in the pile at all — those are never
+    /// A collection is "referenced" when some commit (legacy or keyed), merge,
+    /// derive, or attach record in the pile names it. Roots are listed by the
+    /// name they carry, then derivations by their source, then any collection
+    /// whose descriptor claims no anchor or is not in the pile at all — those are never
     /// silently dropped, because a pile that has forgotten what a collection
     /// is called still has its records.
     List {
@@ -1106,10 +1106,19 @@ fn sort_key(row: &Enumerated) -> (u8, String, [u8; 32]) {
     }
 }
 
-/// Every collection the pile references, descriptors decoded, in listing
-/// order.
+/// Legacy collection references for callers using the legacy record grammar,
+/// with descriptors decoded and rows in listing order.
 fn enumerate(snapshot: &PileSnapshot) -> Result<Vec<Enumerated>> {
-    let refs = referenced_collections(snapshot)?;
+    Ok(enumerate_references(
+        snapshot,
+        referenced_collections(snapshot)?,
+    ))
+}
+
+fn enumerate_references(
+    snapshot: &PileSnapshot,
+    refs: BTreeMap<CollectionHandle, Refs>,
+) -> Vec<Enumerated> {
     let mut rows: Vec<Enumerated> = refs
         .into_iter()
         .map(|(handle, refs)| Enumerated {
@@ -1119,7 +1128,7 @@ fn enumerate(snapshot: &PileSnapshot) -> Result<Vec<Enumerated>> {
         })
         .collect();
     rows.sort_by_key(sort_key);
-    Ok(rows)
+    rows
 }
 
 /// Resolve what an operator typed to a collection in this pile.
@@ -1353,6 +1362,12 @@ fn held_byte_columns(snapshot: &PileSnapshot, root: CollectionHandle) -> Result<
     {
         direct.extend(record.blob_references().into_iter().map(|h| h.raw));
     }
+    for commit in snapshot
+        .keyed_commits(root)
+        .map_err(|e| anyhow!("direct keyed foundation references: {e:?}"))?
+    {
+        direct.extend(commit.blob_references().into_iter().map(|h| h.raw));
+    }
     let mut absent = 0usize;
     for raw in direct {
         let handle = Inline::<Handle<triblespace_core::blob::encodings::UnknownBlob>>::new(raw);
@@ -1398,7 +1413,17 @@ fn run_list(
         let mut snapshot = pile
             .snapshot()
             .map_err(|e| anyhow!("pile snapshot: {e:?}"))?;
-        let mut rows = enumerate(&snapshot)?;
+        let mut refs = referenced_collections(&snapshot)?;
+        // Listing counts raw references, regardless of WRITE admission. Keep
+        // this union here: legacy record consumers (including migrations) do
+        // not gain support for another grammar merely because we can list it.
+        for collection in snapshot.keyed_commit_collections() {
+            let commits = snapshot
+                .keyed_commits(collection)
+                .map_err(|e| anyhow!("decode keyed collection claims: {e:?}"))?;
+            refs.entry(collection).or_default().commits += commits.len();
+        }
+        let mut rows = enumerate_references(&snapshot, refs);
         if !collections.is_empty() {
             let selected = collections
                 .iter()
