@@ -239,3 +239,53 @@ fn a_carried_eager_index_drops_a_keyed_claim_the_new_origin_does_not_hold() {
     drop((older, newer));
     close(carried.into_inner());
 }
+
+#[test]
+fn a_carried_eager_index_drops_a_claim_unsettled_by_an_unread_snapshot() {
+    let (witness, bare) = claim_scenario();
+    let collection = witness.successor.handle();
+    let mut carried = Covered::new(switching(&witness.path, &bare));
+    let older = carried.snapshot().unwrap();
+    assert_eq!(accepted(&older, collection), 1, "control: the root's claim");
+
+    // A new keyed frame for the same resource, observed by a snapshot nobody
+    // reads: the exact path un-settles the resource and leaves its accepted
+    // claim in the memo for a later read to redecide.
+    let mut writer = Pile::open(&witness.path).unwrap();
+    writer
+        .commit_keyed(
+            witness.successor,
+            &root(),
+            entity! { metadata::name: "a second claim" },
+        )
+        .unwrap();
+    writer.close().unwrap();
+    let unread = carried.snapshot().unwrap();
+
+    carried.current = 1;
+    let newer = carried.snapshot().unwrap();
+    let eager = newer.coverage_index();
+
+    let mut fresh = Pile::open(&bare).unwrap();
+    let fold = fresh.snapshot().unwrap().coverage_index();
+    fresh.close().unwrap();
+    assert_eq!(fold.accepted_keyed_commits_in(collection).count(), 0);
+    assert_eq!(
+        eager.accepted_keyed_commits_in(collection).count(),
+        0,
+        "the carried eager index answers as the fresh eager fold"
+    );
+    assert_eq!(eager.published(), fold.published());
+    assert_eq!(
+        accepted(&unread, collection),
+        2,
+        "the unread snapshot keeps its own answer"
+    );
+    assert_eq!(
+        accepted(&older, collection),
+        1,
+        "the older observation keeps its answer"
+    );
+    drop((older, unread, newer));
+    close(carried.into_inner());
+}
