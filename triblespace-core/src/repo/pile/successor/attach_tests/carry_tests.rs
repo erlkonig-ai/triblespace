@@ -289,3 +289,55 @@ fn a_carried_eager_index_drops_a_claim_unsettled_by_an_unread_snapshot() {
     drop((older, unread, newer));
     close(carried.into_inner());
 }
+
+#[test]
+fn a_carried_eager_index_drops_a_claim_after_two_origin_changes() {
+    let (witness, bare) = claim_scenario();
+    let collection = witness.successor.handle();
+    // A separately opened copy holding the same claim: a change of origin
+    // after which the resource still has its keyed records.
+    let copy = witness._dir.path().join("copy-with-claim.pile");
+    std::fs::copy(&witness.path, &copy).unwrap();
+    let mut carried = Covered::new(Switching {
+        files: vec![
+            PileFile::open(&witness.path).unwrap(),
+            PileFile::open(&copy).unwrap(),
+            PileFile::open(&bare).unwrap(),
+        ],
+        current: 0,
+    });
+    let older = carried.snapshot().unwrap();
+    assert_eq!(accepted(&older, collection), 1, "control: the root's claim");
+
+    // The copy, observed by a snapshot nobody reads first.
+    carried.current = 1;
+    let copied = carried.snapshot().unwrap();
+
+    // Then the pile without the claim, read eagerly first.
+    carried.current = 2;
+    let newer = carried.snapshot().unwrap();
+    let eager = newer.coverage_index();
+
+    let mut fresh = Pile::open(&bare).unwrap();
+    let fold = fresh.snapshot().unwrap().coverage_index();
+    fresh.close().unwrap();
+    assert_eq!(fold.accepted_keyed_commits_in(collection).count(), 0);
+    assert_eq!(
+        eager.accepted_keyed_commits_in(collection).count(),
+        0,
+        "the carried eager index answers as the fresh eager fold"
+    );
+    assert_eq!(eager.published(), fold.published());
+    assert_eq!(
+        accepted(&copied, collection),
+        1,
+        "the copy's observation keeps its own answer"
+    );
+    assert_eq!(
+        accepted(&older, collection),
+        1,
+        "the older observation keeps its answer"
+    );
+    drop((older, copied, newer));
+    close(carried.into_inner());
+}
