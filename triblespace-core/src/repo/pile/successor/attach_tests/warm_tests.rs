@@ -482,3 +482,47 @@ fn a_remembered_signature_admits_no_claim_under_a_key_that_is_not_ml_dsa_44() {
     assert_eq!(accepted_claims(&mut pile, collection), 2, "redecided");
     pile.close().unwrap();
 }
+
+#[test]
+fn a_late_signature_moves_a_retained_view_off_current_and_its_refresh_takes_it() {
+    let witness = witness_with_rows(4);
+    let a = host_a();
+    let image = image(&witness.path, witness.node);
+    let attachment = Handle::<SuccinctArchiveBlob>::to_hash(image.get_handle());
+    let (record, _key, signature) =
+        KeyedAttach::sign(&a, witness.attached.handle(), witness.node, attachment).unwrap();
+
+    // A partial view retained while the signature is withheld.
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    pile.put::<SuccinctArchiveBlob, _>(image).unwrap();
+    pile.insert_keyed_attach(&record).unwrap();
+    let retained = pile.snapshot().unwrap().attached(witness.attached).unwrap();
+    assert_eq!(retained.cover().members().count(), 0);
+    assert_eq!(
+        retained.residual().data_members().collect::<BTreeSet<_>>(),
+        BTreeSet::from([witness.node])
+    );
+
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    let now = pile.snapshot().unwrap();
+    assert!(
+        !retained.is_current(&now),
+        "the retained view sees the signature arrive"
+    );
+    let before = attach_checks();
+    let refreshed = now.attached(witness.attached).unwrap();
+    let cover: BTreeSet<CollectionData> = refreshed
+        .cover()
+        .members()
+        .map(|member| Handle::<SuccinctArchiveBlob>::to_hash(member))
+        .collect();
+    assert_eq!(cover, BTreeSet::from([attachment]));
+    assert_eq!(refreshed.residual().data_members().count(), 0);
+    assert_eq!(
+        attach_checks() - before,
+        1,
+        "the refresh verifies the woken record and no other row again"
+    );
+    drop((retained, refreshed, now));
+    pile.close().unwrap();
+}
