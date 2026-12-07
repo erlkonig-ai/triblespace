@@ -838,6 +838,14 @@ fn decode_hex32(text: &str) -> Option<[u8; 32]> {
     (text.len() == 64 && hex::decode_to_slice(text, &mut out).is_ok()).then_some(out)
 }
 
+/// 64 upper-case hex digits, as the journal writes them.
+fn decode_hex_upper32(text: &str) -> Option<[u8; 32]> {
+    if text.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        return None;
+    }
+    decode_hex32(text)
+}
+
 /// The journal file: the key loaders' private-file checks, mode exactly
 /// 0600, at most [`MAX_JOURNAL_LEN`] bytes.
 fn decode_journal(file: File, path: &Path) -> Result<(Inode, Vec<u8>), Error> {
@@ -920,6 +928,18 @@ fn parse_journal(bytes: &[u8], manifest: &Manifest) -> Result<Journal, String> {
                 }
             }
             ["forward-only"] => Record::ForwardOnly,
+            ["checkpoint", collection, digest] if is_token(collection) => {
+                match decode_hex_upper32(digest) {
+                    Some(digest) => Record::Checkpoint {
+                        collection: (*collection).to_owned(),
+                        digest,
+                    },
+                    None => return Err(format!("line {number} does not parse")),
+                }
+            }
+            ["adopter-ready", collection] if is_token(collection) => Record::AdopterReady {
+                collection: (*collection).to_owned(),
+            },
             _ => return Err(format!("line {number} does not parse")),
         };
         match (&record, records.is_empty()) {
