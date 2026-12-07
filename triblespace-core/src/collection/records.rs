@@ -198,6 +198,9 @@ thread_local! {
     /// Keyed ATTACH signature checks run on this thread, for receipts.
     pub(crate) static KEYED_ATTACH_SIGNATURE_CHECKS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    /// Keyed COMMIT signature checks run on this thread, for receipts.
+    pub(crate) static KEYED_COMMIT_SIGNATURE_CHECKS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 pub const COLLECTION_DERIVE_BYTES_LEN: usize = 7 * 32;
 pub const COLLECTION_ATTACH_BYTES_LEN: usize = 7 * 32;
@@ -816,6 +819,8 @@ impl KeyedCommit {
         }
         let key = PublicKey::try_from_blob(key.clone())
             .map_err(KeyedCommitVerificationError::MalformedKey)?;
+        #[cfg(test)]
+        KEYED_COMMIT_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
         crate::signing::verify(&key, &self.signing_transcript(), signature.bytes.as_ref())
             .map_err(KeyedCommitVerificationError::Signature)?;
         Ok(key.scheme())

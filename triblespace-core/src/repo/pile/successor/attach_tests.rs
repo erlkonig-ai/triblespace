@@ -1028,3 +1028,6 @@ fn keyed_attach_fresh_open_and_blob_append_measurements() {
         assert_eq!(read.through_cover, BTreeSet::from([witness.fact]));
     }
 }
+
+/// Warm verification after unrelated writes.
+mod warm_tests;
