@@ -336,7 +336,13 @@ where
             return std::sync::Arc::clone(last);
         }
         let mut memo = last.lock().expect("coverage memo is not poisoned").clone();
-        if !memo.keyed_settled.is_empty() || !memo.verified_keyed.is_empty() {
+        // Not only the bits: a conservative carry clears both and keeps the
+        // decisions of resources `now` still holds, which a later change of
+        // origin must still decide again.
+        if !memo.keyed_settled.is_empty()
+            || !memo.verified_keyed.is_empty()
+            || memo.index.holds_keyed()
+        {
             Self::unsettle_keyed(&mut memo, fed, now);
         }
         // A blob matters only as the descriptor some parked record is waiting

@@ -1824,6 +1824,16 @@ impl CoverageIndex {
             .count()
     }
 
+    /// Whether this index holds any keyed decision at all: constant time, so
+    /// a carry with no keyed state skips the keyed work entirely.
+    pub(crate) fn holds_keyed(&self) -> bool {
+        !(self.accepted_keyed.is_empty()
+            && self.unadmitted_keyed.is_empty()
+            && self.awaiting_keyed.is_empty()
+            && self.accepted_keyed_attaches.is_empty()
+            && self.awaiting_keyed_attaches.is_empty())
+    }
+
     /// Every keyed resource this index holds any keyed decision for:
     /// accepted, unadmitted or awaiting claims, and believed or awaiting
     /// keyed ATTACH records. A resource can be here and not settled, when a
