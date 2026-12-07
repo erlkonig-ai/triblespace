@@ -5087,6 +5087,10 @@ impl crate::collection::covered::RecordDelta for PileFileSnapshot {
         PileFileSnapshot::keyed_replay_collections(self, before)
     }
 
+    fn keyed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+        PileFileSnapshot::keyed_record_collections(self, before)
+    }
+
     fn keyed_replay_evidence(
         &self,
         collection: CollectionHandle,

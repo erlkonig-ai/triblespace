@@ -898,6 +898,10 @@ pub struct CoverageIndex {
     // from current decisions, so a changed snapshot that no longer verifies
     // a carried record is detected and decided again from scratch.
     accepted_keyed_attaches: PATCH<64, IdentitySchema>,
+    // Attached collection || key or signature blob a trusted keyed ATTACH
+    // could not be verified without, taken only from current decisions.
+    // Apart from `awaiting_keyed`, which names admission dependencies.
+    awaiting_keyed_attaches: PATCH<64, IdentitySchema>,
 }
 
 /// The keys of one collection's parked attestations in a waiter map.
@@ -1041,6 +1045,27 @@ impl CoverageIndex {
         attachment: CollectionData,
     ) {
         self.believe(attached, Attestation::Attachment { node, attachment }, None);
+    }
+
+    /// Note that a trusted keyed ATTACH of `attached` waits on `blob`, its
+    /// key or signature, which this snapshot could not read.
+    pub(crate) fn await_keyed_attach(&mut self, attached: CollectionHandle, blob: [u8; 32]) {
+        self.awaiting_keyed_attaches
+            .insert(&Entry::new(&row_key(attached, Inline::new(blob))));
+    }
+
+    /// Every blob some keyed decision of this index waits on, with its
+    /// collection: admission dependencies of keyed COMMITs and the key or
+    /// signature of trusted keyed ATTACH records. Only the arrival of one of
+    /// these, or a change to a collection's keyed records, can change that
+    /// collection's keyed decisions while resident blobs stay readable.
+    pub(crate) fn awaited_keyed_evidence(
+        &self,
+    ) -> impl Iterator<Item = (CollectionHandle, CollectionData)> + '_ {
+        self.awaiting_keyed
+            .iter_ordered()
+            .chain(self.awaiting_keyed_attaches.iter_ordered())
+            .map(|key| (Inline::new(segment(key, 0)), Inline::new(segment(key, 32))))
     }
 
     /// Fingerprints of the keyed ATTACH records of `attached` this index
@@ -1817,6 +1842,7 @@ impl CoverageIndex {
         clear(&mut self.unadmitted_keyed, collection);
         clear(&mut self.awaiting_keyed, collection);
         clear(&mut self.accepted_keyed_attaches, collection);
+        clear(&mut self.awaiting_keyed_attaches, collection);
     }
 
     pub(crate) fn observe_keyed_commit(

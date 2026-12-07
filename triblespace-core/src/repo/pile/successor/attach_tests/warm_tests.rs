@@ -69,7 +69,11 @@ fn an_unrelated_blob_append_verifies_no_keyed_attach_again() {
     let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
     let before = attach_checks();
     let first = read(&mut pile, witness.attached);
-    assert_eq!(attach_checks() - before, 9, "a first read verifies every row once");
+    assert_eq!(
+        attach_checks() - before,
+        9,
+        "a first read verifies every row once"
+    );
     assert_eq!(first.through_cover, BTreeSet::from([witness.fact]));
 
     unrelated(&mut pile, 1);
@@ -134,9 +138,17 @@ fn a_late_key_wakes_a_pending_keyed_attach() {
     pile.put::<SuccinctArchiveBlob, _>(image).unwrap();
     pile.put::<SigningSignature, _>(signature).unwrap();
     pile.insert_keyed_attach(&record).unwrap();
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "host A without its key blob");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "host A without its key blob",
+    );
     unrelated(&mut pile, 3);
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "host A, key still absent");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "host A, key still absent",
+    );
 
     pile.put::<SigningPublicKey, _>(key).unwrap();
     let before = attach_checks();
@@ -162,11 +174,19 @@ fn a_late_signature_wakes_its_record_and_verifies_no_other_again() {
     pile.put::<SuccinctArchiveBlob, _>(image).unwrap();
     pile.insert_keyed_attach(&record).unwrap();
     let before = attach_checks();
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "host A, signature absent");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "host A, signature absent",
+    );
     assert_eq!(attach_checks() - before, 4);
     unrelated(&mut pile, 4);
     let before = attach_checks();
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "host A, signature still absent");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "host A, signature still absent",
+    );
     assert_eq!(attach_checks() - before, 0);
 
     pile.put::<SigningSignature, _>(signature).unwrap();
@@ -199,21 +219,41 @@ fn a_wrong_signature_arriving_late_stays_untrusted() {
     let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
     pile.put::<SuccinctArchiveBlob, _>(image).unwrap();
     pile.insert_keyed_attach(&forged).unwrap();
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "forged, signature absent");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "forged, signature absent",
+    );
 
     pile.put::<SigningSignature, _>(signature).unwrap();
     let before = attach_checks();
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "forged, signature present");
-    assert_eq!(attach_checks() - before, 1, "the late signature is checked once");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "forged, signature present",
+    );
+    assert_eq!(
+        attach_checks() - before,
+        1,
+        "the late signature is checked once"
+    );
 
     // A later change to the collection redecides it: still untrusted.
     pile.attach_keyed(&a, witness.attached.handle(), row(50, 1), row(50, 2))
         .unwrap();
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "forged, after a new row");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "forged, after a new row",
+    );
     pile.close().unwrap();
 
     let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "forged, fresh opener");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "forged, fresh opener",
+    );
     pile.close().unwrap();
 }
 
@@ -235,15 +275,27 @@ fn a_fresh_opener_verifies_from_scratch_and_another_host_trusts_nothing() {
     let mut fresh = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
     let read_fresh = read(&mut fresh, witness.attached);
     assert_eq!(read_fresh.through_cover, BTreeSet::from([witness.fact]));
-    assert_eq!(attach_checks() - before, 5, "a fresh opener verifies every row");
+    assert_eq!(
+        attach_checks() - before,
+        5,
+        "a fresh opener verifies every row"
+    );
     fresh.close().unwrap();
 
     let before = attach_checks();
     let mut foreign = Pile::open_as_keyed(&witness.path, handle(&host_b())).unwrap();
     assert_unattached(&read(&mut foreign, witness.attached), &witness, "host B");
     unrelated(&mut foreign, 6);
-    assert_unattached(&read(&mut foreign, witness.attached), &witness, "host B after an append");
-    assert_eq!(attach_checks() - before, 0, "host B verifies nobody else's rows");
+    assert_unattached(
+        &read(&mut foreign, witness.attached),
+        &witness,
+        "host B after an append",
+    );
+    assert_eq!(
+        attach_checks() - before,
+        0,
+        "host B verifies nobody else's rows"
+    );
     foreign.close().unwrap();
 }
 
@@ -277,7 +329,11 @@ fn a_late_commit_signature_wakes_its_claim_and_verifies_no_other_again() {
     let before = commit_checks();
     let mut fresh = Pile::open(&witness.path).unwrap();
     assert_eq!(accepted_claims(&mut fresh, collection), 2);
-    assert_eq!(commit_checks() - before, 2, "a fresh opener verifies every claim");
+    assert_eq!(
+        commit_checks() - before,
+        2,
+        "a fresh opener verifies every claim"
+    );
     fresh.close().unwrap();
 }
 
@@ -297,7 +353,9 @@ fn a_readable_copy_of_an_unreadable_signature_wakes_its_record() {
     writer.put::<SuccinctArchiveBlob, _>(image).unwrap();
     writer.flush().unwrap();
     let at = len(&witness.path);
-    writer.put::<SigningSignature, _>(signature.clone()).unwrap();
+    writer
+        .put::<SigningSignature, _>(signature.clone())
+        .unwrap();
     writer.insert_keyed_attach(&record).unwrap();
     writer.close().unwrap();
     {
@@ -308,24 +366,32 @@ fn a_readable_copy_of_an_unreadable_signature_wakes_its_record() {
             .write(true)
             .open(&witness.path)
             .unwrap();
-        file.seek(SeekFrom::Start(at + crate::repo::pile::ENVELOPE_HEADER_LEN as u64))
-            .unwrap();
+        file.seek(SeekFrom::Start(
+            at + crate::repo::pile::ENVELOPE_HEADER_LEN as u64,
+        ))
+        .unwrap();
         file.write_all(&[0x5A; 8]).unwrap();
         file.sync_all().unwrap();
     }
 
     let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
     let unreadable = pile.snapshot().unwrap();
-    assert!(unreadable
-        .contains_blob(signature.get_handle())
-        .unwrap());
+    assert!(unreadable.contains_blob(signature.get_handle()).unwrap());
     assert!(unreadable
         .get::<Blob<SigningSignature>, SigningSignature>(signature.get_handle())
         .is_err());
     drop(unreadable);
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "host A, signature unreadable");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "host A, signature unreadable",
+    );
     unrelated(&mut pile, 9);
-    assert_unattached(&read(&mut pile, witness.attached), &witness, "host A, still unreadable");
+    assert_unattached(
+        &read(&mut pile, witness.attached),
+        &witness,
+        "host A, still unreadable",
+    );
 
     late.put::<SigningSignature, _>(signature).unwrap();
     late.close().unwrap();

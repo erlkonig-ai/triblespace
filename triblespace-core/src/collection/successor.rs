@@ -126,15 +126,44 @@ pub fn decide_write<R: BlobStoreGet>(
     if commit.collection() != collection {
         return Decision::Unmet;
     }
+    if let Err(decision) = write_signature(blobs, commit) {
+        return decision;
+    }
+    decide_signed_write(blobs, collection, commit, proofs)
+}
+
+/// The signature half of [`decide_write`]: `Ok` when the claim's signature
+/// verifies against its key blob and that key is ML-DSA-44, otherwise the
+/// decision `decide_write` returns for it. A pass depends only on the claim's
+/// bytes and the two content-addressed blobs it names, so it holds for as long
+/// as those blobs stay readable.
+pub(crate) fn write_signature<R: BlobStoreGet>(
+    blobs: &R,
+    commit: &KeyedCommit,
+) -> Result<(), Decision> {
     match commit.verified_scheme(blobs) {
-        Ok(scheme) if scheme == SCHEME_ML_DSA_44.raw() => {}
-        Err(KeyedCommitVerificationError::KeyUnavailable) => {
-            return Decision::Undefined(vec![AdmissionDependency::Key(commit.public_key())])
-        }
-        Err(KeyedCommitVerificationError::SignatureUnavailable) => {
-            return Decision::Undefined(vec![AdmissionDependency::Signature(commit.signature())])
-        }
-        _ => return Decision::Unmet,
+        Ok(scheme) if scheme == SCHEME_ML_DSA_44.raw() => Ok(()),
+        Err(KeyedCommitVerificationError::KeyUnavailable) => Err(Decision::Undefined(vec![
+            AdmissionDependency::Key(commit.public_key()),
+        ])),
+        Err(KeyedCommitVerificationError::SignatureUnavailable) => Err(Decision::Undefined(vec![
+            AdmissionDependency::Signature(commit.signature()),
+        ])),
+        _ => Err(Decision::Unmet),
+    }
+}
+
+/// The authority half of [`decide_write`], for a claim whose signature
+/// [`write_signature`] has passed: the collection check, then the WRITE
+/// decision over the descriptor, its definitions and `proofs`, read afresh.
+pub(crate) fn decide_signed_write<R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    commit: &KeyedCommit,
+    proofs: &[KeyedCapabilityProof],
+) -> Decision {
+    if commit.collection() != collection {
+        return Decision::Unmet;
     }
     decide_action(
         blobs,

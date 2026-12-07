@@ -25,6 +25,7 @@ use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource,
 use crate::signing::{Signer, SigningFailed, SigningPublicKey, SigningSignature};
 use crate::trible::Fragment;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 crate::key_segmentation!(Segments, 65, [1, 32, 32]);
 crate::key_schema!(FrameSchema, Segments, 65, [0, 1, 2]);
@@ -417,6 +418,52 @@ impl PileFileSnapshot {
 }
 
 impl PileFileSnapshot {
+    /// Resources whose keyed COMMIT, proof or ATTACH frames differ from
+    /// `before`'s, blob residency aside. `None` across independent
+    /// observations, whose frame indexes share no structure to compare.
+    pub(super) fn keyed_record_collections(
+        &self,
+        before: &Self,
+    ) -> Option<Vec<CollectionHandle>> {
+        if !Arc::ptr_eq(&self.record_origin, &before.record_origin) {
+            return None;
+        }
+        let mut collections = Vec::new();
+        if self.keyed_frames.shares_root(&before.keyed_frames) {
+            return Some(collections);
+        }
+        // Scratch for this observation: a resource changed in either.
+        let mut resources = BTreeSet::new();
+        for frames in [&self.keyed_frames, &before.keyed_frames] {
+            for kind in [
+                KeyedFrameKind::Commit,
+                KeyedFrameKind::Proof,
+                KeyedFrameKind::Attach,
+            ] {
+                frames.infixes(&[kind as u8], |resource: &[u8; 32]| {
+                    resources.insert(*resource);
+                });
+            }
+        }
+        for resource in resources {
+            let changed = [
+                KeyedFrameKind::Commit,
+                KeyedFrameKind::Proof,
+                KeyedFrameKind::Attach,
+            ]
+            .into_iter()
+            .any(|kind| {
+                !self
+                    .keyed_frames
+                    .shares_prefix(&before.keyed_frames, &kind.prefix(&resource))
+            });
+            if changed {
+                collections.push(Inline::new(resource));
+            }
+        }
+        Some(collections)
+    }
+
     pub(super) fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
         let mut collections = Vec::new();
         if before.is_some_and(|before| {
