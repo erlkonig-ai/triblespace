@@ -1300,6 +1300,12 @@ fn encode_typed_v1(
 }
 
 fn decode_typed(file: File, path: &Path) -> Result<Signer, Error> {
+    parse_typed(&read_key_bytes(file, path)?, path)
+}
+
+/// A key file's bytes for the typed parser: the shared file checks, then a
+/// zeroizing read bounded by [`MAX_KEY_FILE_LEN`].
+fn read_key_bytes(file: File, path: &Path) -> Result<Zeroizing<Vec<u8>>, Error> {
     let length = check_private_file(&file, path)?;
     if length > MAX_KEY_FILE_LEN {
         return Err(Error::InvalidTypedFormat {
@@ -1310,7 +1316,25 @@ fn decode_typed(file: File, path: &Path) -> Result<Signer, Error> {
     file.take(MAX_KEY_FILE_LEN + 1)
         .read_to_end(&mut bytes)
         .map_err(|source| Error::io(Operation::Read, path, source))?;
-    parse_typed(&bytes, path)
+    Ok(bytes)
+}
+
+/// [`load_any`]: one read, classified by the validated format. Only what
+/// [`parse_typed`] recognises as the exact untyped shape is decoded as a
+/// legacy seed, from the same bytes.
+fn decode_any(file: File, path: &Path) -> Result<LoadedKey, Error> {
+    let bytes = read_key_bytes(file, path)?;
+    match parse_typed(&bytes, path) {
+        Ok(signer) => Ok(LoadedKey::Typed(signer)),
+        Err(Error::LegacyUntyped { .. }) => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            hex::decode_to_slice(&bytes[..], &mut seed[..]).map_err(|_| Error::InvalidFormat {
+                path: path.to_owned(),
+            })?;
+            Ok(LoadedKey::Legacy(SigningKey::from_bytes(&seed)))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn parse_typed(bytes: &[u8], path: &Path) -> Result<Signer, Error> {
@@ -1402,6 +1426,30 @@ pub fn load_typed(path: &Path) -> Result<Signer, Error> {
     let (parent_path, file_name) = destination_parts(path)?;
     let parent = ParentDirectory::open(parent_path, path)?;
     parent.load_with(file_name, path, decode_typed)
+}
+
+/// A key file loaded by its validated format ([`load_any`]).
+pub enum LoadedKey {
+    /// An untyped legacy file: exactly 64 hexadecimal characters of an
+    /// Ed25519 seed, what [`load_existing`] reads.
+    Legacy(SigningKey),
+    /// A typed file of any supported scheme with its handle checked, what
+    /// [`load_typed`] reads. That includes a typed Ed25519 file: which typed
+    /// schemes an operation accepts is the caller's decision.
+    Typed(Signer),
+}
+
+/// Load an existing key file of either encoding with one open and one read.
+///
+/// The file checks are those of [`load_existing`] and [`load_typed`], on the
+/// same anchored open. The bytes are classified by the typed parser: a typed
+/// file is [`LoadedKey::Typed`], and only the exact untyped shape
+/// ([`Error::LegacyUntyped`]) is decoded as [`LoadedKey::Legacy`]. Nothing is
+/// inferred from a length alone, and nothing else falls back to legacy.
+pub fn load_any(path: &Path) -> Result<LoadedKey, Error> {
+    let (parent_path, file_name) = destination_parts(path)?;
+    let parent = ParentDirectory::open(parent_path, path)?;
+    parent.load_with(file_name, path, decode_any)
 }
 
 /// [`load_typed`], refusing a key whose handle is not `expected`.
