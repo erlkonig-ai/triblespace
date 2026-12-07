@@ -609,24 +609,60 @@ fn preflight(colony: &Colony, hosts: &[Known]) -> Result<(), CoordinatorError> {
 // Actions
 // ---------------------------------------------------------------------------
 
-/// §3.5: roll the colony back. RED STAND-IN: built only from slice 3's
-/// per-host primitives, each host consulting its own journal.
+/// §3.5: roll the colony back. Allowed only when every host is known and no
+/// host's journal holds `forward-only`. Records the decision in the
+/// coordinator's journal, then appends `intent rollback <who>` on every host.
+/// The walk back is each host's own [`super::run`].
 pub fn rollback(colony: &Colony, authorised_by: &str) -> Result<(), CoordinatorError> {
-    let _held = hold(colony)?;
+    if !is_token(authorised_by) {
+        return Err(CoordinatorError::Journal(SwitchError::InvalidToken {
+            token: authorised_by.to_owned(),
+        }));
+    }
+    let mut held = hold(colony)?;
+    let hosts = read_all(colony).map_err(CoordinatorError::Unknown)?;
+    if let Some(known) = hosts.iter().find(|known| known.journal.forward_only()) {
+        return Err(CoordinatorError::ForwardOnly {
+            host: known.host.clone(),
+        });
+    }
+    let entry = Entry::Rollback {
+        authorised_by: authorised_by.to_owned(),
+    };
+    append_to(
+        &held.parent,
+        COORDINATOR_JOURNAL_NAME,
+        colony.coordinator_manifest(),
+        held.inode,
+        &entry,
+        &mut |_: Point| ControlFlow::Continue(()),
+    )
+    .map_err(CoordinatorError::Journal)?;
+    held.entries.push(entry);
+    // The decision is recorded; every host is told, and a host that fails is
+    // reported (the first failure) after the others were told. A retry
+    // rereads every host first.
     let intent = Intent::Rollback {
         authorised_by: authorised_by.to_owned(),
     };
+    let mut failed = None;
     for manifest in &colony.hosts {
-        intend(manifest.dir(), manifest, &intent).map_err(|error| CoordinatorError::Host {
-            host: manifest.host().to_owned(),
-            error,
-        })?;
+        if let Err(error) = intend(manifest.dir(), manifest, &intent) {
+            failed.get_or_insert(CoordinatorError::Host {
+                host: manifest.host().to_owned(),
+                error,
+            });
+        }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
-/// C5. RED STAND-IN: D on every host by its own primitive, acknowledged as
-/// written, with no preflight and no read-back.
+/// C5, and its recovery: read every host; if any is unknown, write nothing
+/// and wait. Run C5.1 on every host. Then, host by host in manifest order,
+/// write `forward-only` where it is missing, read the host's journal back
+/// durably, and acknowledge D in the coordinator's journal only when that
+/// read-back holds it. A retry rereads everything and completes what is
+/// missing; existing acknowledgements are not written again.
 pub fn advance(colony: &Colony) -> Result<Outcome, CoordinatorError> {
     advance_with_hook(colony, |_| ControlFlow::Continue(()))
 }
@@ -639,33 +675,66 @@ where
     F: FnMut(&Step) -> ControlFlow<()>,
 {
     let mut held = hold(colony)?;
-    for manifest in &colony.hosts {
+    let hosts = read_all(colony).map_err(CoordinatorError::Unknown)?;
+    preflight(colony, &hosts)?;
+    for (manifest, known) in colony.hosts.iter().zip(&hosts) {
         let host = manifest.host();
-        decide_forward_only(manifest.dir(), manifest).map_err(|error| CoordinatorError::Host {
+        let to_host = |error| CoordinatorError::Host {
             host: host.to_owned(),
             error,
+        };
+        if !known.journal.forward_only() {
+            decide_forward_only(manifest.dir(), manifest).map_err(to_host)?;
+            if hook(&Step::Written {
+                host: host.to_owned(),
+            })
+            .is_break()
+            {
+                return Ok(Outcome::Interrupted);
+            }
+        }
+        let (journal, _) = read_back(manifest.dir(), manifest).map_err(|error| {
+            CoordinatorError::Unknown(vec![Unknown {
+                host: host.to_owned(),
+                reason: error.to_string(),
+            }])
         })?;
+        if !journal.forward_only() {
+            return Err(CoordinatorError::Unknown(vec![Unknown {
+                host: host.to_owned(),
+                reason: "forward-only was written but does not read back".into(),
+            }]));
+        }
         if !held.acknowledged(host) {
             acknowledge(&mut held, colony, host)?;
-        }
-        if hook(&Step::Written {
-            host: host.to_owned(),
-        })
-        .is_break()
-        {
-            return Ok(Outcome::Interrupted);
+            if hook(&Step::Acknowledged {
+                host: host.to_owned(),
+            })
+            .is_break()
+            {
+                return Ok(Outcome::Interrupted);
+            }
         }
     }
     Ok(Outcome::Decided)
 }
 
-/// C5.4. RED STAND-IN: the coordinator's acknowledgements alone.
+/// C5.4: C6 may start only when every host is known now, every host's own
+/// journal reads back `forward-only` under M now, and the coordinator's
+/// journal acknowledges D for every host. Earlier acknowledgements alone do
+/// not release C6.
 pub fn may_start_c6(colony: &Colony) -> Result<(), CoordinatorError> {
     let held = hold(colony)?;
-    for manifest in &colony.hosts {
-        if !held.acknowledged(manifest.host()) {
+    let hosts = read_all(colony).map_err(CoordinatorError::Unknown)?;
+    for known in &hosts {
+        if !known.journal.forward_only() {
             return Err(CoordinatorError::NotDecided {
-                reason: format!("{} is not acknowledged", manifest.host()),
+                reason: format!("{} does not hold forward-only", known.host),
+            });
+        }
+        if !held.acknowledged(&known.host) {
+            return Err(CoordinatorError::NotDecided {
+                reason: format!("D on {} is not acknowledged from its read-back", known.host),
             });
         }
     }
