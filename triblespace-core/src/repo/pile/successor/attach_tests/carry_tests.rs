@@ -1,0 +1,241 @@
+//! A carried coverage memo across a change of record origin: one `Covered`
+//! whose source first observes one pile and then another whose keyed records
+//! no longer include a resource the first had settled. The store cannot state
+//! that delta exactly, so every keyed decision the memo carried is made again:
+//! the carried read answers as a fresh fold of the new source does, and a
+//! snapshot taken before the change keeps its own answer. Scratch piles and
+//! seeded throwaway keys only.
+
+use super::*;
+use crate::collection::covered::Covered;
+use crate::repo::pile::PileFile;
+
+/// A source that observes one pile file, then another: two observations
+/// with different record origins, as a reopened or replaced file gives.
+struct Switching {
+    files: Vec<PileFile>,
+    current: usize,
+}
+
+impl SnapshotSource for Switching {
+    type Snapshot = <PileFile as SnapshotSource>::Snapshot;
+    type SnapshotError = <PileFile as SnapshotSource>::SnapshotError;
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::SnapshotError> {
+        self.files[self.current].snapshot()
+    }
+}
+
+fn switching(first: &Path, second: &Path) -> Switching {
+    Switching {
+        files: vec![
+            PileFile::open(first).unwrap(),
+            PileFile::open(second).unwrap(),
+        ],
+        current: 0,
+    }
+}
+
+fn close(source: Switching) {
+    for file in source.files {
+        file.close().unwrap();
+    }
+}
+
+fn accepted(snapshot: &crate::repo::pile::PileSnapshot, collection: CollectionHandle) -> usize {
+    snapshot
+        .index(&BTreeSet::from([collection]))
+        .unwrap()
+        .accepted_keyed_commits_in(collection)
+        .count()
+}
+
+/// The witness attached by host A, and a replacement path holding the same
+/// pile before host A attached anything.
+fn attach_scenario() -> (Witness, PathBuf) {
+    let witness = witness();
+    let a = host_a();
+    // The replacement: the same pile before host A attached anything, so the
+    // attached collection has no keyed frames there at all. It holds the
+    // attachment image, so only the missing ATTACH can leave the node
+    // residual there, not a missing blob.
+    let bare = witness._dir.path().join("before-attach.pile");
+    std::fs::copy(&witness.path, &bare).unwrap();
+    let mut replacement = Pile::open(&bare).unwrap();
+    replacement
+        .put::<SuccinctArchiveBlob, _>(image(&witness.path, witness.node))
+        .unwrap();
+    replacement.close().unwrap();
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    block_on(pile.ensure_attached_keyed(witness.attached, &a)).unwrap();
+    pile.close().unwrap();
+    (witness, bare)
+}
+
+#[test]
+fn a_carried_read_drops_a_keyed_attachment_the_new_origin_does_not_hold() {
+    let (witness, bare) = attach_scenario();
+    let a = host_a();
+    let mut carried = Covered::with_keyed_host(switching(&witness.path, &bare), handle(&a));
+    let older = carried.snapshot().unwrap();
+    let first = read_snapshot(&older, witness.attached);
+    assert_eq!(
+        first.through_cover,
+        BTreeSet::from([witness.fact]),
+        "control: host A reads the document through its attachment"
+    );
+
+    carried.current = 1;
+    let newer = carried.snapshot().unwrap();
+    let after = read_snapshot(&newer, witness.attached);
+
+    let mut fresh = Pile::open_as_keyed(&bare, handle(&a)).unwrap();
+    let fold = read(&mut fresh, witness.attached);
+    fresh.close().unwrap();
+    assert_unattached(&fold, &witness, "a fresh fold of the new origin");
+    assert_unattached(&after, &witness, "the carried read of the new origin");
+    let attached = witness.attached.handle();
+    assert!(
+        newer
+            .index(&BTreeSet::from([attached]))
+            .unwrap()
+            .published()
+            .attachments(attached, witness.node)
+            .is_empty(),
+        "the carried index publishes no row the new origin lacks"
+    );
+
+    // The older observation keeps the answer it was taken with.
+    let again = read_snapshot(&older, witness.attached);
+    assert_eq!(again.cover, first.cover);
+    assert_eq!(again.through_cover, BTreeSet::from([witness.fact]));
+    drop((older, newer));
+    close(carried.into_inner());
+}
+
+/// A witness whose successor gained the root's claim, and a replacement path
+/// holding the same pile before it.
+fn claim_scenario() -> (Witness, PathBuf) {
+    let (witness, _) = witness_with(Descriptor::Resident, false);
+    // The replacement keeps the pile without the root's claim; the original
+    // gains it, so the successor has no keyed frames in the replacement.
+    let bare = witness._dir.path().join("before-claim.pile");
+    std::fs::copy(&witness.path, &bare).unwrap();
+    let mut pile = Pile::open(&witness.path).unwrap();
+    pile.commit_keyed(
+        witness.successor,
+        &root(),
+        entity! { metadata::name: "a claim the replacement lacks" },
+    )
+    .unwrap();
+    pile.close().unwrap();
+    (witness, bare)
+}
+
+#[test]
+fn a_carried_read_drops_a_keyed_claim_the_new_origin_does_not_hold() {
+    let (witness, bare) = claim_scenario();
+    let collection = witness.successor.handle();
+    let mut carried = Covered::new(switching(&witness.path, &bare));
+    let older = carried.snapshot().unwrap();
+    assert_eq!(accepted(&older, collection), 1, "control: the root's claim");
+
+    carried.current = 1;
+    let newer = carried.snapshot().unwrap();
+    let mut fresh = Pile::open(&bare).unwrap();
+    let fold = accepted(&fresh.snapshot().unwrap(), collection);
+    fresh.close().unwrap();
+    assert_eq!(fold, 0, "a fresh fold of the new origin accepts nothing");
+    assert_eq!(
+        accepted(&newer, collection),
+        fold,
+        "the carried read answers as the fresh fold"
+    );
+    assert_eq!(
+        accepted(&older, collection),
+        1,
+        "the older observation keeps its answer"
+    );
+    drop((older, newer));
+    close(carried.into_inner());
+}
+
+// The eager form: `coverage_index` is the first read of the replacement
+// snapshot, so no scoped read settles anything in its memo first.
+
+#[test]
+fn a_carried_eager_index_drops_a_keyed_attachment_the_new_origin_does_not_hold() {
+    let (witness, bare) = attach_scenario();
+    let a = host_a();
+    let attached = witness.attached.handle();
+    let mut carried = Covered::with_keyed_host(switching(&witness.path, &bare), handle(&a));
+    let older = carried.snapshot().unwrap();
+    let first = read_snapshot(&older, witness.attached);
+    assert_eq!(first.through_cover, BTreeSet::from([witness.fact]));
+
+    carried.current = 1;
+    let newer = carried.snapshot().unwrap();
+    let eager = newer.coverage_index();
+
+    let mut fresh = Pile::open_as_keyed(&bare, handle(&a)).unwrap();
+    let fold = fresh.snapshot().unwrap().coverage_index();
+    fresh.close().unwrap();
+    assert!(
+        fold.published()
+            .attachments(attached, witness.node)
+            .is_empty(),
+        "a fresh eager fold of the new origin publishes no attachment"
+    );
+    assert_eq!(
+        eager.published().attachments(attached, witness.node),
+        fold.published().attachments(attached, witness.node),
+        "the carried eager index answers as the fresh eager fold"
+    );
+    assert_eq!(eager.published(), fold.published());
+
+    let control = older.coverage_index();
+    assert_eq!(
+        control
+            .published()
+            .attachments(attached, witness.node)
+            .len(),
+        1,
+        "the older observation keeps its attachment"
+    );
+    drop((older, newer));
+    close(carried.into_inner());
+}
+
+#[test]
+fn a_carried_eager_index_drops_a_keyed_claim_the_new_origin_does_not_hold() {
+    let (witness, bare) = claim_scenario();
+    let collection = witness.successor.handle();
+    let mut carried = Covered::new(switching(&witness.path, &bare));
+    let older = carried.snapshot().unwrap();
+    assert_eq!(accepted(&older, collection), 1, "control: the root's claim");
+
+    carried.current = 1;
+    let newer = carried.snapshot().unwrap();
+    let eager = newer.coverage_index();
+
+    let mut fresh = Pile::open(&bare).unwrap();
+    let fold = fresh.snapshot().unwrap().coverage_index();
+    fresh.close().unwrap();
+    assert_eq!(fold.accepted_keyed_commits_in(collection).count(), 0);
+    assert_eq!(
+        eager.accepted_keyed_commits_in(collection).count(),
+        0,
+        "the carried eager index answers as the fresh eager fold"
+    );
+    assert_eq!(eager.published(), fold.published());
+    assert_eq!(
+        older
+            .coverage_index()
+            .accepted_keyed_commits_in(collection)
+            .count(),
+        1,
+        "the older observation keeps its answer"
+    );
+    drop((older, newer));
+    close(carried.into_inner());
+}

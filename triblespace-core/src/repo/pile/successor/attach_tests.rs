@@ -178,7 +178,14 @@ struct Read {
 }
 
 fn read(pile: &mut Pile, attached: Collection<SuccinctArchiveBlob>) -> Read {
-    let snapshot = pile.snapshot().unwrap();
+    read_snapshot(&pile.snapshot().unwrap(), attached)
+}
+
+/// [`read`] of one snapshot already taken.
+fn read_snapshot(
+    snapshot: &crate::repo::pile::PileSnapshot,
+    attached: Collection<SuccinctArchiveBlob>,
+) -> Read {
     let observed = snapshot.attached(attached).unwrap();
     let cover = observed
         .cover()
@@ -1030,4 +1037,5 @@ fn keyed_attach_fresh_open_and_blob_append_measurements() {
 }
 
 /// Warm verification after unrelated writes.
+mod carry_tests;
 mod warm_tests;
