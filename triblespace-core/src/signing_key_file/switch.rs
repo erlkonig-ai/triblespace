@@ -714,6 +714,27 @@ pub enum Record {
     Step { from: State, to: State },
     /// The decision D: from now on only forward.
     ForwardOnly,
+    /// C3: this host's checkpoint of `collection`, by its digest.
+    Checkpoint {
+        collection: String,
+        digest: [u8; 32],
+    },
+    /// C3: this host is the designated adopter of `collection` and holds
+    /// every adoption input.
+    AdopterReady { collection: String },
+}
+
+/// Evidence a host records before the decision D (C3). The switch itself
+/// never reads it; the coordinator's preflight does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    Checkpoint {
+        collection: String,
+        digest: [u8; 32],
+    },
+    AdopterReady {
+        collection: String,
+    },
 }
 
 /// A readable journal's records.
@@ -795,6 +816,10 @@ impl fmt::Display for Record {
             }
             Self::Step { from, to } => write!(f, "step {} {}", from.number(), to.number()),
             Self::ForwardOnly => f.write_str("forward-only"),
+            Self::Checkpoint { collection, digest } => {
+                write!(f, "checkpoint {collection} {}", hex::encode_upper(digest))
+            }
+            Self::AdopterReady { collection } => write!(f, "adopter-ready {collection}"),
         }
     }
 }
@@ -955,7 +980,7 @@ fn read_journal(parent: &ParentDirectory, dir: &Path, manifest: &Manifest) -> Jo
     }
 }
 
-fn record_line(manifest: &Manifest, record: &Record) -> Result<String, SwitchError> {
+fn record_line(manifest: &Manifest, record: &dyn fmt::Display) -> Result<String, SwitchError> {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| SwitchError::Clock)?
@@ -1000,10 +1025,25 @@ fn append<F>(
 where
     F: FnMut(Point) -> ControlFlow<()>,
 {
+    append_to(parent, JOURNAL_NAME, manifest, inode, record, hook)
+}
+
+/// Append one line to the journal file `name` read at `inode`, and sync it.
+fn append_to<F>(
+    parent: &ParentDirectory,
+    name: &'static str,
+    manifest: &Manifest,
+    inode: Inode,
+    record: &dyn fmt::Display,
+    hook: &mut F,
+) -> Result<(), SwitchError>
+where
+    F: FnMut(Point) -> ControlFlow<()>,
+{
     let failed = |operation| move |source| SwitchError::Journal { operation, source };
     let line = record_line(manifest, record)?;
     let mut file = parent
-        .open_append(OsStr::new(JOURNAL_NAME))
+        .open_append(OsStr::new(name))
         .map_err(failed("open"))?;
     let metadata = file.metadata().map_err(failed("inspect"))?;
     if (Inode {
@@ -1011,7 +1051,7 @@ where
         ino: metadata.ino(),
     }) != inode
     {
-        return Err(SwitchError::Changed { name: JOURNAL_NAME });
+        return Err(SwitchError::Changed { name });
     }
     if metadata.len().saturating_add(line.len() as u64) > MAX_JOURNAL_LEN {
         return Err(SwitchError::JournalFull {
@@ -1042,19 +1082,31 @@ fn settle<F>(
 where
     F: FnMut(Point) -> ControlFlow<()>,
 {
+    settle_file(parent, JOURNAL_NAME, dir, inode, hook)
+}
+
+/// [`settle`] for the journal file `name`.
+fn settle_file<F>(
+    parent: &ParentDirectory,
+    name: &'static str,
+    dir: &Path,
+    inode: Inode,
+    hook: &mut F,
+) -> Result<(), SwitchError>
+where
+    F: FnMut(Point) -> ControlFlow<()>,
+{
     let unknown = |error: io::Error| SwitchError::JournalUnknown {
         reason: format!("failed to sync it before relying on it: {error}"),
     };
-    let file = parent
-        .open_append(OsStr::new(JOURNAL_NAME))
-        .map_err(unknown)?;
+    let file = parent.open_append(OsStr::new(name)).map_err(unknown)?;
     let metadata = file.metadata().map_err(unknown)?;
     if (Inode {
         dev: metadata.dev(),
         ino: metadata.ino(),
     }) != inode
     {
-        return Err(SwitchError::Changed { name: JOURNAL_NAME });
+        return Err(SwitchError::Changed { name });
     }
     if hook(Point::ReadSync).is_break() {
         return Err(unknown(injected()));
@@ -1260,6 +1312,63 @@ where
     append(&parent, manifest, inode, &Record::ForwardOnly, &mut hook)?;
     Ok(true)
 }
+
+/// Append evidence of C3 (a checkpoint, an adopter's readiness) to a known
+/// journal. Nothing here checks that the evidence is true; producing it is
+/// the cutover's C3, not this module's.
+pub fn record_evidence(
+    dir: &Path,
+    manifest: &Manifest,
+    evidence: &Evidence,
+) -> Result<(), SwitchError> {
+    let record = match evidence {
+        Evidence::Checkpoint { collection, digest } => {
+            check_token(collection)?;
+            Record::Checkpoint {
+                collection: collection.clone(),
+                digest: *digest,
+            }
+        }
+        Evidence::AdopterReady { collection } => {
+            check_token(collection)?;
+            Record::AdopterReady {
+                collection: collection.clone(),
+            }
+        }
+    };
+    let parent = lock(dir, manifest)?;
+    let (_, inode) = read_journal(&parent, dir, manifest).known()?;
+    append(&parent, manifest, inode, &record, &mut |_| {
+        ControlFlow::Continue(())
+    })
+}
+
+fn check_token(token: &str) -> Result<(), SwitchError> {
+    if is_token(token) {
+        Ok(())
+    } else {
+        Err(SwitchError::InvalidToken {
+            token: token.to_owned(),
+        })
+    }
+}
+
+/// Read a host's journal and class its names under its lock, relying only
+/// on what is durable: the journal as read and the parent directory are
+/// synced first, as [`run`] and [`decide_forward_only`] do. Any failure,
+/// including a missing journal, means the host is not known.
+pub(crate) fn read_back(
+    dir: &Path,
+    manifest: &Manifest,
+) -> Result<(Journal, Observation), SwitchError> {
+    let parent = lock(dir, manifest)?;
+    let (journal, inode) = read_journal(&parent, dir, manifest).known()?;
+    settle(&parent, dir, inode, &mut |_| ControlFlow::Continue(()))?;
+    let observation = observe(&parent, dir, manifest);
+    Ok((journal, observation))
+}
+
+pub mod coordinator;
 
 #[cfg(test)]
 mod tests;
