@@ -914,3 +914,117 @@ fn keyed_attach_scratch_measurements() {
         }
     }
 }
+
+/// Scratch measurements for the fix round, not a production footprint:
+/// `cargo test --release -p triblespace-core --lib
+/// keyed_attach_fresh_open_and_blob_append_measurements -- --ignored
+/// --nocapture`. Verification state lives in each store's snapshot memo, so
+/// these count the signature checks of a fresh opener and of a read after an
+/// unrelated blob arrives, at 10,000 keyed rows of one attached collection.
+#[test]
+#[ignore]
+fn keyed_attach_fresh_open_and_blob_append_measurements() {
+    use crate::collection::records::KEYED_ATTACH_SIGNATURE_CHECKS;
+    use std::time::Instant;
+    let checks = || KEYED_ATTACH_SIGNATURE_CHECKS.with(|checks| checks.get());
+    let rows = 10_000u32;
+    let witness = witness();
+    let a = host_a();
+    let attached = witness.attached.handle();
+
+    // One real attachment of the known document, then 10,000 synthetic rows
+    // naming nodes the parent does not have: all are A's, all verify.
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    block_on(pile.ensure_attached_keyed(witness.attached, &a)).unwrap();
+    for n in 0..rows {
+        let mut node = [1; 32];
+        node[..4].copy_from_slice(&n.to_be_bytes());
+        let mut image = [2; 32];
+        image[..4].copy_from_slice(&n.to_be_bytes());
+        pile.attach_keyed(&a, attached, Inline::new(node), Inline::new(image))
+            .unwrap();
+    }
+    pile.close().unwrap();
+    let records = u64::from(rows) + 1;
+    println!(
+        "SCRATCH keyed ATTACH rows of one attached collection: {records}; pile bytes {}",
+        len(&witness.path)
+    );
+
+    let report = |label: &str, started: Instant, before: u64, read: &Read| {
+        println!(
+            "SCRATCH {label}: {:?}, signature checks {}, cover {}, through cover {}",
+            started.elapsed(),
+            checks() - before,
+            read.cover.len(),
+            read.through_cover.len(),
+        );
+    };
+
+    // 1. A fresh opener, reading the parent's lineage alone.
+    let before = checks();
+    let started = Instant::now();
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    let snapshot = pile.snapshot().unwrap();
+    let _ = snapshot
+        .index(&BTreeSet::from([witness.successor.handle()]))
+        .unwrap();
+    drop(snapshot);
+    println!(
+        "SCRATCH fresh open, scoped read of the parent alone: {:?}, signature checks {}",
+        started.elapsed(),
+        checks() - before
+    );
+
+    // 2. The same opener, an ordinary scoped read of the attached collection.
+    let before = checks();
+    let started = Instant::now();
+    let first = read(&mut pile, witness.attached);
+    report(
+        "same opener, first scoped read of the attached collection",
+        started,
+        before,
+        &first,
+    );
+
+    // 3. The same opener, the same read again on a new unchanged snapshot.
+    let before = checks();
+    let started = Instant::now();
+    let again = read(&mut pile, witness.attached);
+    report(
+        "same opener, repeated read, nothing appended",
+        started,
+        before,
+        &again,
+    );
+
+    // 4. One unrelated blob arrives, then the same read.
+    pile.put::<UnknownBlob, _>(Bytes::from_source(b"an unrelated blob".to_vec()))
+        .unwrap();
+    let before = checks();
+    let started = Instant::now();
+    let after_blob = read(&mut pile, witness.attached);
+    report(
+        "same opener, read after one unrelated blob append",
+        started,
+        before,
+        &after_blob,
+    );
+    pile.close().unwrap();
+
+    // 5. A second fresh opener in the same process: its memo starts empty.
+    let before = checks();
+    let started = Instant::now();
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    let fresh = read(&mut pile, witness.attached);
+    report(
+        "second fresh open, open + scoped read of the attached collection",
+        started,
+        before,
+        &fresh,
+    );
+    pile.close().unwrap();
+    for read in [&first, &again, &after_blob, &fresh] {
+        assert_eq!(read.through_cover, BTreeSet::from([witness.fact]));
+    }
+}

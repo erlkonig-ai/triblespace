@@ -1214,6 +1214,19 @@ impl AttachSigner<'_> {
     }
 }
 
+/// Refuse a keyed pass whose records `store` would not believe, before
+/// anything is fetched, mapped or written: one snapshot's host, no lineage
+/// read. The walk checks again before each publication.
+pub(super) fn refuse_unbelieved_keyed_signer<S: Store>(
+    store: &mut S,
+    signer: &Signer,
+) -> Result<(), CollectionRealizationError> {
+    let snapshot = store
+        .snapshot()
+        .map_err(|error| CollectionRealizationError::storage("observe the keyed host", error))?;
+    AttachSigner::Keyed(signer).check_host(&index_of(&snapshot, &BTreeSet::new())?)
+}
+
 /// Persist the image, then sign and publish its keyed ATTACH with the key
 /// and signature blobs it names.
 fn publish_keyed_attachment<S, E>(

@@ -950,10 +950,7 @@ impl CoverageIndex {
 
     /// An index covering nothing, with or without a host.
     pub fn with_host(host: Option<Inline<ED25519PublicKey>>) -> Self {
-        Self {
-            host,
-            ..Self::default()
-        }
+        Self::with_hosts(host, None)
     }
 
     /// The key whose MERGEs this index believes, if any.
@@ -961,14 +958,25 @@ impl CoverageIndex {
         self.host
     }
 
-    /// The same index, believing the keyed ATTACH records `keyed_host`
-    /// signed, and no other key's.
-    pub fn with_keyed_host(
-        mut self,
+    /// An index covering nothing that believes the keyed ATTACH records
+    /// `keyed_host` signed, each after verifying it, and no MERGE and no
+    /// legacy ATTACH.
+    pub fn for_keyed_host(keyed_host: Inline<Handle<crate::signing::SigningPublicKey>>) -> Self {
+        Self::with_hosts(None, Some(keyed_host))
+    }
+
+    /// An index covering nothing, with both identities given. Within the
+    /// crate a store passes its own identities to a fresh index; a public
+    /// caller names one host or the other.
+    pub(crate) fn with_hosts(
+        host: Option<Inline<ED25519PublicKey>>,
         keyed_host: Option<Inline<Handle<crate::signing::SigningPublicKey>>>,
     ) -> Self {
-        self.keyed_host = keyed_host;
-        self
+        Self {
+            host,
+            keyed_host,
+            ..Self::default()
+        }
     }
 
     /// The typed key handle whose keyed ATTACH records this index believes,

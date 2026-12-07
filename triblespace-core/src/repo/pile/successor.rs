@@ -271,6 +271,18 @@ impl PileFileSnapshot {
         collections
     }
 
+    /// Every attached collection a keyed ATTACH frame names, in handle
+    /// order, whoever signed it. Naming is not trust: no frame is read and
+    /// nothing is verified.
+    pub(crate) fn keyed_attach_collections(&self) -> Vec<CollectionHandle> {
+        let mut collections = Vec::new();
+        self.keyed_frames
+            .infixes(&[KeyedFrameKind::Attach as u8], |resource: &[u8; 32]| {
+                collections.push(Inline::new(*resource));
+            });
+        collections
+    }
+
     /// Read distinct keyed COMMIT claims for this exact collection in
     /// fingerprint order. Membership still requires a positive WRITE decision.
     /// Replay indexes the frame locations by collection.

@@ -2993,7 +2993,7 @@ impl Pile {
         path: &Path,
         keyed_host: Inline<Handle<crate::signing::SigningPublicKey>>,
     ) -> Result<Self, ReadError> {
-        PileFile::open(path).map(|file| Self::with_hosts(file, None, Some(keyed_host)))
+        PileFile::open(path).map(|file| Self::with_keyed_host(file, keyed_host))
     }
 
     /// Open exactly the first `prefix` bytes of the pile at `path`,
@@ -5229,8 +5229,16 @@ impl CollectionRead for PileFileSnapshot {
 
     /// The first segment of the record index, one entry per collection; no
     /// frame is read.
+    ///
+    /// A keyed ATTACH names its attached collection as a legacy ATTACH does,
+    /// so the attached collections keyed ATTACH frames name are listed too.
+    /// Listing a collection trusts nothing: whether its cover is believed is
+    /// the reader's host's decision.
     fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
-        Ok(self.collection_records.collections())
+        let mut collections: BTreeSet<CollectionHandle> =
+            self.collection_records.collections().into_iter().collect();
+        collections.extend(self.keyed_attach_collections());
+        Ok(collections.into_iter().collect())
     }
 
     fn select_records(

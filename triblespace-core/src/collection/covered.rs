@@ -144,13 +144,18 @@ impl<S: SnapshotSource> Covered<S> {
     /// key's. Maintenance with a signing key needs `host` to be that key's
     /// verifying key.
     pub fn with_host(inner: S, host: Option<VerifyingKey>) -> Self {
-        Self::with_hosts(inner, host, None)
+        Self::with_identities(inner, host, None)
     }
 
-    /// A store whose fold believes the MERGEs and ATTACHes `host` signed and
-    /// the keyed ATTACH records `keyed_host` signed, each verified before it
-    /// is first believed, and no other key's.
-    pub fn with_hosts(
+    /// A store whose fold believes the keyed ATTACH records `keyed_host`
+    /// signed, each verified before it is first believed, and no other
+    /// key's. It believes no MERGE and no legacy ATTACH.
+    pub fn with_keyed_host(inner: S, keyed_host: Inline<Handle<SigningPublicKey>>) -> Self {
+        Self::with_identities(inner, None, Some(keyed_host))
+    }
+
+    /// The one constructor: the public ones each name a single host.
+    fn with_identities(
         inner: S,
         host: Option<VerifyingKey>,
         keyed_host: Option<Inline<Handle<SigningPublicKey>>>,
@@ -281,8 +286,10 @@ where
     fn carry_forward(&mut self, now: &S::Snapshot) -> std::sync::Arc<std::sync::Mutex<Memo>> {
         let Some((fed, last)) = &self.last else {
             return std::sync::Arc::new(std::sync::Mutex::new(Memo {
-                index: CoverageIndex::with_host(self.host.map(|host| Inline::new(host.to_bytes())))
-                    .with_keyed_host(self.keyed_host),
+                index: CoverageIndex::with_hosts(
+                    self.host.map(|host| Inline::new(host.to_bytes())),
+                    self.keyed_host,
+                ),
                 ..Memo::default()
             }));
         };
@@ -735,8 +742,7 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// snapshots keep their own memos and results.
     fn forget(memo: &mut Memo) {
         *memo = Memo {
-            index: CoverageIndex::with_host(memo.index.host())
-                .with_keyed_host(memo.index.keyed_host()),
+            index: CoverageIndex::with_hosts(memo.index.host(), memo.index.keyed_host()),
             ..Memo::default()
         };
     }

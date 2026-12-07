@@ -2021,9 +2021,11 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
     /// missing attachment of the parent's current frontier gets a keyed
     /// ATTACH signed by `signer`, with its key and signature blobs. The
     /// store must believe that key's keyed ATTACHes
-    /// ([`CollectionRealizationError::KeyedHostMismatch`] otherwise, before
-    /// anything is written). No MERGE is published and the parent is not
-    /// carried: a keyed carry is not part of this operation.
+    /// ([`CollectionRealizationError::KeyedHostMismatch`] otherwise). That
+    /// check comes first: a refused pass has fetched, mapped and written
+    /// nothing, also when there would have been nothing to attach. No MERGE
+    /// is published and the parent is not carried: a keyed carry is not part
+    /// of this operation.
     fn ensure_attached_keyed<'a, T>(
         &'a mut self,
         attached: Collection<T>,
@@ -2049,6 +2051,7 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Handle<M::Target>: InlineEncoding,
     {
         async move {
+            super::maintenance::refuse_unbelieved_keyed_signer(self, signer)?;
             super::exact_derived::acquire_attached_lineage(self, attached).await?;
             super::exact_derived::attach_keyed_acquiring_with::<Self, M>(
                 self,
