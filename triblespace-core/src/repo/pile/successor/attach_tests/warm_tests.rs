@@ -445,3 +445,40 @@ fn a_late_proof_redecides_authority_without_verifying_a_signature_again() {
     );
     pile.close().unwrap();
 }
+
+#[test]
+fn a_remembered_signature_admits_no_claim_under_a_key_that_is_not_ml_dsa_44() {
+    use crate::capability::keyed::KeyedCapabilityProof;
+    let witness = witness();
+    let ed = Signer::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[104; 32]));
+    let collection = witness.successor.handle();
+    let mut pile = Pile::open(&witness.path).unwrap();
+    // The root grants WRITE to the Ed25519 key before it claims anything.
+    pile.put::<SigningPublicKey, _>(ed.public_key()).unwrap();
+    let (proof, signature) = KeyedCapabilityProof::new(
+        collection.into(),
+        &root(),
+        crate::collection::write_capability(),
+        handle(&ed),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+    pile.commit_keyed(
+        witness.successor,
+        &ed,
+        entity! { metadata::name: "a claim under an Ed25519 key" },
+    )
+    .unwrap();
+    assert_eq!(accepted_claims(&mut pile, collection), 1, "only the root's");
+    unrelated(&mut pile, 11);
+    assert_eq!(accepted_claims(&mut pile, collection), 1, "after an append");
+    pile.commit_keyed(
+        witness.successor,
+        &root(),
+        entity! { metadata::name: "more" },
+    )
+    .unwrap();
+    assert_eq!(accepted_claims(&mut pile, collection), 2, "redecided");
+    pile.close().unwrap();
+}
