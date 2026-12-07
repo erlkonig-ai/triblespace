@@ -2966,4 +2966,90 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn load_any_classifies_by_the_validated_format() {
+        let directory = tempfile::tempdir().unwrap();
+        // Legacy only from the exact 64-hex shape, lower or upper case: the
+        // same seed load_existing reads.
+        for (name, contents) in [
+            ("lower.key", LEGACY_HEX.to_vec()),
+            ("upper.key", LEGACY_HEX.to_ascii_uppercase()),
+        ] {
+            let path = directory.path().join(name);
+            private_write(&path, &contents);
+            let Ok(LoadedKey::Legacy(key)) = load_any(&path) else {
+                panic!("{name} is an untyped legacy file");
+            };
+            assert_eq!(key.to_bytes(), load_existing(&path).unwrap().to_bytes());
+        }
+        // Every supported typed scheme comes back typed with its handle
+        // checked: a typed Ed25519 file is typed, never legacy.
+        for scheme in [SCHEME_ED25519, SCHEME_ML_DSA_44] {
+            let good = typed_bytes(scheme, &FIXTURE_SEED);
+            let path = directory.path().join(format!("typed-{scheme:X}.key"));
+            private_write(&path, &good);
+            let Ok(LoadedKey::Typed(signer)) = load_any(&path) else {
+                panic!("typed {scheme:X} is typed");
+            };
+            assert_eq!(signer.scheme(), scheme);
+            assert_eq!(handle_of(&signer), handle_of(&load_typed(&path).unwrap()));
+
+            // Byte 188 is the last handle digit.
+            let mut flipped = good.clone();
+            assert_ne!(flipped[188], b'0');
+            flipped[188] = b'0';
+            let path = directory.path().join(format!("flipped-{scheme:X}.key"));
+            private_write(&path, &flipped);
+            assert!(matches!(load_any(&path), Err(Error::HandleMismatch { .. })));
+        }
+        // Nothing looser than the exact shape is legacy: 64 characters with
+        // one non-hex digit, and the 64 digits with a trailing newline.
+        let mut nonhex = LEGACY_HEX.to_vec();
+        nonhex[0] = b'g';
+        let mut newline = LEGACY_HEX.to_vec();
+        newline.push(b'\n');
+        for (name, contents) in [("nonhex.key", nonhex), ("newline.key", newline)] {
+            let path = directory.path().join(name);
+            private_write(&path, &contents);
+            assert!(
+                matches!(load_any(&path), Err(Error::InvalidTypedFormat { .. })),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_any_keeps_the_file_checks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            ("legacy", LEGACY_HEX.to_vec()),
+            ("typed", WORKED_EXAMPLE.as_bytes().to_vec()),
+        ] {
+            let key = directory.path().join(name);
+            private_write(&key, &contents);
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(matches!(
+                load_any(&key),
+                Err(Error::InsecurePermissions { mode: 0o640, .. })
+            ));
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+            let link = directory.path().join(format!("{name}-link"));
+            symlink(&key, &link).unwrap();
+            assert!(matches!(load_any(&link), Err(Error::NotRegularFile { .. })));
+            // Control: the file itself, by its own name, loads.
+            load_any(&key).unwrap();
+        }
+        assert!(matches!(
+            load_any(directory.path()),
+            Err(Error::NotRegularFile { .. })
+        ));
+        assert!(matches!(
+            load_any(&directory.path().join("absent")),
+            Err(error) if error.is_not_found()
+        ));
+    }
 }
