@@ -526,3 +526,76 @@ fn a_late_signature_moves_a_retained_view_off_current_and_its_refresh_takes_it()
     drop((retained, refreshed, now));
     pile.close().unwrap();
 }
+
+#[test]
+fn write_signature_refuses_a_valid_signature_under_a_key_that_is_not_ml_dsa_44() {
+    use crate::capability::QuorumOutcome;
+    use crate::collection::successor::write_signature;
+    let witness = witness();
+    let collection = witness.successor.handle();
+    let ed = Signer::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[105; 32]));
+    let metadata = Inline::new([9; 32]);
+    let (ed_claim, ed_key, ed_signature) =
+        KeyedCommit::sign(&ed, collection, row(1, 4), metadata).unwrap();
+    let (ml_claim, ml_key, ml_signature) =
+        KeyedCommit::sign(&root(), collection, row(2, 4), metadata).unwrap();
+    let mut pile = Pile::open(&witness.path).unwrap();
+    for key in [ed_key, ml_key] {
+        pile.put::<SigningPublicKey, _>(key).unwrap();
+    }
+    for signature in [ed_signature, ml_signature] {
+        pile.put::<SigningSignature, _>(signature).unwrap();
+    }
+    let snapshot = pile.snapshot().unwrap();
+    let blobs = snapshot.inner();
+    // Both signatures verify; only the key's scheme tells them apart. No
+    // proof, descriptor or authority decision is involved here.
+    assert_eq!(
+        ed_claim.verified_scheme(blobs).unwrap(),
+        crate::signing::SCHEME_ED25519.raw()
+    );
+    assert_eq!(write_signature(blobs, &ml_claim), Ok(()));
+    assert_eq!(
+        write_signature(blobs, &ed_claim),
+        Err(QuorumOutcome::Unmet),
+        "a valid Ed25519 signature is no write signature"
+    );
+    drop(snapshot);
+    pile.close().unwrap();
+}
+
+#[test]
+fn a_claim_under_a_key_that_is_not_ml_dsa_44_is_never_remembered() {
+    let witness = witness();
+    let ed = Signer::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[106; 32]));
+    let collection = witness.successor.handle();
+    let mut pile = Pile::open(&witness.path).unwrap();
+    pile.put::<SigningPublicKey, _>(ed.public_key()).unwrap();
+    pile.commit_keyed(
+        witness.successor,
+        &ed,
+        entity! { metadata::name: "a claim under an Ed25519 key" },
+    )
+    .unwrap();
+    let before = commit_checks();
+    assert_eq!(accepted_claims(&mut pile, collection), 1, "only the root's");
+    assert_eq!(commit_checks() - before, 2);
+
+    // A new claim redecides the collection. The root's first claim was
+    // remembered; the Ed25519 claim was not, so its signature is checked
+    // again, alongside the new claim's.
+    pile.commit_keyed(
+        witness.successor,
+        &root(),
+        entity! { metadata::name: "more" },
+    )
+    .unwrap();
+    let before = commit_checks();
+    assert_eq!(accepted_claims(&mut pile, collection), 2);
+    assert_eq!(
+        commit_checks() - before,
+        2,
+        "the Ed25519 claim's check is never remembered"
+    );
+    pile.close().unwrap();
+}
