@@ -379,10 +379,11 @@ where
     /// state the delta cannot say which resources kept their records either:
     /// across a change of record origin, a resource `fed` held may have no
     /// keyed records in `now` at all, so no listing of `now` names it and no
-    /// read, scoped or eager, would decide it again. Such a resource is
-    /// decided here as empty: if the memo had accepted a claim or believed
-    /// an attachment for it, that loss is the one [`CoveredSnapshot::forget`]
-    /// exists for, and the memo starts over.
+    /// read, scoped or eager, would decide it again. Every resource the
+    /// index holds a keyed decision for, settled or not, that `now` has no
+    /// keyed records for is decided here as empty: if the memo had accepted
+    /// a claim or believed an attachment for it, that loss is the one
+    /// [`CoveredSnapshot::forget`] exists for, and the memo starts over.
     fn unsettle_keyed(memo: &mut Memo, fed: &S::Snapshot, now: &S::Snapshot) {
         let changes = now.changes_since(fed);
         let blobs_changed = changes.contains(StoreChanges::BLOBS);
@@ -420,30 +421,33 @@ where
             }
             _ => {
                 memo.verified_keyed = PATCH::new();
-                let settled = std::mem::take(&mut memo.keyed_settled);
-                if settled.is_empty() {
+                memo.keyed_settled = PATCH::new();
+                // Not the settled set: an exact delta un-settles a resource
+                // and leaves its decisions in the index for a later read, so
+                // the index's own keyed tables are what the memo carries.
+                let carried = memo.index.keyed_resources();
+                if carried.is_empty() {
                     return;
                 }
                 // Scratch for this observation: the resources `now` has keyed
                 // records for, which a later read decides again.
                 let current: BTreeSet<CollectionHandle> =
                     now.keyed_replay_collections(None).into_iter().collect();
-                for raw in settled.iter_ordered() {
-                    let collection: CollectionHandle = Inline::new(*raw);
-                    if current.contains(&collection) {
-                        continue;
-                    }
+                for collection in carried.difference(&current) {
                     if memo
                         .index
-                        .accepted_keyed_commits_in(collection)
+                        .accepted_keyed_commits_in(*collection)
                         .next()
                         .is_some()
-                        || !memo.index.accepted_keyed_attaches_in(collection).is_empty()
+                        || !memo
+                            .index
+                            .accepted_keyed_attaches_in(*collection)
+                            .is_empty()
                     {
                         CoveredSnapshot::<S::Snapshot>::forget(memo);
                         return;
                     }
-                    memo.index.clear_keyed_in(collection);
+                    memo.index.clear_keyed_in(*collection);
                 }
             }
         }

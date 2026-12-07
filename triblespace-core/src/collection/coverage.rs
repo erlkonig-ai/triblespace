@@ -1824,6 +1824,27 @@ impl CoverageIndex {
             .count()
     }
 
+    /// Every keyed resource this index holds any keyed decision for:
+    /// accepted, unadmitted or awaiting claims, and believed or awaiting
+    /// keyed ATTACH records. A resource can be here and not settled, when a
+    /// later snapshot un-settled it and no read has redecided it yet.
+    pub(crate) fn keyed_resources(&self) -> std::collections::BTreeSet<CollectionHandle> {
+        let mut resources = std::collections::BTreeSet::new();
+        let mut add = |key: &[u8; 64]| {
+            resources.insert(Inline::new(segment(key, 0)));
+        };
+        self.accepted_keyed.iter_ordered().for_each(&mut add);
+        self.unadmitted_keyed.iter_ordered().for_each(&mut add);
+        self.awaiting_keyed.iter_ordered().for_each(&mut add);
+        self.accepted_keyed_attaches
+            .iter_ordered()
+            .for_each(&mut add);
+        self.awaiting_keyed_attaches
+            .iter_ordered()
+            .for_each(&mut add);
+        resources
+    }
+
     // A changed snapshot redecides its keyed claims against its own evidence.
     // Replace that collection's observation, never accumulate old dependencies
     // or accepted receipts into a decision made with less resident evidence.
