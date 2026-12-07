@@ -25,9 +25,9 @@ use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::patch::{Entry as PatchEntry, PATCH};
 use triblespace_core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace_core::repo::{
-    BlobChildren, BlobStore, BlobStoreGet, BlobStorePut, CapabilityProofStore, SnapshotSource,
-    StorageClose, StorageFlush, StoreChanges, StoreRead, StoreSnapshot as CoreStoreSnapshot,
-    WantStore,
+    BlobChildren, BlobStore, BlobStoreGet, BlobStorePut, CapabilityProofStore, KeyedAttachStore,
+    SnapshotSource, StorageClose, StorageFlush, StoreChanges, StoreRead,
+    StoreSnapshot as CoreStoreSnapshot, WantStore,
 };
 
 use crate::channel::{MAX_ADMISSION_BRIDGE_BATCHES, NetEvent};
@@ -1292,6 +1292,35 @@ where
         proof: triblespace_core::capability::CapabilityProof,
     ) -> Result<(), Self::InsertError> {
         self.store().insert_proof(proof)
+    }
+}
+
+/// Keyed ATTACH goes to the local store, like a capability proof: the
+/// store signs and appends it, and believes it only when opened as the key.
+impl<S> KeyedAttachStore for Peer<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedAttachStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead,
+{
+    type KeyedAttachError = <S as KeyedAttachStore>::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &triblespace_core::signing::Signer,
+        attached: triblespace_core::collection::CollectionHandle,
+        node: triblespace_core::collection::CollectionData,
+        attachment: triblespace_core::collection::CollectionData,
+    ) -> Result<triblespace_core::collection::KeyedAttach, Self::KeyedAttachError> {
+        self.store()
+            .attach_keyed(signer, attached, node, attachment)
     }
 }
 
