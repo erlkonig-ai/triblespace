@@ -172,6 +172,28 @@ impl<S: SnapshotSource> Covered<S> {
 
     /// The typed key handle whose keyed ATTACH records this store's fold
     /// believes, if any.
+    ///
+    /// A store believes one host's records: an Ed25519 host's MERGEs and
+    /// ATTACHes, or a typed key's keyed ATTACHes. No public constructor names
+    /// both at once:
+    ///
+    /// ```compile_fail
+    /// use triblespace_core::collection::covered::Covered;
+    /// use triblespace_core::repo::pile::PileFile;
+    /// fn both(file: PileFile) -> Covered<PileFile> {
+    ///     Covered::with_hosts(file, None, None)
+    /// }
+    /// ```
+    ///
+    /// The Ed25519 form stays as it was:
+    ///
+    /// ```
+    /// use triblespace_core::collection::covered::Covered;
+    /// use triblespace_core::repo::pile::PileFile;
+    /// fn legacy(file: PileFile) -> Covered<PileFile> {
+    ///     Covered::with_host(file, None)
+    /// }
+    /// ```
     pub fn keyed_host(&self) -> Option<Inline<Handle<SigningPublicKey>>> {
         self.keyed_host
     }

@@ -11,15 +11,16 @@ use futures::executor::block_on;
 
 use super::*;
 use crate::blob::encodings::succinctarchive::{OrderedUniverse, SuccinctArchiveBlob, UnionArchive};
+use crate::blob::encodings::UnknownBlob;
 use crate::blob::Blob;
 use crate::capability::capability_action;
 use crate::collection::successor::quorum_binding;
 use crate::collection::succinctarchive_union::{derive_element, simple_to_succinct};
-use crate::collection::CoverageRead;
 use crate::collection::{
     descriptor, CollectionAttach, CollectionRealizationError, CollectionRecord,
     CollectionSnapshotExt, CollectionStore, CollectionStoreExt, ACTION_WRITE,
 };
+use crate::collection::{CollectionRead, CoverageRead};
 use crate::id::Id;
 use crate::inline::encodings::hash::Handle;
 use crate::metadata;
@@ -27,7 +28,8 @@ use crate::prelude::blobencodings::UTF8String;
 use crate::prelude::{entity, ufoid, TribleSet};
 use crate::prelude::{find, pattern};
 use crate::repo::pile::Pile;
-use crate::repo::{BlobStoreGet, StorageFlush};
+use crate::repo::{BlobStoreGet, BlobStoreList, StorageFlush};
+use anybytes::Bytes;
 
 /// The successor's only WRITE root and the author of its document.
 fn root() -> Signer {
@@ -72,6 +74,26 @@ fn names_in<'a>(facts: &'a TribleSet) -> BTreeSet<NameFact> {
 /// and an attached Succinct collection nobody has maintained yet. The file is
 /// closed on return.
 fn witness() -> Witness {
+    witness_with(Descriptor::Resident, true).0
+}
+
+/// Where the attached collection's descriptor is when a witness is built.
+#[derive(Clone, Copy, PartialEq)]
+enum Descriptor {
+    /// Put into the pile, as [`witness`] does.
+    Resident,
+    /// Kept out of the pile: its blobs are returned for a holder to offer.
+    Elsewhere,
+}
+
+/// [`witness`], with the descriptor where `descriptor` says and with or
+/// without the known document. Without it the parent has no foundation and
+/// `node` names nothing. The second value is every blob of the descriptor's
+/// closure when it is kept out of the pile, and empty otherwise.
+fn witness_with(
+    descriptor: Descriptor,
+    with_document: bool,
+) -> (Witness, Vec<(CollectionData, Bytes)>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keyed-attach.pile");
     std::fs::File::create(&path).unwrap();
@@ -89,25 +111,55 @@ fn witness() -> Witness {
             descriptor::named_with_policies::<SimpleArchive>("keyed attach witness", binding),
         )
         .unwrap();
-    let attached = pile.attach(successor, simple_to_succinct()).unwrap();
+    let (attached, elsewhere) = match descriptor {
+        Descriptor::Resident => (
+            pile.attach(successor, simple_to_succinct()).unwrap(),
+            Vec::new(),
+        ),
+        Descriptor::Elsewhere => {
+            let mut holder = crate::repo::memoryrepo::MemoryRepo::default();
+            let attached = holder.attach(successor, simple_to_succinct()).unwrap();
+            let snapshot = holder.snapshot().unwrap();
+            let blobs = snapshot
+                .blobs()
+                .map(|info| {
+                    let handle = info.unwrap().handle;
+                    let bytes: Bytes = snapshot.get::<Bytes, UnknownBlob>(handle).unwrap();
+                    (Handle::<UnknownBlob>::to_hash(handle), bytes)
+                })
+                .collect();
+            let resident = pile.snapshot().unwrap();
+            assert!(
+                !resident.contains_blob(attached.handle()).unwrap(),
+                "the descriptor must not be resident"
+            );
+            (attached, blobs)
+        }
+    };
     let doc = ufoid();
     let fragment = entity! { &doc @ metadata::name: "keyed attach witness document" };
     let committed: TribleSet = fragment.facts().clone();
     let fact = names_in(&committed).into_iter().next().unwrap();
     assert_eq!(fact.0, *doc);
-    let node = pile
-        .commit_keyed(successor, &root, fragment)
-        .unwrap()
-        .data();
+    let node = if with_document {
+        pile.commit_keyed(successor, &root, fragment)
+            .unwrap()
+            .data()
+    } else {
+        Inline::new([0; 32])
+    };
     pile.close().unwrap();
-    Witness {
-        _dir: dir,
-        path,
-        successor,
-        attached,
-        node,
-        fact,
-    }
+    (
+        Witness {
+            _dir: dir,
+            path,
+            successor,
+            attached,
+            node,
+            fact,
+        },
+        elsewhere,
+    )
 }
 
 fn len(path: &Path) -> u64 {
@@ -470,6 +522,283 @@ fn legacy_maintenance_refuses_a_keyed_only_store_before_writing() {
     }
     pile.close().unwrap();
     assert_eq!(len(&witness.path), before);
+}
+
+/// Every collection an ordinary maintainer finds attached to the witness's
+/// parent, through the store's collection listing.
+fn discovered(pile: &mut Pile, witness: &Witness) -> BTreeSet<CollectionHandle> {
+    let snapshot = pile.snapshot().unwrap();
+    crate::collection::attached_to(&snapshot, witness.successor.handle())
+        .unwrap()
+        .into_iter()
+        .map(|attached| attached.handle)
+        .collect()
+}
+
+#[test]
+fn an_ordinary_maintainer_discovers_a_keyed_attached_collection_after_reopen() {
+    let witness = witness();
+    let a = host_a();
+    let attached = BTreeSet::from([witness.attached.handle()]);
+
+    // A descriptor no record names is an ordinary blob.
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    assert!(discovered(&mut pile, &witness).is_empty());
+    block_on(pile.ensure_attached_keyed(witness.attached, &a)).unwrap();
+    pile.close().unwrap();
+
+    // Only keyed evidence names the attached collection: no legacy record.
+    let mut pile = Pile::open(&witness.path).unwrap();
+    let snapshot = pile.snapshot().unwrap();
+    let legacy: Vec<CollectionRecord> = snapshot
+        .records()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        legacy
+            .iter()
+            .all(|record| record.collection() != witness.attached.handle()),
+        "the witness must name the attached collection by keyed ATTACH alone"
+    );
+    drop(snapshot);
+    pile.close().unwrap();
+
+    // Each reader discovers the named descriptor; only A trusts its cover.
+    let mut as_a = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    assert_eq!(
+        discovered(&mut as_a, &witness),
+        attached,
+        "host A discovery"
+    );
+    assert!(as_a
+        .snapshot()
+        .unwrap()
+        .collections()
+        .unwrap()
+        .contains(&witness.attached.handle()));
+    let read_a = read(&mut as_a, witness.attached);
+    assert_eq!(read_a.through_cover, BTreeSet::from([witness.fact]));
+    as_a.close().unwrap();
+
+    let mut as_b = Pile::open_as_keyed(&witness.path, handle(&host_b())).unwrap();
+    assert_eq!(
+        discovered(&mut as_b, &witness),
+        attached,
+        "host B discovery"
+    );
+    assert_unattached(&read(&mut as_b, witness.attached), &witness, "host B");
+    as_b.close().unwrap();
+
+    let mut hostless = Pile::open(&witness.path).unwrap();
+    assert_eq!(
+        discovered(&mut hostless, &witness),
+        attached,
+        "hostless discovery"
+    );
+    assert_unattached(
+        &read(&mut hostless, witness.attached),
+        &witness,
+        "a hostless reader",
+    );
+    hostless.close().unwrap();
+}
+
+/// A store over `pile` that asks a holder for what is not here: every
+/// acquisition is recorded, and offered bytes land in the pile.
+struct Fetching<'a> {
+    pile: &'a mut Pile,
+    offered: BTreeMap<CollectionData, Bytes>,
+    acquired: Vec<CollectionData>,
+}
+
+impl<'a> Fetching<'a> {
+    fn new(pile: &'a mut Pile, offered: Vec<(CollectionData, Bytes)>) -> Self {
+        Self {
+            pile,
+            offered: offered.into_iter().collect(),
+            acquired: Vec::new(),
+        }
+    }
+}
+
+impl BlobStorePut for Fetching<'_> {
+    type PutError = <Pile as BlobStorePut>::PutError;
+
+    fn put<S, T>(&mut self, item: T) -> Result<Inline<Handle<S>>, Self::PutError>
+    where
+        S: crate::blob::BlobEncoding + 'static,
+        T: crate::blob::IntoBlob<S>,
+        Handle<S>: crate::inline::InlineEncoding,
+    {
+        self.pile.put(item)
+    }
+}
+
+impl SnapshotSource for Fetching<'_> {
+    type Snapshot = <Pile as SnapshotSource>::Snapshot;
+    type SnapshotError = <Pile as SnapshotSource>::SnapshotError;
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::SnapshotError> {
+        self.pile.snapshot()
+    }
+}
+
+impl CollectionStore for Fetching<'_> {
+    type InsertError = <Pile as CollectionStore>::InsertError;
+
+    fn insert(&mut self, record: CollectionRecord) -> Result<(), Self::InsertError> {
+        self.pile.insert(record)
+    }
+}
+
+impl crate::repo::CapabilityProofStore for Fetching<'_> {
+    type InsertError = <Pile as crate::repo::CapabilityProofStore>::InsertError;
+
+    fn insert_proof(
+        &mut self,
+        proof: crate::capability::CapabilityProof,
+    ) -> Result<(), Self::InsertError> {
+        self.pile.insert_proof(proof)
+    }
+}
+
+impl crate::repo::KeyedAttachStore for Fetching<'_> {
+    type KeyedAttachError = <Pile as crate::repo::KeyedAttachStore>::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &Signer,
+        attached: CollectionHandle,
+        node: CollectionData,
+        attachment: CollectionData,
+    ) -> Result<KeyedAttach, Self::KeyedAttachError> {
+        crate::repo::KeyedAttachStore::attach_keyed(self.pile, signer, attached, node, attachment)
+    }
+}
+
+impl crate::repo::async_store::AsyncBlobStoreAcquire for Fetching<'_> {
+    type AcquireError = <Pile as crate::repo::async_store::AsyncBlobStoreAcquire>::AcquireError;
+
+    fn acquire(
+        &mut self,
+        handle: Inline<Handle<UnknownBlob>>,
+    ) -> impl std::future::Future<Output = Result<Option<Bytes>, Self::AcquireError>> + Send {
+        let member = Handle::<UnknownBlob>::to_hash(handle);
+        self.acquired.push(member);
+        if let Some(bytes) = self.offered.get(&member).cloned() {
+            self.pile.put::<UnknownBlob, _>(bytes).unwrap();
+        }
+        // A pile answers from its own blobs at once.
+        let resident = futures::FutureExt::now_or_never(self.pile.acquire(handle))
+            .expect("a pile's acquisition is ready");
+        std::future::ready(resident)
+    }
+
+    fn acquires_remotely(&self) -> bool {
+        true
+    }
+}
+
+/// The refusal a keyed pass with `signer` must give on a store believing
+/// `host`'s keyed ATTACHes, having asked nobody for anything and written
+/// nothing.
+fn assert_refused_first(
+    witness: &Witness,
+    store: &mut Fetching<'_>,
+    signer: &Signer,
+    host: Option<Inline<Handle<SigningPublicKey>>>,
+    case: &str,
+) {
+    let before = len(&witness.path);
+    match block_on(store.ensure_attached_keyed(witness.attached, signer)) {
+        Err(CollectionRealizationError::KeyedHostMismatch {
+            host: got,
+            signer: by,
+        }) => {
+            assert_eq!((got, by), (host, handle(signer)), "{case}");
+        }
+        other => panic!("{case}: expected KeyedHostMismatch, got {other:?}"),
+    }
+    assert_eq!(
+        store.acquired,
+        Vec::new(),
+        "{case}: acquired before refusing"
+    );
+    store.pile.flush().unwrap();
+    assert_eq!(len(&witness.path), before, "{case}: wrote before refusing");
+}
+
+#[test]
+fn a_wrong_keyed_signer_is_refused_before_a_covered_or_empty_walk() {
+    // Fully covered: A has attached every foundation.
+    let witness = witness();
+    let a = host_a();
+    let b = host_b();
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    block_on(pile.ensure_attached_keyed(witness.attached, &a)).unwrap();
+    let mut store = Fetching::new(&mut pile, Vec::new());
+    assert_refused_first(
+        &witness,
+        &mut store,
+        &b,
+        Some(handle(&a)),
+        "fully covered, signer B",
+    );
+    // The same pass with A is a no-op, so the refusal above was not work.
+    let before = len(&witness.path);
+    block_on(store.ensure_attached_keyed(witness.attached, &a)).unwrap();
+    assert_eq!(store.acquired, Vec::new());
+    pile.close().unwrap();
+    assert_eq!(len(&witness.path), before);
+
+    // An empty parent: nothing to attach at all.
+    let (empty, _) = witness_with(Descriptor::Resident, false);
+    let mut pile = Pile::open(&empty.path).unwrap();
+    let mut store = Fetching::new(&mut pile, Vec::new());
+    assert_refused_first(&empty, &mut store, &a, None, "empty parent, hostless store");
+    pile.close().unwrap();
+    let mut pile = Pile::open_as_keyed(&empty.path, handle(&a)).unwrap();
+    let mut store = Fetching::new(&mut pile, Vec::new());
+    assert_refused_first(
+        &empty,
+        &mut store,
+        &b,
+        Some(handle(&a)),
+        "empty parent, signer B",
+    );
+    pile.close().unwrap();
+}
+
+#[test]
+fn a_wrong_keyed_signer_asks_no_holder_for_an_absent_descriptor() {
+    let (witness, elsewhere) = witness_with(Descriptor::Elsewhere, true);
+    assert!(!elsewhere.is_empty());
+    let a = host_a();
+    let b = host_b();
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    let mut store = Fetching::new(&mut pile, elsewhere);
+    assert_refused_first(
+        &witness,
+        &mut store,
+        &b,
+        Some(handle(&a)),
+        "absent descriptor, signer B",
+    );
+
+    // The control: the same store fetches the descriptor for its own host
+    // and attaches, so the refusal above did not pass for want of a holder.
+    block_on(store.ensure_attached_keyed(witness.attached, &a)).unwrap();
+    assert!(store
+        .acquired
+        .contains(&Handle::<SimpleArchive>::to_hash(witness.attached.handle())));
+    pile.close().unwrap();
+    let mut pile = Pile::open_as_keyed(&witness.path, handle(&a)).unwrap();
+    assert_eq!(
+        read(&mut pile, witness.attached).through_cover,
+        BTreeSet::from([witness.fact])
+    );
+    pile.close().unwrap();
 }
 
 /// Scratch measurements for the receipt, not a production footprint:

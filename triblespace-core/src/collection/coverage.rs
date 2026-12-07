@@ -973,6 +973,27 @@ impl CoverageIndex {
 
     /// The typed key handle whose keyed ATTACH records this index believes,
     /// if any.
+    ///
+    /// Both host identities are fixed when an index is built. An index that
+    /// has folded observations cannot be relabelled as another host's, or as
+    /// hostless, keeping the observations it believed:
+    ///
+    /// ```compile_fail
+    /// use triblespace_core::collection::coverage::CoverageIndex;
+    /// fn relabel(index: CoverageIndex) -> CoverageIndex {
+    ///     index.with_keyed_host(None)
+    /// }
+    /// ```
+    ///
+    /// Reading the identity is ordinary:
+    ///
+    /// ```
+    /// use triblespace_core::collection::coverage::CoverageIndex;
+    /// fn hostless(index: &CoverageIndex) -> bool {
+    ///     index.keyed_host().is_none()
+    /// }
+    /// assert!(hostless(&CoverageIndex::new()));
+    /// ```
     pub fn keyed_host(&self) -> Option<Inline<Handle<crate::signing::SigningPublicKey>>> {
         self.keyed_host
     }
