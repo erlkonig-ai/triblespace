@@ -669,8 +669,11 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
             // a missing key or signature blob leaves its node residual until
             // the blob arrives and the collection is settled again, and an
             // invalid signature is never believed.
-            // RED STUB: keyed ATTACH belief is not wired yet.
-            let _ = &attaches;
+            for attach in &attaches {
+                if memo.index.trusts_keyed_attach(attach) && attach.verify(&self.inner).is_ok() {
+                    memo.index.believe_keyed_attach(attach);
+                }
+            }
             lost |= memo.index.lost_keyed_attach(collection, &attached);
             if commits.is_empty() {
                 lost |= !accepted.is_empty();

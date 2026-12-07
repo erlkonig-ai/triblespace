@@ -1125,8 +1125,15 @@ where
         wanted,
         frontier,
         budget,
-        // RED STUB: keyed publication is not wired yet.
-        |_store, _frontier, _node, _output| Ok(()),
+        |store, frontier, node, output| {
+            let record = publish_keyed_attachment(store, signer, attached.handle(), node, output)?;
+            frontier.include_keyed_attachment(
+                record.attached(),
+                record.node(),
+                record.attachment(),
+            );
+            Ok(())
+        },
     )
 }
 
@@ -1195,8 +1202,13 @@ impl AttachSigner<'_> {
                     return Err(CollectionRealizationError::HostMismatch { host, signer });
                 }
             }
-            // RED STUB: the keyed host check is not wired yet.
-            Self::Keyed(_) => {}
+            Self::Keyed(keyed) => {
+                let signer = keyed.public_key().get_handle();
+                let host = index.keyed_host();
+                if host != Some(signer) {
+                    return Err(CollectionRealizationError::KeyedHostMismatch { host, signer });
+                }
+            }
         }
         Ok(())
     }
