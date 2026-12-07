@@ -860,6 +860,10 @@ pub struct CoverageIndex {
     /// value per store. `None` believes no MERGE: the lattice is its
     /// foundations and the frontier is all of them.
     host: Option<Inline<ED25519PublicKey>>,
+    /// The typed key handle whose keyed ATTACH records this index believes,
+    /// after verifying each one, constant for its life. Like `host`, it is
+    /// one value per store. `None` believes no keyed ATTACH.
+    keyed_host: Option<Inline<Handle<crate::signing::SigningPublicKey>>>,
     /// The half a reader sees: rows, frontiers, owners, leaves and the
     /// host's joins.
     published: Coverage,
@@ -890,6 +894,10 @@ pub struct CoverageIndex {
     unadmitted_keyed: PATCH<64, IdentitySchema>,
     // Collection || missing blob, taken only from current admission decisions.
     awaiting_keyed: PATCH<64, IdentitySchema>,
+    // Attached collection || verified keyed ATTACH fingerprint, taken only
+    // from current decisions, so a changed snapshot that no longer verifies
+    // a carried record is detected and decided again from scratch.
+    accepted_keyed_attaches: PATCH<64, IdentitySchema>,
 }
 
 /// The keys of one collection's parked attestations in a waiter map.
@@ -951,6 +959,83 @@ impl CoverageIndex {
     /// The key whose MERGEs this index believes, if any.
     pub fn host(&self) -> Option<Inline<ED25519PublicKey>> {
         self.host
+    }
+
+    /// The same index, believing the keyed ATTACH records `keyed_host`
+    /// signed, and no other key's.
+    pub fn with_keyed_host(
+        mut self,
+        keyed_host: Option<Inline<Handle<crate::signing::SigningPublicKey>>>,
+    ) -> Self {
+        self.keyed_host = keyed_host;
+        self
+    }
+
+    /// The typed key handle whose keyed ATTACH records this index believes,
+    /// if any.
+    pub fn keyed_host(&self) -> Option<Inline<Handle<crate::signing::SigningPublicKey>>> {
+        self.keyed_host
+    }
+
+    /// Whether a keyed ATTACH is this index's host's own, and so worth
+    /// verifying at all. Another key's record, or any record without a keyed
+    /// host, stays untrusted before any blob is read.
+    pub(crate) fn trusts_keyed_attach(&self, record: &super::KeyedAttach) -> bool {
+        self.keyed_host == Some(record.public_key())
+    }
+
+    /// Believe a keyed ATTACH whose signature was just verified against the
+    /// keyed host's key. The attachment joins the same relation a legacy
+    /// host ATTACH does; nothing else is touched.
+    pub(crate) fn believe_keyed_attach(&mut self, record: &super::KeyedAttach) {
+        debug_assert!(self.trusts_keyed_attach(record));
+        self.accepted_keyed_attaches.insert(&Entry::new(&row_key(
+            record.attached(),
+            Inline::new(record.fingerprint().raw()),
+        )));
+        self.believe(
+            record.attached(),
+            Attestation::Attachment {
+                node: record.node(),
+                attachment: record.attachment(),
+            },
+            None,
+        );
+    }
+
+    /// Believe a keyed ATTACH the running operation signed and verified by
+    /// construction. The operation overlay only; no store fold calls this.
+    pub(crate) fn believe_authored_keyed_attachment(
+        &mut self,
+        attached: CollectionHandle,
+        node: CollectionData,
+        attachment: CollectionData,
+    ) {
+        self.believe(attached, Attestation::Attachment { node, attachment }, None);
+    }
+
+    /// Fingerprints of the keyed ATTACH records of `attached` this index
+    /// verified and believed.
+    pub(crate) fn accepted_keyed_attaches_in(&self, attached: CollectionHandle) -> Vec<[u8; 32]> {
+        self.accepted_keyed_attaches
+            .iter_ordered()
+            .filter(|key| key[..32] == attached.raw)
+            .map(|key| segment(key, 32))
+            .collect()
+    }
+
+    /// Whether any keyed ATTACH an earlier decision believed for `attached`
+    /// is no longer believed here.
+    pub(crate) fn lost_keyed_attach(
+        &self,
+        attached: CollectionHandle,
+        previous: &[[u8; 32]],
+    ) -> bool {
+        previous.iter().any(|fingerprint| {
+            self.accepted_keyed_attaches
+                .get(&row_key(attached, Inline::new(*fingerprint)))
+                .is_none()
+        })
     }
 
     /// Whether this index folds an attestation at all: a foundation or a
@@ -1702,6 +1787,7 @@ impl CoverageIndex {
         clear(&mut self.accepted_keyed, collection);
         clear(&mut self.unadmitted_keyed, collection);
         clear(&mut self.awaiting_keyed, collection);
+        clear(&mut self.accepted_keyed_attaches, collection);
     }
 
     pub(crate) fn observe_keyed_commit(

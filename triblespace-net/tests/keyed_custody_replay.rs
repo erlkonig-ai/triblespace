@@ -80,7 +80,7 @@ fn repairing_snapshots_offer_the_backing_store_keyed_replay() {
     let plain_evidence = after_plain.keyed_replay_evidence(handle).unwrap();
     assert_eq!(plain_all, vec![handle]);
     assert_eq!(plain_since, vec![handle]);
-    assert_eq!(plain_evidence, (vec![claim], vec![proof]));
+    assert_eq!(plain_evidence, (vec![claim], vec![proof], vec![]));
 
     assert_eq!(
         after.keyed_replay_collections(None),

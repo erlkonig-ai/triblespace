@@ -111,6 +111,16 @@ pub const KIND_COLLECTION_ATTACH: [u8; 32] =
 /// protocol message signs under it. See [`KeyedCommit::signing_transcript`].
 pub const KIND_COLLECTION_KEYED_COMMIT: [u8; 32] =
     hex_literal::hex!("F3E4B31B6F4A54A2C126E779505E0097BADB856A3328EC46E37F1C7EA5E83FF6");
+/// KEYED ATTACH kind: an ATTACH whose signer is named by key handle.
+///
+/// An opaque marker, minted as [`KIND_COLLECTION_KEYED_COMMIT`] was: two
+/// `trible genid` calls on 2026-12-07, `E0BFC0578F9E92A5C635F9FF9A4F801C` and
+/// `D6153F1ADBB54E7AA1BA8E6C7A603A55`, concatenated. No description blob is
+/// published for it, and a reader that does not know it skips the record as
+/// opaque. It opens the signed transcript of every [`KeyedAttach`], so no
+/// other statement signs under it.
+pub const KIND_COLLECTION_KEYED_ATTACH: [u8; 32] =
+    hex_literal::hex!("E0BFC0578F9E92A5C635F9FF9A4F801CD6153F1ADBB54E7AA1BA8E6C7A603A55");
 /// RETIRED tombstone: the witness-bound MERGE (pile kind v6, dense tag 6).
 ///
 /// Minted with `trible genid` on 2026-09-14 and retired without ever being
@@ -180,6 +190,15 @@ pub const KIND_COLLECTION_GOSSIP_V1: Id = id_hex!("9BB5B1F4D6FD8FB850B494C2CF51B
 pub const COLLECTION_COMMIT_BYTES_LEN: usize = 7 * 32;
 /// Complete canonical [`KeyedCommit`] size: six 32-byte fields.
 pub const KEYED_COMMIT_BYTES_LEN: usize = 6 * 32;
+/// Complete canonical [`KeyedAttach`] size: six 32-byte fields.
+pub const KEYED_ATTACH_BYTES_LEN: usize = 6 * 32;
+
+#[cfg(test)]
+thread_local! {
+    /// Keyed ATTACH signature checks run on this thread, for receipts.
+    pub(crate) static KEYED_ATTACH_SIGNATURE_CHECKS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
 pub const COLLECTION_DERIVE_BYTES_LEN: usize = 7 * 32;
 pub const COLLECTION_ATTACH_BYTES_LEN: usize = 7 * 32;
 /// Every MERGE has exactly eight distinct, ordered payload inputs.
@@ -837,6 +856,142 @@ impl KeyedCommit {
             self.public_key.transmute(),
             self.signature.transmute(),
         ]
+    }
+}
+
+/// A host's keyed ATTACH: this attachment indexes this node of the attached
+/// collection's parent, signed by the host's typed key.
+///
+/// `kind | attached | node | attachment | key handle | signature handle`.
+/// The first 160 bytes are signed; the fingerprint is BLAKE3 of all 192.
+/// Like the legacy [`CollectionAttach`] it is a local record: a reader
+/// believes it only when it is opened as the host whose key handle it names
+/// and the signature verifies against that host's resident key blob.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct KeyedAttach {
+    attached: CollectionHandle,
+    node: CollectionData,
+    attachment: CollectionData,
+    public_key: Inline<Handle<SigningPublicKey>>,
+    signature: Inline<Handle<SigningSignature>>,
+}
+
+impl KeyedAttach {
+    /// Sign a canonical keyed `ATTACH(attached; node -> attachment)`.
+    ///
+    /// Returns the record with the key and signature blobs it names.
+    pub fn sign(
+        signer: &crate::signing::Signer,
+        attached: CollectionHandle,
+        node: CollectionData,
+        attachment: CollectionData,
+    ) -> Result<(Self, Blob<SigningPublicKey>, Blob<SigningSignature>), SigningFailed> {
+        let key = signer.public_key();
+        let mut record = Self {
+            attached,
+            node,
+            attachment,
+            public_key: key.get_handle(),
+            signature: Inline::new([0; 32]),
+        };
+        let signature = signer.sign(&record.signing_transcript())?;
+        record.signature = signature.get_handle();
+        Ok((record, key, signature))
+    }
+
+    /// Structural decoding. Verification needs the blobs; see [`Self::verify`].
+    pub fn from_bytes_trusted(
+        bytes: &[u8; KEYED_ATTACH_BYTES_LEN],
+    ) -> Result<Self, RecordDecodeError> {
+        require_kind(bytes, KIND_COLLECTION_KEYED_ATTACH)?;
+        Ok(Self {
+            attached: Inline::new(field(bytes, 1)),
+            node: Inline::new(field(bytes, 2)),
+            attachment: Inline::new(field(bytes, 3)),
+            public_key: Inline::new(field(bytes, 4)),
+            signature: Inline::new(field(bytes, 5)),
+        })
+    }
+
+    /// Encode this record into its exact canonical 192-byte layout.
+    pub fn to_bytes(&self) -> [u8; KEYED_ATTACH_BYTES_LEN] {
+        concat_fields([
+            KIND_COLLECTION_KEYED_ATTACH,
+            self.attached.raw,
+            self.node.raw,
+            self.attachment.raw,
+            self.public_key.raw,
+            self.signature.raw,
+        ])
+    }
+
+    /// Exact bytes the signature attests: the first 160 bytes,
+    /// `kind | attached | node | attachment | key handle`. The kind is the
+    /// domain separator, as for [`KeyedCommit::signing_transcript`].
+    pub fn signing_transcript(&self) -> Vec<u8> {
+        self.to_bytes()[..KEYED_ATTACH_BYTES_LEN - 32].to_vec()
+    }
+
+    /// Canonical persisted record identity: BLAKE3 of all 192 bytes.
+    pub fn fingerprint(&self) -> CollectionRecordFingerprint {
+        collection_record_fingerprint(&self.to_bytes())
+    }
+
+    /// Verify by resolving the key and signature blobs by their handles.
+    pub fn verify<B: BlobStoreGet>(&self, blobs: &B) -> Result<(), KeyedCommitVerificationError> {
+        let key: Blob<SigningPublicKey> = blobs
+            .get(self.public_key)
+            .map_err(|_| KeyedCommitVerificationError::KeyUnavailable)?;
+        let signature: Blob<SigningSignature> = blobs
+            .get(self.signature)
+            .map_err(|_| KeyedCommitVerificationError::SignatureUnavailable)?;
+        self.verify_blobs(&key, &signature)
+    }
+
+    /// Verify against blobs already in hand. Each must hash to the handle the
+    /// record names.
+    pub fn verify_blobs(
+        &self,
+        key: &Blob<SigningPublicKey>,
+        signature: &Blob<SigningSignature>,
+    ) -> Result<(), KeyedCommitVerificationError> {
+        if key.get_handle() != self.public_key {
+            return Err(KeyedCommitVerificationError::KeyHandleMismatch);
+        }
+        if signature.get_handle() != self.signature {
+            return Err(KeyedCommitVerificationError::SignatureHandleMismatch);
+        }
+        let key = PublicKey::try_from_blob(key.clone())
+            .map_err(KeyedCommitVerificationError::MalformedKey)?;
+        #[cfg(test)]
+        KEYED_ATTACH_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        crate::signing::verify(&key, &self.signing_transcript(), signature.bytes.as_ref())
+            .map_err(KeyedCommitVerificationError::Signature)
+    }
+
+    /// The attached collection this record indexes.
+    pub fn attached(&self) -> CollectionHandle {
+        self.attached
+    }
+
+    /// The parent node the attachment indexes.
+    pub fn node(&self) -> CollectionData {
+        self.node
+    }
+
+    /// The attachment's content hash.
+    pub fn attachment(&self) -> CollectionData {
+        self.attachment
+    }
+
+    /// Handle of the signer's key blob. Trusted only after verification.
+    pub fn public_key(&self) -> Inline<Handle<SigningPublicKey>> {
+        self.public_key
+    }
+
+    /// Handle of the signature blob.
+    pub fn signature(&self) -> Inline<Handle<SigningSignature>> {
+        self.signature
     }
 }
 

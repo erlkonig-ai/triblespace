@@ -123,6 +123,17 @@ pub enum CollectionRealizationError {
         /// The key maintenance signs with.
         signer: Inline<ED25519PublicKey>,
     },
+    /// A keyed ATTACH was about to be signed with a typed key whose keyed
+    /// ATTACHes the store does not believe: the store was opened with
+    /// another keyed host, or with none. Nothing was written. Open it as
+    /// the maintaining key (for example
+    /// [`crate::repo::pile::Pile::open_as_keyed`]).
+    KeyedHostMismatch {
+        /// The typed key handle whose keyed ATTACHes the store believes.
+        host: Option<Inline<Handle<crate::signing::SigningPublicKey>>>,
+        /// The typed key handle maintenance signs with.
+        signer: Inline<Handle<crate::signing::SigningPublicKey>>,
+    },
 }
 
 impl CollectionRealizationError {
@@ -246,6 +257,12 @@ impl fmt::Display for CollectionRealizationError {
             Self::HostMismatch { host, signer } => write!(
                 formatter,
                 "maintenance signs with {} but the store folds the MERGEs of {}; open the store as the signing key",
+                hex::encode_upper(signer.raw),
+                host.map_or_else(|| "no key".to_owned(), |host| hex::encode_upper(host.raw)),
+            ),
+            Self::KeyedHostMismatch { host, signer } => write!(
+                formatter,
+                "maintenance signs keyed ATTACHes with key handle {} but the store believes those of {}; open the store as the signing key",
                 hex::encode_upper(signer.raw),
                 host.map_or_else(|| "no key".to_owned(), |host| hex::encode_upper(host.raw)),
             ),
@@ -836,7 +853,8 @@ where
             }
         }
         return match (broken, reported) {
-            (_, Some(error @ CollectionRealizationError::HostMismatch { .. })) => Err(error),
+            (_, Some(error @ CollectionRealizationError::HostMismatch { .. }))
+            | (_, Some(error @ CollectionRealizationError::KeyedHostMismatch { .. })) => Err(error),
             (Some(error), _) | (None, Some(error)) => Err(error),
             (None, None) => Ok(()),
         };
@@ -1064,6 +1082,34 @@ where
             store,
             attached,
             signing_key,
+            unfetched,
+            wanted,
+            frontier,
+            &mut budget,
+        )
+    })
+    .await
+}
+
+/// [`attach_acquiring_with`] for a store that believes `signer`'s keyed
+/// ATTACHes. It publishes keyed ATTACH records and no MERGE: the parent is
+/// not carried.
+pub(crate) async fn attach_keyed_acquiring_with<S, M>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signer: &crate::signing::Signer,
+    limit: super::AttachmentLimit,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedAttachStore,
+    M: AttachMapping,
+{
+    let mut budget = super::maintenance::AttachmentBudget::new(limit);
+    acquiring(store, |store, unfetched, wanted, frontier| {
+        super::maintenance::attach_frontier_keyed::<S, M>(
+            store,
+            attached,
+            signer,
             unfetched,
             wanted,
             frontier,

@@ -46,16 +46,23 @@ use crate::repo::{
     KeyedProofStore, PinSnapshot, PinSnapshotSource, SnapshotSource, SnapshotStep, StorageClose,
     StorageFlush, StoreChanges, StoreDependencies, StoreSnapshot, WantRead, WantRequest, WantStore,
 };
+use crate::signing::SigningPublicKey;
 
 use super::coverage::{Coverage, CoverageIndex, RecordAdmission, SourceResolution, StoreWriters};
 use super::held::{HeldBlobs, HeldIndex, HeldRead, HeldSource, HeldStore, HeldView, HeldWork};
 use super::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionStore,
-    CoverageRead, KeyedCommit,
+    CoverageRead, KeyedAttach, KeyedCommit,
 };
 
-/// Exact keyed claims and proof candidates for a collection in one observation.
-pub type KeyedReplayEvidence = (Vec<KeyedCommit>, Vec<KeyedCapabilityProof>);
+/// Exact keyed claims, proof candidates and keyed ATTACH records for a
+/// collection in one observation. A keyed ATTACH belongs to the collection
+/// it attaches.
+pub type KeyedReplayEvidence = (
+    Vec<KeyedCommit>,
+    Vec<KeyedCapabilityProof>,
+    Vec<KeyedAttach>,
+);
 
 /// What a snapshot exposes so the index can be fed by difference.
 pub trait RecordDelta: CollectionRead {
@@ -100,6 +107,10 @@ pub struct Covered<S: SnapshotSource> {
     /// and every operation clones that index, so the key rides along
     /// without anyone passing it again. `None` believes no MERGE.
     host: Option<VerifyingKey>,
+    /// The typed key handle whose keyed ATTACH records this store's fold
+    /// believes after verifying them, constant for the store's life and
+    /// carried the same way as `host`. `None` believes no keyed ATTACH.
+    keyed_host: Option<Inline<Handle<SigningPublicKey>>>,
     /// The last snapshot handed out and the memo it settles into, so the
     /// next snapshot starts from what readers have already decided and pays
     /// only for what arrived since, and only for lineages someone reads.
@@ -133,9 +144,21 @@ impl<S: SnapshotSource> Covered<S> {
     /// key's. Maintenance with a signing key needs `host` to be that key's
     /// verifying key.
     pub fn with_host(inner: S, host: Option<VerifyingKey>) -> Self {
+        Self::with_hosts(inner, host, None)
+    }
+
+    /// A store whose fold believes the MERGEs and ATTACHes `host` signed and
+    /// the keyed ATTACH records `keyed_host` signed, each verified before it
+    /// is first believed, and no other key's.
+    pub fn with_hosts(
+        inner: S,
+        host: Option<VerifyingKey>,
+        keyed_host: Option<Inline<Handle<SigningPublicKey>>>,
+    ) -> Self {
         Self {
             inner,
             host,
+            keyed_host,
             last: None,
             held: std::sync::Arc::default(),
             locators: std::sync::Arc::default(),
@@ -145,6 +168,12 @@ impl<S: SnapshotSource> Covered<S> {
     /// The key whose MERGEs this store's fold believes, if any.
     pub fn host(&self) -> Option<VerifyingKey> {
         self.host
+    }
+
+    /// The typed key handle whose keyed ATTACH records this store's fold
+    /// believes, if any.
+    pub fn keyed_host(&self) -> Option<Inline<Handle<SigningPublicKey>>> {
+        self.keyed_host
     }
 
     pub fn into_inner(self) -> S {
@@ -174,6 +203,7 @@ where
         Self {
             inner: self.inner.clone(),
             host: self.host,
+            keyed_host: self.keyed_host,
             last: self.last.clone(),
             // A clone diverges from here on, keeping what was learned.
             held: std::sync::Arc::new((*self.held).clone()),
@@ -193,6 +223,7 @@ impl<S: SnapshotSource + std::fmt::Debug> std::fmt::Debug for Covered<S> {
         f.debug_struct("Covered")
             .field("inner", &self.inner)
             .field("host", &self.host)
+            .field("keyed_host", &self.keyed_host)
             .field("last", &self.last.is_some())
             .finish()
     }
@@ -228,7 +259,8 @@ where
     fn carry_forward(&mut self, now: &S::Snapshot) -> std::sync::Arc<std::sync::Mutex<Memo>> {
         let Some((fed, last)) = &self.last else {
             return std::sync::Arc::new(std::sync::Mutex::new(Memo {
-                index: CoverageIndex::with_host(self.host.map(|host| Inline::new(host.to_bytes()))),
+                index: CoverageIndex::with_host(self.host.map(|host| Inline::new(host.to_bytes())))
+                    .with_keyed_host(self.keyed_host),
                 ..Memo::default()
             }));
         };
@@ -397,6 +429,22 @@ impl<S: SnapshotSource + crate::repo::KeyedCommitStore> crate::repo::KeyedCommit
     }
 }
 
+impl<S: SnapshotSource + crate::repo::KeyedAttachStore> crate::repo::KeyedAttachStore
+    for Covered<S>
+{
+    type KeyedAttachError = S::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        attached: CollectionHandle,
+        node: super::CollectionData,
+        attachment: super::CollectionData,
+    ) -> Result<KeyedAttach, Self::KeyedAttachError> {
+        self.inner.attach_keyed(signer, attached, node, attachment)
+    }
+}
+
 impl<S: SnapshotSource + WantStore> WantStore for Covered<S> {
     type WantError = S::WantError;
 
@@ -506,6 +554,7 @@ impl Covered<crate::repo::pile::PileFile> {
         let Self {
             inner,
             host: _,
+            keyed_host: _,
             last,
             held,
             locators,
@@ -607,15 +656,31 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
             evidence.push((collection, self.inner.keyed_replay_evidence(collection)?));
         }
         let mut lost = false;
-        for (collection, (commits, proofs)) in evidence {
+        for (collection, (commits, proofs, attaches)) in evidence {
             let accepted: Vec<super::KeyedCommit> = memo
                 .index
                 .accepted_keyed_commits_in(collection)
                 .copied()
                 .collect();
+            let attached = memo.index.accepted_keyed_attaches_in(collection);
             memo.index.clear_keyed_in(collection);
+            // Only the keyed host's own records are verified at all. Each is
+            // verified against this snapshot's blobs before it is believed:
+            // a missing key or signature blob leaves its node residual until
+            // the blob arrives and the collection is settled again, and an
+            // invalid signature is never believed.
+            // RED STUB: keyed ATTACH belief is not wired yet.
+            let _ = &attaches;
+            lost |= memo.index.lost_keyed_attach(collection, &attached);
             if commits.is_empty() {
                 lost |= !accepted.is_empty();
+                // A collection with keyed ATTACH records stays settled until
+                // its keyed evidence changes, so a repeated read verifies
+                // nothing again. One without any keyed record is read afresh,
+                // as before.
+                if !attaches.is_empty() {
+                    memo.keyed_settled.insert(&Entry::new(&collection.raw));
+                }
                 continue;
             }
             let source = writers.source(collection);
@@ -645,7 +710,8 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// snapshots keep their own memos and results.
     fn forget(memo: &mut Memo) {
         *memo = Memo {
-            index: CoverageIndex::with_host(memo.index.host()),
+            index: CoverageIndex::with_host(memo.index.host())
+                .with_keyed_host(memo.index.keyed_host()),
             ..Memo::default()
         };
     }

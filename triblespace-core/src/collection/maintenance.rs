@@ -55,6 +55,7 @@ use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
 use crate::patch::Entry;
 use crate::repo::{BlobStoreGet, BlobStoreMeta, Store, StoreRead};
+use crate::signing::Signer;
 use crate::trible::Fragment;
 
 use super::coverage::{Coverage, CoverageIndex, CoverageSet, FrontierSet};
@@ -1083,11 +1084,78 @@ where
     S: Store,
     M: AttachMapping,
 {
+    attach_frontier_by::<S, M, _>(
+        store,
+        attached,
+        AttachSigner::Legacy(signing_key),
+        unfetched,
+        wanted,
+        frontier,
+        budget,
+        |store, frontier, node, output| {
+            let record = publish_attachment(store, signing_key, attached.handle(), node, output)?;
+            frontier.include_record(record);
+            Ok(())
+        },
+    )
+}
+
+/// [`attach_frontier`] for a store that believes `signer`'s keyed ATTACHes:
+/// each image is stored, then a keyed ATTACH signed with `signer`, with its
+/// key and signature blobs, and the pass's later planning believes it. The
+/// host check runs before anything is mapped or written.
+pub(super) fn attach_frontier_keyed<S, M>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signer: &Signer,
+    unfetched: &Unfetched,
+    wanted: &mut Vec<Vec<CollectionData>>,
+    frontier: &mut OperationFrontier<S::Snapshot>,
+    budget: &mut AttachmentBudget,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store + crate::repo::KeyedAttachStore,
+    M: AttachMapping,
+{
+    attach_frontier_by::<S, M, _>(
+        store,
+        attached,
+        AttachSigner::Keyed(signer),
+        unfetched,
+        wanted,
+        frontier,
+        budget,
+        // RED STUB: keyed publication is not wired yet.
+        |_store, _frontier, _node, _output| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_frontier_by<S, M, P>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signer: AttachSigner<'_>,
+    unfetched: &Unfetched,
+    wanted: &mut Vec<Vec<CollectionData>>,
+    frontier: &mut OperationFrontier<S::Snapshot>,
+    budget: &mut AttachmentBudget,
+    mut publish: P,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store,
+    M: AttachMapping,
+    P: FnMut(
+        &mut S,
+        &mut OperationFrontier<S::Snapshot>,
+        CollectionData,
+        Blob<M::Target>,
+    ) -> Result<(), CollectionRealizationError>,
+{
     let planning = open(store, frontier, "open attachment planning snapshot")?;
     visit_attachments::<_, M, _>(
         &planning,
         attached,
-        signing_key,
+        signer,
         unfetched,
         wanted,
         budget,
@@ -1099,14 +1167,62 @@ where
                 AttachmentImage::Deferred => AttachmentStep::Deferred,
                 AttachmentImage::Rejected(error) => AttachmentStep::Rejected(error),
                 AttachmentImage::Ready(bytes, output) => {
-                    let record =
-                        publish_attachment(store, signing_key, attached.handle(), node, output)?;
-                    frontier.include_record(record);
+                    publish(store, frontier, node, output)?;
                     AttachmentStep::Completed(bytes)
                 }
             })
         },
     )
+}
+
+/// Who signs one attachment pass's ATTACH records.
+#[derive(Clone, Copy)]
+pub(super) enum AttachSigner<'a> {
+    /// A legacy Ed25519 ATTACH, believed by a store opened as this key.
+    Legacy(&'a SigningKey),
+    /// A keyed ATTACH, believed by a store opened as this typed key handle.
+    Keyed(&'a Signer),
+}
+
+impl AttachSigner<'_> {
+    /// Refuse a pass whose records the store would not believe.
+    fn check_host(&self, index: &CoverageIndex) -> Result<(), CollectionRealizationError> {
+        match self {
+            Self::Legacy(signing_key) => {
+                let signer = Inline::new(signing_key.verifying_key().to_bytes());
+                let host = index.host();
+                if host != Some(signer) {
+                    return Err(CollectionRealizationError::HostMismatch { host, signer });
+                }
+            }
+            // RED STUB: the keyed host check is not wired yet.
+            Self::Keyed(_) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Persist the image, then sign and publish its keyed ATTACH with the key
+/// and signature blobs it names.
+fn publish_keyed_attachment<S, E>(
+    store: &mut S,
+    signer: &Signer,
+    attached: CollectionHandle,
+    node: CollectionData,
+    image: Blob<E>,
+) -> Result<crate::collection::KeyedAttach, CollectionRealizationError>
+where
+    S: Store + crate::repo::KeyedAttachStore,
+    E: BlobEncoding,
+    Handle<E>: InlineEncoding,
+{
+    let attachment = Handle::<E>::to_hash(image.get_handle());
+    store
+        .put::<E, _>(image)
+        .map_err(|error| CollectionRealizationError::storage("store an attachment", error))?;
+    store
+        .attach_keyed(signer, attached, node, attachment)
+        .map_err(|error| CollectionRealizationError::storage("publish keyed ATTACH", error))
 }
 
 /// One frontier walk for immediate and staged maintenance. Only the execution
@@ -1115,7 +1231,7 @@ where
 fn visit_attachments<R, M, F>(
     planning: &R,
     attached: Collection<M::Target>,
-    signing_key: &SigningKey,
+    signer: AttachSigner<'_>,
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     budget: &mut AttachmentBudget,
@@ -1138,8 +1254,6 @@ where
     scope.extend(bound.siblings.iter().copied());
     let index = index_of(planning, &scope)?;
     let coverage = index.published().clone();
-    let signer = Inline::new(signing_key.verifying_key().to_bytes());
-    let host = index.host();
     // What this pass has named in `wanted`: a parent and a finer node
     // beneath it often need the same blob, and asking for it once is enough.
     let mut named = BTreeSet::new();
@@ -1152,9 +1266,7 @@ where
         // An ATTACH another key signed is believed nowhere: building one here
         // would be work nothing reads. Refused before anything is mapped or
         // fetched; a pass with nothing to attach needs no host.
-        if host != Some(signer) {
-            return Err(CollectionRealizationError::HostMismatch { host, signer });
-        }
+        signer.check_host(&index)?;
         let mut siblings = Vec::with_capacity(bound.siblings.len());
         for sibling in &bound.siblings {
             match resident_attachment(planning, &coverage, *sibling, node)? {
@@ -1273,7 +1385,7 @@ where
     visit_attachments::<_, M, _>(
         reader,
         attached,
-        signing_key,
+        AttachSigner::Legacy(signing_key),
         &Unfetched::default(),
         &mut Vec::new(),
         &mut AttachmentBudget::new(limit),

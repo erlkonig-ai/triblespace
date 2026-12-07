@@ -2984,6 +2984,18 @@ impl Pile {
         PileFile::open(path).map(|file| Self::with_host(file, Some(host)))
     }
 
+    /// Open the pile at `path` as the typed key handle `keyed_host`: the
+    /// fold believes the keyed ATTACHes that key signed, each verified
+    /// against its key and signature blobs before it is first believed, and
+    /// no other key's. It believes no MERGE and no legacy ATTACH: this is
+    /// the maintenance host of a keyed successor's attached collections.
+    pub fn open_as_keyed(
+        path: &Path,
+        keyed_host: Inline<Handle<crate::signing::SigningPublicKey>>,
+    ) -> Result<Self, ReadError> {
+        PileFile::open(path).map(|file| Self::with_hosts(file, None, Some(keyed_host)))
+    }
+
     /// Open exactly the first `prefix` bytes of the pile at `path`,
     /// read-only, replayed: see [`PileFile::open_prefix`]. The coverage
     /// index is fed at the first snapshot, from that prefix alone.
@@ -3498,6 +3510,7 @@ impl super::StoreSnapshot for PileFileSnapshot {
         if !Arc::ptr_eq(&self.record_origin, &previous.record_origin)
             || previous.collection_records != self.collection_records
             || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
+            || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach)
         {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
         }
@@ -3525,6 +3538,7 @@ impl super::StoreSnapshot for PileFileSnapshot {
                 .collection_records
                 .shares_root(&previous.collection_records)
                 || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
+                || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach)
         } else {
             let mut native_changed = false;
             for selector in dependencies.records.iter() {

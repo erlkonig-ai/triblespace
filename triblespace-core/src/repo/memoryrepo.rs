@@ -404,6 +404,8 @@ impl crate::collection::covered::RecordDelta for MemoryStoreSnapshot {
         Ok((
             crate::repo::KeyedCommitRead::keyed_commits(self, collection)?,
             self.keyed_proofs(collection.into())?,
+            // This backend retains no keyed ATTACH records.
+            Vec::new(),
         ))
     }
 
