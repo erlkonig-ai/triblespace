@@ -67,10 +67,16 @@ pub fn endpoint_identity(key: &SigningKey) -> iroh::MlDsa44SecretKey {
 pub fn endpoint_identity_of(
     signer: triblespace_core::signing::Signer,
 ) -> Result<iroh::MlDsa44SecretKey> {
-    // RED: not yet the key file's own pair.
-    let seed = signer.public_key().get_handle().raw;
-    Ok(iroh::MlDsa44SecretKey::from_seed(&seed)
-        .expect("an ML-DSA-44 key derives from any 32-byte seed"))
+    match signer {
+        triblespace_core::signing::Signer::MlDsa44(pair) => {
+            iroh::MlDsa44SecretKey::from_key_pair(pair)
+                .map_err(|e| anyhow!("the endpoint refuses the key pair: {e}"))
+        }
+        other => Err(anyhow!(
+            "an endpoint identity needs an ML-DSA-44 key, not scheme {:?}",
+            other.scheme()
+        )),
+    }
 }
 
 /// The ML-DSA-44 endpoint identity tests and the simulator give the node
