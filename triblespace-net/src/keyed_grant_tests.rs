@@ -18,7 +18,9 @@ use triblespace_core::collection::{
 use triblespace_core::patch::Entry;
 use triblespace_core::prelude::entity;
 use triblespace_core::repo::memoryrepo::{MemoryRepo, MemoryRepoSnapshot};
-use triblespace_core::repo::{BlobStorePut, KeyedProofStore, SnapshotSource, StoreChanges};
+use triblespace_core::repo::{
+    BlobStorePut, KeyedProofStore, SnapshotSource, StoreChanges, StoreSnapshot as _,
+};
 use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
 use triblespace_core::trible::Fragment;
 
@@ -300,4 +302,149 @@ fn admission_reads_the_pinned_keyed_evidence_of_exactly_this_collection() {
         crate::peering::admits(&collection, snapshot.store(), s_id, true),
         QuorumOutcome::Met
     );
+}
+
+/// A resource tag core does not know, as Secrets' `KIND_SECRET_RESOURCE` is
+/// a Faculties tag. Minted with `trible genid` on 2026-12-08 for this test.
+const KIND_TEST_RESOURCE: triblespace_core::id::Id =
+    triblespace_core::id::id_hex!("60D4DD749BE074A09ABA1D4186C24A8B");
+
+/// R: a Secrets-shaped resource whose one policy-carrying entity binds READ
+/// to a 1-of-1 quorum of `root`. `sibling` adds an unrelated entity with its
+/// own binding to `sibling`'s key in the same descriptor.
+fn secret_shaped(
+    store: &mut MemoryRepo,
+    root: &Signer,
+    sibling: Option<&Signer>,
+) -> CollectionHandle {
+    use triblespace_core::capability::policy::resource_policy;
+    use triblespace_core::metadata;
+    let own = quorum_binding(read_definition(), [root.public_key()], 1).unwrap();
+    let mut facts = entity! {
+        metadata::tag: KIND_TEST_RESOURCE,
+        resource_policy*: own,
+    }
+    .facts()
+    .clone();
+    if let Some(sibling) = sibling {
+        let other = quorum_binding(read_definition(), [sibling.public_key()], 1).unwrap();
+        facts += entity! { resource_policy*: other }.facts().clone();
+    }
+    store.put::<SigningPublicKey, _>(root.public_key()).unwrap();
+    CollectionHandle::new(store.put::<SimpleArchive, _>(facts).unwrap().raw)
+}
+
+/// Discovery: a resource that only keyed grants mention, and that the node
+/// does not hold, is still found and indexed. D is a collection the node
+/// does not take part in; R is Secrets-shaped. Neither has a v5 proof.
+#[test]
+fn a_resource_only_keyed_grants_name_is_found_and_indexed() {
+    let mut f = Fixture::new();
+    let s = pq(0x65);
+    let over_d = Share::root(f.d, &f.roots[0], read_def(), &s);
+    let r_root = pq(0x68);
+    let r = secret_shaped(&mut f.store, &r_root, None);
+    let over_r = Share::root(r, &r_root, read_def(), &s);
+    for share in [&over_d, &over_r] {
+        share.put(&mut f.store, true);
+        f.store.insert_keyed_proof(&share.proof).unwrap();
+    }
+    let snapshot = f.store.snapshot().unwrap();
+    let index = GrantIndex::observe(&snapshot, &f.active, None, StoreChanges::ALL).unwrap();
+    for (resource, share) in [(f.d, &over_d), (r, &over_r)] {
+        assert_eq!(
+            index.verdict(share.proof.id()),
+            Some(&Verdict::Indexed(resource)),
+            "a keyed grant over a resource with no other grant is read and judged"
+        );
+        assert!(index.participates(resource, s.public_key().get_handle().raw));
+    }
+    // Incremental: a keyed grant over a new resource arriving later is
+    // found from the previous index too.
+    let later = Share::root(r, &r_root, read_def(), &pq(0x69));
+    later.put(&mut f.store, true);
+    f.store.insert_keyed_proof(&later.proof).unwrap();
+    let next = f.store.snapshot().unwrap();
+    let changes = next.changes_since(&snapshot);
+    let index = GrantIndex::observe(&next, &f.active, Some(&index), changes).unwrap();
+    assert_eq!(index.verdict(later.proof.id()), Some(&Verdict::Indexed(r)));
+}
+
+/// Judging: a keyed grant over a known Secrets-shaped resource is judged by
+/// that resource's own ML-DSA-44 binding, in the index and at the walk's
+/// gate, without any collection descriptor.
+#[test]
+fn a_keyed_grant_over_a_secret_shaped_resource_is_judged_by_its_own_binding() {
+    let mut f = Fixture::new();
+    let (r_root, s) = (pq(0x68), pq(0x65));
+    let r = secret_shaped(&mut f.store, &r_root, None);
+    let share = Share::root(r, &r_root, read_def(), &s);
+    share.put(&mut f.store, true);
+    let snapshot = f.snapshot();
+
+    let mut index = GrantIndex::default();
+    index.evaluate(snapshot.store(), Grant::Keyed(share.proof.clone()));
+    assert_eq!(index.verdict(share.proof.id()), Some(&Verdict::Indexed(r)));
+    assert!(matches!(
+        Gate::new(r, true).admit(&snapshot, share.proof.clone()),
+        Gated::Land(Grant::Keyed(_))
+    ));
+    assert_eq!(
+        keyed_lands(&snapshot, &Grant::Keyed(share.proof.clone())),
+        Some(true)
+    );
+}
+
+/// No unrelated grant is admitted: a root outside R's own binding, a root
+/// that only an unrelated sibling entity of R's descriptor binds, any root of
+/// a non-collection descriptor with two policy carriers (no entity is its
+/// own), and a sibling's root on a collection descriptor are all refused, in the index
+/// and at the gate. Each refusal has its positive control beside it.
+#[test]
+fn no_unrelated_root_authorises_a_resource() {
+    use triblespace_core::capability::policy::resource_policy;
+    let mut f = Fixture::new();
+    let (r_root, sibling, stranger, s) = (pq(0x68), pq(0x6A), pq(0x6B), pq(0x65));
+    let r = secret_shaped(&mut f.store, &r_root, None);
+    // R2: R's shape plus an unrelated sibling entity binding `sibling`.
+    let r2 = secret_shaped(&mut f.store, &r_root, Some(&sibling));
+    // R3: two entities carrying the identical policy value. Still two
+    // carriers, so no entity is R3's own.
+    let r3 = secret_shaped(&mut f.store, &r_root, Some(&r_root));
+    // C2: a collection descriptor plus an unrelated sibling entity.
+    let c_binding =
+        quorum_binding(read_definition(), f.roots.iter().map(Signer::public_key), 1).unwrap();
+    let mut c2_facts = named_with_policies::<SimpleArchive>("c2", c_binding).facts().clone();
+    let other = quorum_binding(read_definition(), [sibling.public_key()], 1).unwrap();
+    c2_facts += entity! { resource_policy*: other }.facts().clone();
+    let c2 = CollectionHandle::new(f.store.put::<SimpleArchive, _>(c2_facts).unwrap().raw);
+
+    let own = Share::root(r, &r_root, read_def(), &s);
+    let foreign = Share::root(r, &stranger, read_def(), &s);
+    let by_sibling = Share::root(r2, &sibling, read_def(), &s);
+    let ambiguous_own = Share::root(r3, &r_root, read_def(), &s);
+    let collection_own = Share::root(c2, &f.roots[0], read_def(), &s);
+    let collection_sibling = Share::root(c2, &sibling, read_def(), &s);
+    let all = [&own, &foreign, &by_sibling, &ambiguous_own, &collection_own, &collection_sibling];
+    for share in all {
+        share.put(&mut f.store, true);
+    }
+    let snapshot = f.snapshot();
+    let judged = |share: &Share| {
+        let mut index = GrantIndex::default();
+        index.evaluate(snapshot.store(), Grant::Keyed(share.proof.clone()));
+        let gated = Gate::new(CollectionHandle::new(share.proof.resource().into_bytes()), true)
+            .admit(&snapshot, share.proof.clone());
+        (index.verdict(share.proof.id()).cloned(), matches!(gated, Gated::Land(_)))
+    };
+    assert_eq!(judged(&own), (Some(Verdict::Indexed(r)), true), "positive control");
+    assert_eq!(judged(&collection_own), (Some(Verdict::Indexed(c2)), true), "positive control");
+    for (share, why) in [
+        (&foreign, "a root outside R's binding"),
+        (&by_sibling, "a root only an unrelated sibling entity binds"),
+        (&ambiguous_own, "two carriers of one identical policy: no entity is R3's own"),
+        (&collection_sibling, "a sibling root on a collection descriptor"),
+    ] {
+        assert_eq!(judged(share), (Some(Verdict::Junk(Junk::Root)), false), "{why}");
+    }
 }
