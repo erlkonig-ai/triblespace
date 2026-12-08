@@ -249,6 +249,51 @@ fn a_keyed_proof_waits_for_its_signatures_then_settles() {
     assert_eq!(settles(&snapshot, &mut HashMap::new(), &waiting), Some(true));
 }
 
+/// A keyed grant waits for its descriptor, keys and signatures, as a v5 one
+/// waits for its descriptor, and not for its definitions: those are the
+/// index's to fetch from whoever lists R, and one this node never fetches
+/// (larger than policy metadata) must not keep a grant naming it from
+/// landing. Positive control: it does wait for a missing signature.
+#[test]
+fn a_keyed_proof_lands_without_its_definitions() {
+    let mut f = Fixture::new();
+    let s = pq(0x65);
+    let custom: Blob<SimpleArchive> =
+        entity! { capability_action: ACTION_READ, capability_delegate_action: ACTION_READ }
+            .facts()
+            .clone()
+            .to_blob();
+    let custom_handle = custom.get_handle().raw;
+    let share = Share::root(f.c, &f.roots[0], custom, &s);
+    for key in &share.keys {
+        f.store.put::<SigningPublicKey, _>(key.clone()).unwrap();
+    }
+    let snapshot = f.snapshot();
+    let Gated::Pending(waiting) = Gate::new(f.c, true).admit(&snapshot, share.proof.clone()) else {
+        panic!("control: its signature is not resident: it waits");
+    };
+    let needs = pending_needs(&waiting);
+    assert!(
+        needs.contains(&share.signatures[0].get_handle().raw),
+        "control"
+    );
+    assert!(
+        !needs.contains(&custom_handle),
+        "a keyed grant waits for its definition"
+    );
+    for signature in &share.signatures {
+        f.store
+            .put::<SigningSignature, _>(signature.clone())
+            .unwrap();
+    }
+    let snapshot = f.snapshot();
+    assert_eq!(
+        settles(&snapshot, &mut HashMap::new(), &waiting),
+        Some(true),
+        "its keys and signatures are resident, its definition is not"
+    );
+}
+
 /// Admission reads exactly what the observation indexed and pinned for C:
 /// two delegated shares from distinct roots of the 2-of-3 binding are
 /// `Met`; one share, or a share over another collection, is `Unmet`.
