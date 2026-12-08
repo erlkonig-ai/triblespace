@@ -562,7 +562,7 @@ where
     /// operations without disabling resident store access. No operation here
     /// implicitly creates a durable WANT.
     pub fn lazy(store: S, key: SigningKey, config: PeerConfig) -> Self {
-        let id = crate::identity::iroh_secret(&key).public().into();
+        let id = crate::identity::iroh_secret(&key).endpoint_id();
         let (sender, receiver, wiring) = host::wire(id);
         let store = Arc::new(Mutex::new(Some(store)));
         let pile = Arc::downgrade(&store);
@@ -598,7 +598,7 @@ where
     /// network identity to choose.
     pub fn local(store: S) -> Self {
         let key = SigningKey::from_bytes(&rand::random());
-        let id = crate::identity::iroh_secret(&key).public().into();
+        let id = crate::identity::iroh_secret(&key).endpoint_id();
         let (sender, receiver, _wiring) = host::wire(id);
         Self::assemble(store, sender, receiver, None, HostState::LocalOnly)
     }

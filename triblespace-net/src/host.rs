@@ -858,7 +858,7 @@ pub fn spawn<R>(
 where
     R: BlobStoreGet + Clone + Send + Sync + 'static,
 {
-    let id: EndpointId = iroh_secret(&key).public().into();
+    let id: EndpointId = iroh_secret(&key).endpoint_id();
     let (sender, receiver, wiring) = wire(id);
     let started = start(key, config, daemon_addresses, wiring)?;
     Ok((sender, receiver, started))
