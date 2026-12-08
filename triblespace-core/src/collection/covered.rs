@@ -1226,6 +1226,10 @@ impl<T: KeyedProofRead> KeyedProofRead for CoveredSnapshot<T> {
     ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
         self.inner.keyed_proofs(resource)
     }
+
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+        self.inner.keyed_proof_resources()
+    }
 }
 
 impl<T: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for CoveredSnapshot<T> {

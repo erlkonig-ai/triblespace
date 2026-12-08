@@ -562,6 +562,16 @@ impl KeyedProofRead for PileFileSnapshot {
     ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
         PileFileSnapshot::keyed_proofs(self, resource)
     }
+
+    /// The resources the replay index holds AUTH frames for.
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+        let mut resources = Vec::new();
+        self.keyed_frames
+            .infixes(&[KeyedFrameKind::Proof as u8], |resource: &[u8; 32]| {
+                resources.push(CapabilityResource::new(*resource));
+            });
+        Ok(resources)
+    }
 }
 
 #[cfg(test)]

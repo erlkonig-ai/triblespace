@@ -96,6 +96,11 @@ pub trait KeyedProofRead {
         &self,
         resource: CapabilityResource,
     ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError>;
+
+    /// Every resource at least one stored proof names, each once, in the
+    /// store's own order: how a reader finds resources that only keyed
+    /// grants mention. Naming is not trust; nothing is verified.
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError>;
 }
 
 impl<R: KeyedProofRead + ?Sized> KeyedProofRead for &R {
@@ -106,6 +111,10 @@ impl<R: KeyedProofRead + ?Sized> KeyedProofRead for &R {
         resource: CapabilityResource,
     ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
         (**self).keyed_proofs(resource)
+    }
+
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+        (**self).keyed_proof_resources()
     }
 }
 

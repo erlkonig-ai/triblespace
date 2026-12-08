@@ -64,7 +64,7 @@ use triblespace_core::capability::keyed::{KEYED_CAPABILITY_PROOF_MAGIC, KeyedCap
 use triblespace_core::capability::{
     CapabilityProof, CapabilityProofId, capability_action, capability_delegate_action,
 };
-use triblespace_core::collection::successor::ml_dsa_44_quorum_roots;
+use triblespace_core::collection::successor::ml_dsa_44_grant_roots;
 use triblespace_core::collection::{AdmissionPolicy, CollectionHandle};
 use triblespace_core::collection::descriptor::{
     ProofEvidenceError, name, resource_grant_policies, validate_proof_for_policies,
@@ -75,7 +75,6 @@ use triblespace_core::patch::{Blake3Merkle, Entry as PatchEntry, IdentitySchema,
 use triblespace_core::prelude::{exists, pattern};
 use triblespace_core::repo::{BlobStoreGet, BlobStoreList, CapabilityProofRead, StoreChanges};
 use triblespace_core::trible::TribleSet;
-use triblespace_core::capability::CapabilityResource;
 
 use triblespace_core::repo::KeyedProofRead;
 
@@ -319,9 +318,9 @@ impl GrantIndex {
     /// snapshot of the same store) when given; `changes` classifies what
     /// changed since then.
     ///
-    /// Keyed (v6) proofs are read per resource: those of every resource
-    /// with an entry when the store's proofs changed, else only of a
-    /// resource whose entry is new in this observation.
+    /// Keyed (v6) proofs are read per resource, for every resource the store
+    /// lists a keyed proof for, when the store's proofs changed. A resource
+    /// needs no entry first: one only keyed grants name is found too.
     pub(crate) fn observe<R>(
         snapshot: &R,
         active: &ActiveCollections,
@@ -335,7 +334,6 @@ impl GrantIndex {
             previous.is_none() || changes.contains(StoreChanges::CAPABILITY_PROOFS);
         let blobs_changed = previous.is_none() || changes.contains(StoreChanges::BLOBS);
         let mut index = previous.cloned().unwrap_or_default();
-        let before = index.resources.clone();
         if blobs_changed {
             // Waiting proofs one of whose handles became resident are judged
             // again; one still missing another handle waits on that.
@@ -380,18 +378,19 @@ impl GrantIndex {
                 Arc::new(ResourceGrants::rooted(&read_facts(snapshot, *raw))),
             ));
         }
-        // Keyed proofs name their resource, and the store reads them by it,
-        // each judged once. Reading adds no entry, so one pass covers every
-        // resource; an entry new here may have keyed proofs stored earlier.
-        let resources: Vec<RawHash> = index
-            .resources
-            .iter_ordered()
-            .filter(|raw| proofs_changed || before.get(*raw).is_none())
-            .copied()
-            .collect();
-        for raw in resources {
+        // Keyed proofs name their resource, and the store lists the
+        // resources they name: every keyed proof is read when the store's
+        // proofs change, whatever else names its resource, each judged once.
+        let resources = if proofs_changed {
+            snapshot
+                .keyed_proof_resources()
+                .map_err(anyhow::Error::new)?
+        } else {
+            Vec::new()
+        };
+        for resource in resources {
             let proofs = snapshot
-                .keyed_proofs(CapabilityResource::new(raw))
+                .keyed_proofs(resource)
                 .map_err(anyhow::Error::new)?;
             for proof in proofs {
                 if index.verdicts.get(&proof.id().raw).is_none() {
@@ -638,9 +637,10 @@ fn judge<R: BlobStoreGet>(
 }
 
 /// The verdict on a keyed proof whose descriptor, definitions, keys and
-/// signatures are all resident: its root must be a root of one of R's
-/// ML-DSA-44 quorum bindings and every signature in its chain must verify,
-/// with the same participation hardening as [`judge`]. Attenuation and the
+/// signatures are all resident: its root must be a root of one of the
+/// ML-DSA-44 quorum bindings of R's own entity (`ml_dsa_44_grant_roots`) and
+/// every signature in its chain must verify, with the same participation
+/// hardening as [`judge`]. Attenuation and the
 /// exact action stay admission's (`decide_authenticated_peer`), which
 /// verifies the supporting prefix of every proof it is given.
 fn judge_keyed<R: BlobStoreGet>(
@@ -651,7 +651,7 @@ fn judge_keyed<R: BlobStoreGet>(
     proof: &KeyedCapabilityProof,
 ) -> Verdict {
     if proof.resource().into_bytes() != resource.raw
-        || !ml_dsa_44_quorum_roots(descriptor).contains(&proof.root())
+        || !ml_dsa_44_grant_roots(descriptor).contains(&proof.root())
     {
         return Verdict::Junk(Junk::Root);
     }
@@ -758,7 +758,7 @@ impl Gate {
     /// keyed grants name, or its pile authority's. A kept proof whose
     /// descriptor, root key or any step's key or signature is not resident
     /// is pending, its signatures unchecked until they are. Once all are, it
-    /// lands if it starts at a root of one of R's ML-DSA-44 quorum bindings
+    /// lands if it starts at a root of one of R's own ML-DSA-44 quorum bindings
     /// and every signature verifies; otherwise it is skipped. The exact
     /// action stays admission's.
     fn admit_keyed<R: BlobStoreGet>(
@@ -1106,7 +1106,7 @@ fn settles<R: BlobStoreGet>(
 
 /// Whether a keyed grant over R lands: `None` while R's descriptor or any
 /// key or signature its chain names is not resident, else whether it starts
-/// at a root of one of R's ML-DSA-44 quorum bindings and every signature
+/// at a root of one of R's own ML-DSA-44 quorum bindings and every signature
 /// verifies. A v5 grant is not decided here.
 fn keyed_lands<R: BlobStoreGet>(snapshot: &StoreSnapshot<R>, grant: &Grant) -> Option<bool> {
     let Grant::Keyed(proof) = grant else {
@@ -1124,7 +1124,7 @@ fn keyed_lands<R: BlobStoreGet>(snapshot: &StoreSnapshot<R>, grant: &Grant) -> O
         .try_from_blob::<TribleSet>()
         .unwrap_or_default();
     Some(
-        ml_dsa_44_quorum_roots(&facts).contains(&proof.root())
+        ml_dsa_44_grant_roots(&facts).contains(&proof.root())
             && proof.verify_signatures(snapshot.store()).is_ok(),
     )
 }

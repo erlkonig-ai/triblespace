@@ -171,6 +171,12 @@ impl<R: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedPro
     ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
         self.inner.keyed_proofs(resource)
     }
+
+    fn keyed_proof_resources(
+        &self,
+    ) -> Result<Vec<triblespace_core::capability::CapabilityResource>, Self::KeyedProofsError> {
+        self.inner.keyed_proof_resources()
+    }
 }
 
 impl<R: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCommitRead

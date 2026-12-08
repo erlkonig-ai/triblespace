@@ -159,6 +159,17 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
     );
     let foreign = reopened.keyed_proofs(other.handle().into()).unwrap();
     assert_eq!(foreign.len(), 1);
+    // Every resource a stored proof names is listed, each once.
+    let sorted = |mut resources: Vec<CapabilityResource>| {
+        resources.sort();
+        resources
+    };
+    let proof_resources = sorted(vec![successor.handle().into(), other.handle().into()]);
+    assert_eq!(
+        sorted(reopened.keyed_proof_resources().unwrap()),
+        proof_resources
+    );
+    assert!(before.keyed_proof_resources().unwrap().is_empty());
     assert_eq!(
         decide_write(&reopened, successor.handle(), commit, &proofs),
         QuorumOutcome::Unmet
@@ -199,6 +210,11 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
     assert_eq!(
         after_proof.changes_since(&reopened),
         StoreChanges::CAPABILITY_PROOFS
+    );
+    // A second proof over the same resource does not list it twice.
+    assert_eq!(
+        sorted(after_proof.keyed_proof_resources().unwrap()),
+        proof_resources
     );
     let mut scoped = StoreDependencies::default();
     scoped

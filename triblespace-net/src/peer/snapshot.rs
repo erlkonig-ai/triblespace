@@ -476,6 +476,12 @@ where
     ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
         self.frozen.keyed_proofs(resource)
     }
+
+    fn keyed_proof_resources(
+        &self,
+    ) -> Result<Vec<triblespace_core::capability::CapabilityResource>, Self::KeyedProofsError> {
+        self.frozen.keyed_proof_resources()
+    }
 }
 
 impl<S: SnapshotSource> triblespace_core::repo::KeyedCommitRead for PeerSnapshot<S>
