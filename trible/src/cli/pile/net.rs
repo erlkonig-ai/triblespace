@@ -477,17 +477,35 @@ fn run_selection(pile_path: PathBuf, key_path: Option<PathBuf>) -> Result<()> {
     result.and(close)
 }
 
+/// What to tell the operator when the node key file is missing.
+enum MissingKey {
+    /// `net identity` asks which endpoint a key file would be, so it may
+    /// name the command that makes a typed one.
+    SuggestInit,
+    /// `net sync` runs as an existing identity. A missing one is reported,
+    /// never answered with advice to generate a replacement.
+    ReportOnly,
+}
+
 /// Load the key file a node runs as, once, through core's validated loader:
 /// a typed file of any scheme, or an untyped legacy file recognised by its
 /// exact shape. Nothing is created, and no scheme is inferred from a length.
-fn load_node_key(path: &Path) -> Result<LoadedKey> {
+fn load_node_key(path: &Path, missing: MissingKey) -> Result<LoadedKey> {
     use triblespace_core::signing_key_file::Error;
     signing_key_file::load_any(path).map_err(|error| match error {
-        Error::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound => anyhow!(
-            "{error}; no key is created here. Create a typed node key with \
-             `trible pile signing-key init --scheme ml-dsa-44 --key {} <PILE>`",
-            path.display()
-        ),
+        Error::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
+            match missing {
+                MissingKey::SuggestInit => anyhow!(
+                    "{error}; no key is created here. Create a typed node key with \
+                     `trible pile signing-key init --scheme ml-dsa-44 --key {} <PILE>`",
+                    path.display()
+                ),
+                MissingKey::ReportOnly => anyhow!(
+                    "{error}; nothing was created. `net sync` runs as an existing node key \
+                     and does not replace a missing one"
+                ),
+            }
+        }
         error => error.into(),
     })
 }
@@ -532,7 +550,7 @@ fn run_identity(key: Option<PathBuf>) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let default_anchor = cwd.join("identity.pile");
     let path = signing_key_file::resolve_path(key.as_deref(), &default_anchor);
-    let key = load_node_key(&path)?;
+    let key = load_node_key(&path, MissingKey::SuggestInit)?;
     let description = describe_node_key(&path, &key);
     let endpoint = node_endpoint(&path, key)?.endpoint_id();
     println!("node: {endpoint}");
@@ -649,7 +667,7 @@ fn run_sync(
 ) -> Result<()> {
     let provider_publication_budget = config.provider_publication_budget;
     let key_path = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
-    let key = match load_node_key(&key_path)? {
+    let key = match load_node_key(&key_path, MissingKey::ReportOnly)? {
         LoadedKey::Legacy(key) => key,
         typed @ LoadedKey::Typed(_) => {
             let description = describe_node_key(&key_path, &typed);

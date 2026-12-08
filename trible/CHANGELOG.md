@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   counts `keyed-commits=` and `keyed-attaches=`, and a collection holding
   only keyed commits is found.
 
+- `pile net sync` with a missing node key file names the path, says nothing
+  was created and gives no advice to generate a key; only `net identity`
+  names `signing-key init`.
+
 - `pile net identity` and `pile net sync` load the node key file once with
   Core's `load_any`. For a typed ML-DSA-44 file, `identity` prints the file's
   own handle as `node:`, the id Net's `endpoint_identity_of` gives the same
