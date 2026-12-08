@@ -409,6 +409,7 @@ pub struct CarrySource {
 ///
 /// For each pair in `pairs`: every COMMIT of a collection other than
 /// `target` whose [`carried_pair`] is exactly that pair, in record-id order.
+/// Only commits whose stated pair is one of `pairs` are verified.
 /// Adoption records no provenance (the adopter signs only the act of
 /// adoption), so original authors are resolved here, not recorded. Content
 /// asserted identically in several collections, or by several signers,
@@ -433,15 +434,17 @@ where
         if commit.collection() == target {
             continue;
         }
+        // Compare the stated pair first; only a candidate is verified.
+        if !pairs.contains(&(commit.data(), commit.metadata())) {
+            continue;
+        }
         let Some(pair) = carried_pair(&commit) else {
             continue;
         };
-        if pairs.contains(&pair) {
-            resolved.entry(pair).or_default().insert(CarrySource {
-                commit: commit.fingerprint(),
-                author: commit.public_key().raw,
-            });
-        }
+        resolved.entry(pair).or_default().insert(CarrySource {
+            commit: commit.fingerprint(),
+            author: commit.public_key().raw,
+        });
     }
     Ok(resolved
         .into_iter()

@@ -1439,14 +1439,20 @@ fn run_list(
             .snapshot()
             .map_err(|e| anyhow!("pile snapshot: {e:?}"))?;
         let mut refs = referenced_collections(&snapshot)?;
-        // Listing counts raw references, regardless of WRITE admission. Keep
-        // this union here: legacy record consumers (including migrations) do
-        // not gain support for another grammar merely because we can list it.
-        for collection in snapshot.keyed_commit_collections() {
+        // Listing counts raw references, regardless of WRITE admission, over
+        // core's named set. Legacy record consumers (including migrations)
+        // keep CollectionRead's narrower set; they do not gain support for
+        // another grammar merely because we can list it.
+        for collection in snapshot.named_collections() {
             let commits = snapshot
                 .keyed_commits(collection)
                 .map_err(|e| anyhow!("decode keyed collection claims: {e:?}"))?;
-            refs.entry(collection).or_default().commits += commits.len();
+            let attaches = snapshot
+                .keyed_attaches(collection)
+                .map_err(|e| anyhow!("decode keyed attaches: {e:?}"))?;
+            let row = refs.entry(collection).or_default();
+            row.commits += commits.len();
+            row.attaches += attaches.len();
         }
         let mut rows = enumerate_references(&snapshot, refs);
         if !collections.is_empty() {
@@ -1989,10 +1995,11 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         let snapshot = pile
             .snapshot()
             .map_err(|e| anyhow!("pile snapshot: {e:?}"))?;
-        // A keyed successor may hold no legacy record at all; count its keyed
-        // commits as a row so it resolves like any other collection.
+        // A collection may be named by no legacy record at all (only keyed
+        // commits or keyed attaches). Core's named set covers every grammar;
+        // each collection gets a row so it resolves like any other.
         let mut refs = referenced_collections(&snapshot)?;
-        for collection in snapshot.keyed_commit_collections() {
+        for collection in snapshot.named_collections() {
             refs.entry(collection).or_default();
         }
         let rows = enumerate_references(&snapshot, refs);
@@ -2102,7 +2109,13 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         // as a failure. Keyed carried content has its sources and original
         // authors resolved (not recorded) through the migration module's one
         // definition of carried.
-        let pairs: BTreeSet<CommitPair> = keyed_commits
+        // Only the keyed commits the limit lets through are resolved.
+        let shown = if limit == 0 {
+            keyed_commits.len()
+        } else {
+            limit.saturating_sub(printed).min(keyed_commits.len())
+        };
+        let pairs: BTreeSet<CommitPair> = keyed_commits[..shown]
             .iter()
             .map(|commit| (commit.data(), commit.metadata()))
             .collect();

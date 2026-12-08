@@ -279,15 +279,19 @@ impl PileFileSnapshot {
     /// name?", for listing and lookup. Naming is not trust: no frame is read
     /// and nothing is verified.
     ///
-    /// This is deliberately not [`CollectionRead::collections`], which
-    /// answers what legacy record consumers (derivation, registration,
+    /// This is deliberately not
+    /// [`CollectionRead::collections`](crate::collection::CollectionRead::collections),
+    /// which answers what legacy record consumers (derivation, registration,
     /// migration, sync hydration) may discover and keeps keyed COMMIT
     /// collections out of that grammar (decided in 5df826c0, pinned by
     /// `keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen`).
     /// The two answer different questions; do not unify them.
     pub fn named_collections(&self) -> Vec<CollectionHandle> {
-        // Red stub: the legacy set only.
-        crate::collection::CollectionRead::collections(self).unwrap_or_default()
+        let mut collections: std::collections::BTreeSet<CollectionHandle> =
+            self.collection_records.collections().into_iter().collect();
+        collections.extend(self.keyed_attach_collections());
+        collections.extend(self.keyed_commit_collections());
+        collections.into_iter().collect()
     }
 
     /// Every attached collection a keyed ATTACH frame names, in handle
