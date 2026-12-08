@@ -188,3 +188,44 @@ fn sync_refuses_a_typed_key_it_cannot_configure_under() {
         "the pile is untouched"
     );
 }
+
+#[test]
+fn sync_on_a_missing_key_creates_nothing_and_gives_no_generation_advice() {
+    let directory = tempfile::tempdir().unwrap();
+    let pile = directory.path().join("scratch.pile");
+    std::fs::File::create(&pile).unwrap();
+    let path = directory.path().join("absent.key");
+    let pile_before = std::fs::read(&pile).unwrap();
+
+    let output = trible(
+        &["pile", "net", "sync", "--duration", "1", "--key"],
+        &[&path, &pile],
+    );
+    assert!(
+        !output.status.success(),
+        "stdout:\n{}",
+        text(&output.stdout)
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains(&path.display().to_string()),
+        "the error names the file; {stderr}"
+    );
+    assert!(
+        stderr.contains("nothing was created"),
+        "the error says nothing was created; {stderr}"
+    );
+    assert!(!path.exists(), "sync created {}", path.display());
+    // A missing existing identity is never answered with "generate a
+    // replacement", and sync could not run on a typed key anyway.
+    assert!(
+        !stderr.contains("signing-key init") && !stderr.to_lowercase().contains("create a"),
+        "no generation advice; {stderr}"
+    );
+    assert!(!stderr.contains("node: "), "no endpoint started; {stderr}");
+    assert_eq!(
+        std::fs::read(&pile).unwrap(),
+        pile_before,
+        "the pile is untouched"
+    );
+}
