@@ -1809,7 +1809,7 @@ mod tests {
     use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
     use triblespace_core::collection::{
         ACTION_READ, AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
-        KIND_COLLECTION_DESCRIPTOR, private_policy, read_capability, write_capability,
+        KIND_COLLECTION_DESCRIPTOR, private_policy, read_capability,
     };
     use triblespace_core::metadata;
     use triblespace_core::patch::Entry as PatchEntry;
@@ -1863,7 +1863,10 @@ mod tests {
         use triblespace_core::signing::Signer;
         let action = if write { ACTION_WRITE } else { ACTION_READ };
         // The definition core's READ and WRITE policies bind.
-        let definition = entity! { capability_action: action }.facts().clone().to_blob();
+        let definition = entity! { capability_action: action }
+            .facts()
+            .clone()
+            .to_blob();
         let root = Signer::ml_dsa_44_from_seed(&root.to_bytes()).unwrap();
         let subject = Signer::ml_dsa_44_from_seed(&subject.to_bytes()).unwrap();
         let (proof, signature) = triblespace_core::capability::keyed::KeyedCapabilityProof::new(
@@ -2045,8 +2048,12 @@ mod tests {
             for key in &grant.keys {
                 store.put::<SigningPublicKey, _>(key.clone()).unwrap();
             }
-            store.put::<SigningSignature, _>(grant.signature.clone()).unwrap();
-            store.put::<SimpleArchive, _>(grant.definition.clone()).unwrap();
+            store
+                .put::<SigningSignature, _>(grant.signature.clone())
+                .unwrap();
+            store
+                .put::<SimpleArchive, _>(grant.definition.clone())
+                .unwrap();
             store.insert_keyed_proof(&grant.proof).unwrap();
             self.observe();
         }
@@ -2117,8 +2124,7 @@ mod tests {
     }
 
     use crate::recon::{
-        FRAME_CREDENTIAL, FRAME_PEER_ACCEPT, FRAME_PEER_FLAGS, FRAME_PEER_REFUSE,
-        FRAME_PEER_REQUEST, FRAME_UNPEER,
+        FRAME_PEER_ACCEPT, FRAME_PEER_FLAGS, FRAME_PEER_REFUSE, FRAME_PEER_REQUEST, FRAME_UNPEER,
     };
 
     /// The owner selects C and asks a reader that holds C without selecting
@@ -3009,17 +3015,13 @@ mod tests {
     #[test]
     fn a_reserved_slot_dials_a_named_unconnected_grantee_past_a_full_set() {
         let mut node = Node::new(80);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(node.key.verifying_key()),
-            AdmissionPolicy::direct(node.key.verifying_key()),
-        );
-        let collection = node.hold(policy.clone());
+        let bindings = root_bindings(&[&node.key], &[&node.key]);
+        let collection = node.hold_bound(bindings.clone());
         let mut unread = Vec::new();
         for (index, byte) in (81..86).enumerate() {
             let grantee = key(byte);
-            let proof = grant(&node.key, &grantee, read_capability(), collection);
-            node.learn(proof);
-            let (link, frames) = Link::detached(10 + index as u64, handle(&grantee));
+            node.learn_keyed(&keyed(&node.key, &grantee, false, collection));
+            let (link, frames) = Link::detached(10 + index as u64, pq_id(&grantee));
             node.peerings.event(ReconEvent::Opened(link));
             unread.push(frames);
         }
@@ -3030,18 +3032,18 @@ mod tests {
         assert_eq!(asked(&node), MAX_ASKED, "the asked set is full");
 
         let mut newcomer = Node::new(87);
-        assert_eq!(newcomer.hold(policy), collection);
-        let to_newcomer = grant(&node.key, &newcomer.key, read_capability(), collection);
-        newcomer.learn(to_newcomer.clone());
+        assert_eq!(newcomer.hold_bound(bindings), collection);
+        let to_newcomer = keyed(&node.key, &newcomer.key, false, collection);
+        newcomer.learn_keyed(&to_newcomer);
         newcomer.select(collection, true);
-        node.learn(to_newcomer);
+        node.learn_keyed(&to_newcomer);
         assert_eq!(
             node.peerings.fill(now + PEERING_TICK),
             [newcomer.id()],
             "the named, unconnected grantee is dialled past the full set"
         );
         let later = key(88);
-        node.learn(grant(&node.key, &later, read_capability(), collection));
+        node.learn_keyed(&keyed(&node.key, &later, false, collection));
         assert!(
             node.peerings.fill(now + PEERING_TICK * 2).is_empty(),
             "one reserved slot: the next grantee waits"
@@ -3056,12 +3058,20 @@ mod tests {
         assert!(node.peerings.fill(now + PEERING_TICK * 3).is_empty(), "not before the interval");
         assert_eq!(
             node.peerings.fill(now + PEERING_TICK + MIN_RESHUFFLE_INTERVAL),
-            [handle(&later)],
+            [pq_id(&later)],
             "the slot moves on to the next named, unconnected grantee"
         );
+        // The newcomer READs C, so its own pull stands: the node withdraws
+        // only its choice, clearing its receive flag, and the peering moves
+        // to the places others asked for.
         let carried = carry(&mut node, &mut newcomer, &mut wire);
-        assert!(kinds(&carried).contains(&("left", FRAME_UNPEER)), "{:?}", kinds(&carried));
-        assert!(!peering(&node, newcomer.id()).is_some_and(|peering| peering.peered));
+        assert_eq!(kinds(&carried), [("left", FRAME_PEER_FLAGS)]);
+        let left = peering(&node, newcomer.id()).unwrap();
+        assert!(
+            left.peered && !left.asked && left.sends && !left.receives,
+            "{left:?}"
+        );
+        assert!(peering(&newcomer, node.id()).unwrap().receives);
         assert_eq!(asked(&node), MAX_ASKED, "the five regular neighbours stay");
     }
 
@@ -3127,6 +3137,17 @@ mod tests {
     /// proof forest is not stored yet.) No grantees, no binding.
     fn owner(grantees: std::ops::Range<u8>) -> (Node, CollectionHandle) {
         let readers = grantees.map(key).collect::<Vec<_>>();
+        let readers = readers.iter().collect::<Vec<_>>();
+        owner_bound(root_bindings(&readers, &[]))
+    }
+
+    /// [`owner`], whose own ML-DSA-44 key is a READ root of C too, so it can
+    /// grant READ by keyed proof ([`keyed`]).
+    fn granting_owner(grantees: std::ops::Range<u8>) -> (Node, CollectionHandle) {
+        let readers = std::iter::once(80)
+            .chain(grantees)
+            .map(key)
+            .collect::<Vec<_>>();
         let readers = readers.iter().collect::<Vec<_>>();
         owner_bound(root_bindings(&readers, &[]))
     }
@@ -3254,17 +3275,16 @@ mod tests {
     /// the freed slot would go to a further participant.
     #[test]
     fn a_swap_never_takes_the_reserved_holder() {
-        let (mut node, collection) = owner(100..105);
+        let (mut node, collection) = granting_owner(100..105);
         let mut links = Vec::new();
         for byte in 100..105 {
             links.push(open(&mut node, byte.into(), byte).0);
         }
         let now = crate::clock::mono_now();
         assert!(node.peerings.fill(now).is_empty());
-        let holder = handle(&key(105));
+        let holder = pq_id(&key(105));
         for byte in 105..110 {
-            let proof = grant(&node.key, &key(byte), read_capability(), collection);
-            node.learn(proof);
+            node.learn_keyed(&keyed(&node.key, &key(byte), false, collection));
             if byte == 105 {
                 assert_eq!(node.peerings.fill(now), [holder]);
             }
@@ -3375,7 +3395,7 @@ mod tests {
     /// the next participant no connection reaches is dialled.
     #[test]
     fn a_silent_reserved_holder_gives_its_slot_up_when_the_swap_is_due() {
-        let (mut node, collection) = owner(100..105);
+        let (mut node, collection) = granting_owner(100..105);
         let links = (100..105)
             .map(|byte| open(&mut node, byte.into(), byte))
             .collect::<Vec<_>>();
@@ -3384,14 +3404,13 @@ mod tests {
         for (link, _) in &links {
             accept(&mut node, collection, link);
         }
-        node.learn(grant(&node.key, &key(105), read_capability(), collection));
-        let holder = handle(&key(105));
+        node.learn_keyed(&keyed(&node.key, &key(105), false, collection));
+        let holder = pq_id(&key(105));
         assert_eq!(node.peerings.fill(now), [holder]);
         let mut end = open(&mut node, 105, 105);
         assert_eq!(sent(&mut end), [FRAME_PEER_REQUEST]);
         for byte in [106, 107] {
-            let proof = grant(&node.key, &key(byte), read_capability(), collection);
-            node.learn(proof);
+            node.learn_keyed(&keyed(&node.key, &key(byte), false, collection));
         }
         for second in [1, 100, 599] {
             assert!(node.peerings.fill(now + PEERING_TICK * second).is_empty());
