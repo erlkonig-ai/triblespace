@@ -389,6 +389,8 @@ impl MigrationSurvey {
 /// neither a source nor an author. This is the one definition of what a
 /// COMMIT carries; [`survey`] and [`resolve_sources`] both decide through it.
 pub fn carried_pair(commit: &CollectionCommit) -> Option<CommitPair> {
+    #[cfg(test)]
+    tests::VERIFICATIONS.with(|count| count.set(count.get() + 1));
     commit.verify_strict().ok()?;
     Some((commit.data(), commit.metadata()))
 }
@@ -774,6 +776,17 @@ mod tests {
     use crate::repo::memoryrepo::MemoryRepo;
     use crate::repo::SnapshotSource;
     use crate::trible::Fragment;
+
+    thread_local! {
+        /// Signature checks [`carried_pair`] made on this thread; tests read
+        /// the difference across one call.
+        pub(super) static VERIFICATIONS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    fn verifications() -> usize {
+        VERIFICATIONS.with(std::cell::Cell::get)
+    }
 
     fn signer(byte: u8) -> SigningKey {
         SigningKey::from_bytes(&[byte; 32])
@@ -1492,5 +1505,99 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// Resolving sources verifies only the commits whose content pair is one
+    /// of those asked about, and the result is the same as verifying all.
+    ///
+    /// Three legacy commits in the source, plus one whose signature is
+    /// broken and whose pair nobody asks about. Asking about one pair checks
+    /// one signature; the broken, non-matching commit is neither verified
+    /// nor reported. A broken commit over the asked-about pair is verified
+    /// and still not reported.
+    #[test]
+    fn resolving_sources_verifies_only_commits_whose_pair_matches() {
+        let Cutover {
+            mut store,
+            old,
+            new,
+            old_key,
+            ..
+        } = cutover(&[]);
+        let wanted = store.commit(old, &old_key, row(0x11)).unwrap();
+        store.commit(old, &old_key, row(0x22)).unwrap();
+        store.commit(old, &old_key, row(0x33)).unwrap();
+        let forge = |data: [u8; 32]| {
+            let genuine = CollectionCommit::sign(
+                &signer(3),
+                old.handle(),
+                Inline::new(data),
+                Inline::new([0x00; 32]),
+            );
+            let (r, s) = genuine.signature();
+            let mut broken = s.raw;
+            broken[0] ^= 0x01;
+            CollectionCommit::from_parts(
+                genuine.collection(),
+                genuine.data(),
+                genuine.metadata(),
+                genuine.public_key(),
+                r,
+                Inline::new(broken),
+            )
+        };
+        store
+            .insert(CollectionRecord::Commit(forge([0xCD; 32])))
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let pair = (wanted.data(), wanted.metadata());
+        let pairs: BTreeSet<CommitPair> = [pair].into_iter().collect();
+
+        let before = verifications();
+        let resolved = resolve_sources(&snapshot, new.handle(), &pairs).unwrap();
+        assert_eq!(
+            verifications() - before,
+            1,
+            "only the matching commit is verified"
+        );
+        assert_eq!(
+            resolved.get(&pair).map(Vec::as_slice),
+            Some(
+                &[CarrySource {
+                    commit: wanted.fingerprint(),
+                    author: old_key.verifying_key().to_bytes(),
+                }][..]
+            )
+        );
+        assert_eq!(resolved.len(), 1);
+
+        // An invalid commit over the asked-about pair is a candidate: it is
+        // verified, and its failed verification keeps it out of the result.
+        let forged_match = {
+            let genuine = CollectionCommit::sign(&signer(4), old.handle(), pair.0, pair.1);
+            let (r, s) = genuine.signature();
+            let mut broken = s.raw;
+            broken[0] ^= 0x01;
+            CollectionCommit::from_parts(
+                genuine.collection(),
+                genuine.data(),
+                genuine.metadata(),
+                genuine.public_key(),
+                r,
+                Inline::new(broken),
+            )
+        };
+        store
+            .insert(CollectionRecord::Commit(forged_match))
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let before = verifications();
+        let again = resolve_sources(&snapshot, new.handle(), &pairs).unwrap();
+        assert_eq!(
+            verifications() - before,
+            2,
+            "both commits over the pair are verified"
+        );
+        assert_eq!(again, resolved, "the invalid one is not a source");
     }
 }

@@ -275,3 +275,36 @@ fn legacy_only_before_and_after_reopen() {
 fn mixed_grammars_before_and_after_reopen() {
     fixture(true, true);
 }
+
+#[test]
+fn a_collection_named_only_by_a_keyed_attach_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-attach-only.pile");
+    std::fs::File::create(&path).unwrap();
+    let host = SigningKey::from_bytes(&[95; 32]);
+    let writer = Signer::ml_dsa_44_from_seed(&[96; 32]).unwrap();
+    let mut pile = Pile::open_as(&path, host.verifying_key()).unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [writer.public_key()],
+        1,
+    )
+    .unwrap();
+    let attached =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("listed-attach-only", binding),
+        )
+        .unwrap();
+    pile.attach_keyed(
+        &writer,
+        attached.handle(),
+        triblespace_core::inline::Inline::new([0x55; 32]),
+        triblespace_core::inline::Inline::new([0xAB; 32]),
+    )
+    .unwrap();
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let output = list(&path, &[]);
+    assert_eq!(record_count(&output, attached.handle()), 1);
+}

@@ -304,3 +304,43 @@ fn log_finds_a_collection_holding_only_keyed_records() {
     assert_eq!(line["signature"], "ok");
     assert!(output.contains("keyed-commits=1"), "{output}");
 }
+
+#[test]
+fn log_finds_a_collection_named_only_by_a_keyed_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-attach-only.pile");
+    std::fs::File::create(&path).unwrap();
+    let host = SigningKey::from_bytes(&[93; 32]);
+    let writer = Signer::ml_dsa_44_from_seed(&[94; 32]).unwrap();
+    let mut pile = Pile::open_as(&path, host.verifying_key()).unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [writer.public_key()],
+        1,
+    )
+    .unwrap();
+    let attached =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("attached-only", binding),
+        )
+        .unwrap();
+    // The collection's only record is one keyed ATTACH naming it.
+    let attach = pile
+        .attach_keyed(
+            &writer,
+            attached.handle(),
+            Inline::new([0x55; 32]),
+            Inline::new([0xAB; 32]),
+        )
+        .unwrap();
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let output = log(&path, &format!("blake3:{}", lower(attached.handle().raw)));
+    assert!(output.contains("keyed-attaches=1"), "{output}");
+    assert!(output.contains("keyed-commits=0"), "{output}");
+    let line = line_of(&output, &id(attach.fingerprint()));
+    assert_eq!(line["kind"], "keyed-attach", "{}", line["line"]);
+    assert_eq!(line["node"], "55".repeat(32));
+    assert_eq!(line["signature"], "ok");
+}
