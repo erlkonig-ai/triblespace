@@ -449,13 +449,19 @@ impl<R> StoreSnapshot<R> {
                 .blob_locators()
                 .map_err(|error| anyhow::anyhow!("cannot observe bearer locators: {error:?}"))?,
         };
-        // The selection lives in the configuration collection, whose writes
-        // are records.
+        // The selection lives in the configuration collection. Its commits are
+        // collection records, whose descriptors, payloads, key blobs, and
+        // signatures are blobs, and whose delegated WRITE authority can arrive
+        // as capability proofs; only WANT-only or empty changes keep the
+        // previous configuration view intact.
+        let config_may_have_changed = changes.contains(StoreChanges::COLLECTION_RECORDS)
+            || changes.contains(StoreChanges::BLOBS)
+            || changes.contains(StoreChanges::CAPABILITY_PROOFS);
         let config = match previous {
             Some(previous)
                 if previous_store.is_some()
                     && previous.authority == authority
-                    && !changes.contains(StoreChanges::COLLECTION_RECORDS) =>
+                    && !config_may_have_changed =>
             {
                 previous.config.clone()
             }

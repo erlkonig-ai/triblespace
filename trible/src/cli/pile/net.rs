@@ -1297,6 +1297,27 @@ fn run_health(
                     .view::<UnionArchive<OrderedUniverse>>()?;
                 let latest = snapshot.attached(latest)?.view::<LwwIndex>()?.query()?;
                 let mut count = 0;
+                let mut print_report = |report: Id, node: Id, session: Id, endpoint: [u8; 32], created_end: i128| {
+                    count += 1;
+                    let age = now.saturating_sub(created_end).max(0) / 1_000_000_000;
+                    let stale_at = created_end
+                        .saturating_add(i128::from(max_age) * 1_000_000_000);
+                    let fresh = created_end <= now && now < stale_at;
+                    println!(
+                        "node {}: {} (report {age}s ago)",
+                        hex::encode(endpoint),
+                        if now < created_end {
+                            "UNKNOWN — report is in the future"
+                        } else if fresh {
+                            "fresh observation"
+                        } else {
+                            "STALE — current health unknown"
+                        }
+                    );
+                    if fresh {
+                        print_health_report_conditions(&facts, report, node, session);
+                    }
+                };
                 for (report, node, session, endpoint, created) in find!(
                     (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
                      created: (i128, i128)),
@@ -1310,27 +1331,22 @@ fn run_health(
                         latest.has(report),
                     )
                 ) {
-                    count += 1;
-                    let age = now.saturating_sub(created.1).max(0) / 1_000_000_000;
-                    let stale_at = created
-                        .1
-                        .saturating_add(i128::from(max_age) * 1_000_000_000);
-                    let fresh = created.1 <= now && now < stale_at;
-                    println!(
-                        "node {}: {} (report {age}s ago)",
-                        hex::encode(endpoint.as_bytes()),
-                        if now < created.1 {
-                            "UNKNOWN — report is in the future"
-                        } else if fresh {
-                            "fresh observation"
-                        } else {
-                            "STALE — current health unknown"
-                        }
-                    );
-                    if !fresh {
-                        continue;
-                    }
-                    print_health_report_conditions(&facts, report, node, session);
+                    print_report(report, node, session, endpoint.to_bytes(), created.1);
+                }
+                for (report, node, session, endpoint, created) in find!(
+                    (report: Id, node: Id, session: Id, endpoint: triblespace_core::capability::keyed::Principal,
+                     created: (i128, i128)),
+                    and!(
+                        pattern!(&facts, [
+                            { ?report @ metadata::tag: &KIND_REPORT, attrs::node: ?node,
+                              attrs::session: ?session,
+                              metadata::created_at: ?created },
+                            { ?node @ attrs::endpoint_key: ?endpoint },
+                        ]),
+                        latest.has(report),
+                    )
+                ) {
+                    print_report(report, node, session, endpoint.raw, created.1);
                 }
                 if count == 0 {
                     println!("Swarm health: not observed. Enable sync --health with this node key.");
