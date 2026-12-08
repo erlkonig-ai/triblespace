@@ -29,6 +29,24 @@
 //! a precondition here (JP, 7 Dec 2026, #general 22:12: likely replaced by
 //! watching the old collections after the switch).
 //!
+//! The coordinator's own journal is consulted before any host's (Astra's
+//! review 267f6f82). A recorded `rollback` stops D, even when no host has
+//! its `intent rollback` yet; [`rollback`] again continues it. Any
+//! `D-acknowledged` means forward only, whatever the hosts' journals show
+//! now, so a host that returns with a stale but valid journal from before D
+//! cannot turn the colony back. A failed read-back after D was written is
+//! reported as a possible write, and recovery from it is forward.
+//!
+//! Where that stops (Astra, 91e96619): ordinary process interruption with
+//! intact durable journals is covered. If the first host's synced D is lost
+//! because an older valid journal was restored there before any coordinator
+//! acknowledgement, the surviving records are identical to the pre-D case,
+//! and the API can then permit rollback. A failed read-back alone does not
+//! erase D: if the host returns with its intact journal, recovery stays
+//! forward only. After a recorded rollback, a fresh attempt needs a new
+//! manifest identity and a new coordinator journal; under this M the
+//! coordinator never writes D again.
+//!
 //! Additional manifest lines the coordinator reads (the switch ignores them):
 //!
 //! ```text
@@ -250,6 +268,18 @@ pub enum CoordinatorError {
     Host { host: String, error: SwitchError },
     /// C6 may not start yet.
     NotDecided { reason: String },
+    /// The coordinator's journal records a rollback: D is refused under
+    /// this M. A rollback that has not reached every host is continued by
+    /// [`rollback`].
+    RolledBack { authorised_by: String },
+    /// The coordinator's journal acknowledges D on `host`: rollback is
+    /// refused, whatever any host's journal shows now.
+    Acknowledged { host: String },
+    /// `host`'s journal did not read back holding `forward-only` after D was
+    /// written there or found there. NOT "nothing written": this invocation
+    /// may have written D on `host` and on earlier hosts, and recovery is
+    /// forward only.
+    ReadBack { host: String, reason: String },
 }
 
 impl fmt::Display for CoordinatorError {
@@ -274,6 +304,22 @@ impl fmt::Display for CoordinatorError {
             }
             Self::Host { host, error } => write!(f, "{host}: {error}"),
             Self::NotDecided { reason } => write!(f, "C6 may not start: {reason}"),
+            Self::RolledBack { authorised_by } => write!(
+                f,
+                "the coordinator journal records a rollback by {authorised_by}: D refused, \
+                 nothing written; run rollback again to continue it"
+            ),
+            Self::Acknowledged { host } => write!(
+                f,
+                "the coordinator journal acknowledges D on {host}: rollback refused, \
+                 nothing written; the colony only goes forward"
+            ),
+            Self::ReadBack { host, reason } => write!(
+                f,
+                "{host}: forward-only did not read back ({reason}); D may be written on \
+                 {host} and on earlier hosts, so the colony only goes forward: run advance \
+                 again once {host} reads back"
+            ),
         }
     }
 }
@@ -379,6 +425,22 @@ struct Held {
 }
 
 impl Held {
+    /// Who authorised the first rollback the journal records, if any.
+    fn rolled_back(&self) -> Option<&str> {
+        self.entries.iter().find_map(|entry| match entry {
+            Entry::Rollback { authorised_by } => Some(authorised_by.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The first host whose D the journal acknowledges, if any.
+    fn first_acknowledged(&self) -> Option<&str> {
+        self.entries.iter().find_map(|entry| match entry {
+            Entry::Acknowledged { host } => Some(host.as_str()),
+            _ => None,
+        })
+    }
+
     fn acknowledged(&self, host: &str) -> bool {
         self.entries
             .iter()
@@ -609,8 +671,9 @@ fn preflight(colony: &Colony, hosts: &[Known]) -> Result<(), CoordinatorError> {
 // Actions
 // ---------------------------------------------------------------------------
 
-/// §3.5: roll the colony back. Allowed only when every host is known and no
-/// host's journal holds `forward-only`. Records the decision in the
+/// §3.5: roll the colony back. Allowed only when the coordinator's journal
+/// acknowledges no D, every host is known, and no host's journal holds
+/// `forward-only`. Records the decision in the
 /// coordinator's journal, then appends `intent rollback <who>` on every host.
 /// The walk back is each host's own [`super::run`].
 pub fn rollback(colony: &Colony, authorised_by: &str) -> Result<(), CoordinatorError> {
@@ -620,6 +683,13 @@ pub fn rollback(colony: &Colony, authorised_by: &str) -> Result<(), CoordinatorE
         }));
     }
     let mut held = hold(colony)?;
+    // An acknowledgement is the coordinator's own durable read-back of a D:
+    // forward only, even if that host now shows a stale journal from before.
+    if let Some(host) = held.first_acknowledged() {
+        return Err(CoordinatorError::Acknowledged {
+            host: host.to_owned(),
+        });
+    }
     let hosts = read_all(colony).map_err(CoordinatorError::Unknown)?;
     if let Some(known) = hosts.iter().find(|known| known.journal.forward_only()) {
         return Err(CoordinatorError::ForwardOnly {
@@ -657,7 +727,8 @@ pub fn rollback(colony: &Colony, authorised_by: &str) -> Result<(), CoordinatorE
     failed.map_or(Ok(()), Err)
 }
 
-/// C5, and its recovery: read every host; if any is unknown, write nothing
+/// C5, and its recovery: refused when the coordinator's journal records a
+/// rollback, even one no host has heard of yet. Read every host; if any is unknown, write nothing
 /// and wait. Run C5.1 on every host. Then, host by host in manifest order,
 /// write `forward-only` where it is missing, read the host's journal back
 /// durably, and acknowledge D in the coordinator's journal only when that
@@ -675,6 +746,11 @@ where
     F: FnMut(&Step) -> ControlFlow<()>,
 {
     let mut held = hold(colony)?;
+    if let Some(who) = held.rolled_back() {
+        return Err(CoordinatorError::RolledBack {
+            authorised_by: who.to_owned(),
+        });
+    }
     let hosts = read_all(colony).map_err(CoordinatorError::Unknown)?;
     preflight(colony, &hosts)?;
     for (manifest, known) in colony.hosts.iter().zip(&hosts) {
@@ -693,17 +769,16 @@ where
                 return Ok(Outcome::Interrupted);
             }
         }
-        let (journal, _) = read_back(manifest.dir(), manifest).map_err(|error| {
-            CoordinatorError::Unknown(vec![Unknown {
+        let (journal, _) =
+            read_back(manifest.dir(), manifest).map_err(|error| CoordinatorError::ReadBack {
                 host: host.to_owned(),
                 reason: error.to_string(),
-            }])
-        })?;
+            })?;
         if !journal.forward_only() {
-            return Err(CoordinatorError::Unknown(vec![Unknown {
+            return Err(CoordinatorError::ReadBack {
                 host: host.to_owned(),
-                reason: "forward-only was written but does not read back".into(),
-            }]));
+                reason: "the journal reads without forward-only".into(),
+            });
         }
         if !held.acknowledged(host) {
             acknowledge(&mut held, colony, host)?;
