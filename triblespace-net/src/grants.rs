@@ -218,12 +218,21 @@ impl Grant {
 
     /// What must be resident before the grant can be checked at all besides
     /// R's descriptor: a keyed proof's root key and every step's key and
-    /// signature (its definitions are named by [`Self::definitions`]). A
-    /// v5 proof carries its keys and signatures in its bytes.
+    /// signature, read by their place in the chain. Its definitions are
+    /// named by [`Self::definitions`] and are not evidence: a grant lands
+    /// without them, as a v5 one does, and the index fetches them. A v5
+    /// proof carries its keys and signatures in its bytes.
     pub(crate) fn evidence(&self) -> Vec<RawHash> {
         match self {
             Self::V5(_) => Vec::new(),
-            Self::Keyed(proof) => proof.blob_references().map(|handle| handle.raw).collect(),
+            Self::Keyed(proof) => std::iter::once(proof.root().raw)
+                .chain(Self::keyed_edges(proof).flat_map(|edge| {
+                    [
+                        edge[KEYED_FIELD..2 * KEYED_FIELD].try_into().unwrap(),
+                        edge[2 * KEYED_FIELD..].try_into().unwrap(),
+                    ]
+                }))
+                .collect(),
         }
     }
 }
