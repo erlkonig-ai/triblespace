@@ -1366,10 +1366,10 @@ mod tests {
             triblespace_net::identity::endpoint_identity(&reader_key),
             reader_key.verifying_key(),
             PeerConfig {
-                daemon: Some(triblespace_net::host::SyncDaemon {
-                    endpoint: triblespace_net::identity::endpoint_identity(&key).endpoint_id(),
-                    authority: Some(key.verifying_key()),
-                }),
+                daemon: Some(triblespace_net::host::SyncDaemon::with_authority(
+                    triblespace_net::identity::endpoint_identity(&key).endpoint_id(),
+                    key.verifying_key(),
+                )),
                 provider_publication_budget: Some(0),
                 bind: None,
                 handle_directory: None,
@@ -1513,11 +1513,10 @@ mod tests {
             triblespace_net::identity::endpoint_identity(&custody_key),
             custody_key.verifying_key(),
             PeerConfig {
-                daemon: Some(triblespace_net::host::SyncDaemon {
-                    endpoint: triblespace_net::identity::endpoint_identity(&neighbour_key)
-                        .endpoint_id(),
-                    authority: Some(neighbour_key.verifying_key()),
-                }),
+                daemon: Some(triblespace_net::host::SyncDaemon::with_authority(
+                    triblespace_net::identity::endpoint_identity(&neighbour_key).endpoint_id(),
+                    neighbour_key.verifying_key(),
+                )),
                 ..loopback()
             },
         )

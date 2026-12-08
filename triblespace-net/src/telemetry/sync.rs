@@ -14,10 +14,15 @@
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
-use triblespace_core::collection::{Collection, CollectionHandle, CollectionStoreExt, descriptor};
+use triblespace_core::collection::{
+    Collection, CollectionHandle, CollectionStoreExt, KeyedCommitStoreExt, descriptor,
+};
 use triblespace_core::metadata;
 use triblespace_core::prelude::*;
-use triblespace_core::repo::{BlobStoreGet, Store};
+use triblespace_core::repo::{
+    BlobStoreGet, BlobStorePut, KeyedCommitStore, KeyedProofRead, SnapshotSource, Store, StoreRead,
+};
+use triblespace_core::signing::Signer;
 
 use super::{KIND_SAMPLE, attrs, process_cpu_ns};
 use crate::health::HealthSnapshot;
@@ -71,11 +76,16 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+enum PublisherSigner {
+    Legacy(SigningKey),
+    Keyed(Signer),
+}
+
 /// Signed aggregate work samples of one sync worker, appended to one existing
 /// source collection.
 pub struct Publisher {
     collection: Collection<blobencodings::SimpleArchive>,
-    signer: SigningKey,
+    signer: PublisherSigner,
     session: ExclusiveId,
     started: Instant,
     subjects: [Fragment; 5],
@@ -121,7 +131,7 @@ impl Publisher {
         }
         Ok(Self {
             collection,
-            signer: signer.clone(),
+            signer: PublisherSigner::Legacy(signer.clone()),
             session: ufoid(),
             started: Instant::now(),
             subjects: ["hydration", "serve", "repair", "publication", "process"].map(|role| {
@@ -136,6 +146,21 @@ impl Publisher {
             reconcile_work_ns: 0,
             pending_blobs: None,
         })
+    }
+
+    /// Open a keyed producer for `worker`, signing keyed COMMITs with `signer`
+    /// into `destination`.
+    pub fn open_keyed<S>(
+        _store: &mut S,
+        _signer: &Signer,
+        _destination: CollectionHandle,
+        _worker: &str,
+    ) -> Result<Self, Error>
+    where
+        S: SnapshotSource + BlobStorePut + KeyedCommitStore,
+        S::Snapshot: StoreRead + KeyedProofRead,
+    {
+        Err(Error::NotAdmitted)
     }
 
     /// Account one returned reconcile tick and its wall duration.
@@ -224,7 +249,7 @@ impl Publisher {
     /// A failed observation never becomes an empty or healthy replacement
     /// sample; the caller leaves older samples to age. Nothing is flushed:
     /// the store owner's close remains its persistence boundary.
-    pub fn publish<S: CollectionStoreExt>(
+    pub fn publish<S: CollectionStoreExt + KeyedCommitStore>(
         &self,
         store: &mut S,
         health: &HealthSnapshot,
@@ -237,9 +262,18 @@ impl Publisher {
         )?;
         // Discard backend cause chains at this reporting boundary. An error
         // may include a read capability or a private path, never telemetry.
-        store
-            .commit(self.collection, &self.signer, facts)
-            .map_err(|_| Error::Append)?;
+        match &self.signer {
+            PublisherSigner::Legacy(key) => {
+                store
+                    .commit(self.collection, key, facts)
+                    .map_err(|_| Error::Append)?;
+            }
+            PublisherSigner::Keyed(signer) => {
+                store
+                    .commit_keyed_fragment(self.collection, signer, facts)
+                    .map_err(|_| Error::Append)?;
+            }
+        }
         Ok(())
     }
 }

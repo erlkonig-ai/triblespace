@@ -61,7 +61,7 @@ where
     pub fn lazy(
         store: S,
         identity: iroh::MlDsa44SecretKey,
-        authority: VerifyingKey,
+        authority: impl Into<host::SyncAuthority>,
         config: PeerConfig,
     ) -> Self {
         Self {

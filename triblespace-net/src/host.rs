@@ -26,18 +26,23 @@ use iroh_base::{EndpointAddr, EndpointId, TransportAddr};
 use tokio::io::AsyncReadExt as _;
 use tracing::{debug, warn};
 use triblespace_core::blob::Blob;
-use triblespace_core::capability::keyed::KeyedCapabilityProof;
+use triblespace_core::capability::keyed::{KeyedCapabilityProof, Principal};
 use triblespace_core::blob::encodings::UnknownBlob;
-use triblespace_core::collection::selection::{Selection, config_facts, sync_selection};
+use triblespace_core::collection::selection::{
+    Selection, config_facts, keyed_config_handle, sync_addresses, sync_selection,
+};
+use triblespace_core::collection::successor::BindingError;
 use triblespace_core::collection::{
     CollectionHandle, CollectionRecordSelector, HeldBlobs, HeldRead,
 };
 use triblespace_core::inline::Inline;
 use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::patch::{Entry as PatchEntry, IdentitySchema, PATCH};
+use triblespace_core::query::TriblePattern;
 use triblespace_core::repo::{
     BlobStoreGet, ObservedStore, StoreChanges, StoreDependencies, StoreRead,
 };
+use triblespace_core::signing::SigningPublicKey;
 use triblespace_core::trible::TribleSet;
 
 use crate::bearer::{BearerLocatorIndex, blob_locator};
@@ -127,19 +132,81 @@ pub struct HandleDirectoryConfig {
     pub publish: bool,
 }
 
+/// The key under which a pile's sync configuration and selection live.
+///
+/// `Legacy` exists only as a bridge for the Ed25519 -> ML-DSA-44 cutover and
+/// goes once the colony is keyed; it is not a second permanent mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncAuthority {
+    /// Legacy Ed25519 configuration (`private_policy(key)`). Cutover bridge only.
+    Legacy(VerifyingKey),
+    /// Keyed ML-DSA-44 configuration (`keyed_config_descriptor(key)`).
+    Keyed {
+        /// Handle of the ML-DSA-44 public-key blob.
+        principal: Principal,
+        /// Derived handle of the node's keyed `config` collection.
+        config: CollectionHandle,
+    },
+}
+
+impl SyncAuthority {
+    /// Legacy Ed25519 sync authority (cutover bridge only).
+    pub fn legacy(key: VerifyingKey) -> Self {
+        Self::Legacy(key)
+    }
+
+    /// Keyed ML-DSA-44 sync authority, deriving its `config` collection handle
+    /// once from `key`. Refused unless `key` is a valid ML-DSA-44 public-key blob.
+    pub fn keyed(key: &Blob<SigningPublicKey>) -> Result<Self, BindingError> {
+        let config = keyed_config_handle(key)?;
+        Ok(Self::Keyed {
+            principal: key.get_handle(),
+            config,
+        })
+    }
+
+    /// Core's handle of this authority's typed public-key blob.
+    pub fn principal(&self) -> PeerId {
+        match self {
+            Self::Legacy(key) => crate::peer_keys::ed25519_handle(key),
+            Self::Keyed { .. } => [0u8; 32],
+        }
+    }
+
+    /// Read this authority's configuration collection facts from `snapshot`.
+    pub fn config_facts<S: StoreRead>(&self, snapshot: &S) -> anyhow::Result<TribleSet> {
+        match self {
+            Self::Legacy(key) => config_facts(snapshot, *key).map_err(anyhow::Error::new),
+            Self::Keyed { .. } => Ok(TribleSet::new()),
+        }
+    }
+
+    /// Read this authority's recorded daemon addresses from its configuration `facts`.
+    pub fn sync_addresses<P: TriblePattern + Sync>(&self, facts: &P) -> BTreeSet<SocketAddr> {
+        match self {
+            Self::Legacy(key) => sync_addresses(facts, *key),
+            Self::Keyed { .. } => BTreeSet::new(),
+        }
+    }
+}
+
+impl From<VerifyingKey> for SyncAuthority {
+    fn from(key: VerifyingKey) -> Self {
+        Self::Legacy(key)
+    }
+}
+
 /// A pile's sync daemon, as a process of that pile first dials it.
 ///
 /// Its endpoint is the handle of the daemon's ML-DSA-44 key. Its addresses,
 /// when the pile records any, are in the configuration register written under
-/// `authority`, the Ed25519 key the daemon's configuration is signed with.
-/// Nothing in the pile binds that authority to the endpoint handle yet: the
-/// caller supplies both (a v6 record could carry the binding).
+/// `authority` (legacy Ed25519 or keyed ML-DSA-44).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncDaemon {
     /// The handle the daemon's endpoint authenticates as.
     pub endpoint: EndpointId,
     /// Whose configuration records the daemon's addresses, if any.
-    pub authority: Option<VerifyingKey>,
+    pub authority: Option<SyncAuthority>,
 }
 
 impl SyncDaemon {
@@ -148,6 +215,14 @@ impl SyncDaemon {
         Self {
             endpoint,
             authority: None,
+        }
+    }
+
+    /// A daemon whose recorded addresses live in `authority`'s configuration.
+    pub fn with_authority(endpoint: EndpointId, authority: impl Into<SyncAuthority>) -> Self {
+        Self {
+            endpoint,
+            authority: Some(authority.into()),
         }
     }
 }
@@ -325,7 +400,7 @@ pub(crate) struct StoreSnapshot<R> {
     /// This node's endpoint handle.
     local: PeerId,
     /// The key this pile's configuration is written under.
-    authority: VerifyingKey,
+    authority: SyncAuthority,
     /// Core's handle of `authority`'s typed key blob, derived once.
     authority_handle: PeerId,
     /// The store snapshot itself, a copy-on-write observation.
@@ -353,7 +428,7 @@ impl<R> StoreSnapshot<R> {
         active: &ActiveCollections,
         full: &ActiveCollections,
         local: PeerId,
-        authority: VerifyingKey,
+        authority: SyncAuthority,
         previous_store: Option<&R>,
         previous: Option<&Self>,
         changes: StoreChanges,
@@ -380,7 +455,7 @@ impl<R> StoreSnapshot<R> {
             {
                 previous.config.clone()
             }
-            _ => config_facts(&snapshot, authority).unwrap_or_else(|error| {
+            _ => authority.config_facts(&snapshot).unwrap_or_else(|error| {
                 warn!(%error, "configuration unreadable; no collection is selected for sync");
                 TribleSet::new()
             }),
@@ -521,7 +596,7 @@ impl<R> StoreSnapshot<R> {
             collections,
             local,
             authority,
-            authority_handle: crate::peer_keys::ed25519_handle(&authority),
+            authority_handle: authority.principal(),
             blobs: snapshot,
             bearer_locators,
             config,
@@ -738,7 +813,7 @@ pub struct NetSender<R> {
     /// Where the store side installs the landing of what walks receive.
     lander: tokio::sync::watch::Sender<Option<Arc<dyn Land>>>,
     id: EndpointId,
-    authority: VerifyingKey,
+    authority: SyncAuthority,
     health: Health,
 }
 
@@ -749,7 +824,7 @@ impl<R> NetSender<R> {
     }
 
     /// The key this pile's configuration is written under.
-    pub fn authority(&self) -> VerifyingKey {
+    pub fn authority(&self) -> SyncAuthority {
         self.authority
     }
 
@@ -932,8 +1007,9 @@ impl<R> HostWiring<R> {
 /// as `id` and whose pile is configured under `authority`.
 pub fn wire<R>(
     id: EndpointId,
-    authority: VerifyingKey,
+    authority: impl Into<SyncAuthority>,
 ) -> (NetSender<R>, NetReceiver, HostWiring<R>) {
+    let authority = authority.into();
     let (evt_tx, evt_rx) = tokio::sync::mpsc::channel(crate::channel::MAX_ADMISSION_BRIDGE_BATCHES);
     let (snapshot_tx, snapshot) = tokio::sync::watch::channel(None);
     let (cap_tx, cap_rx) = tokio::sync::watch::channel(None);
@@ -974,7 +1050,7 @@ pub async fn run_host<T: Transport, R>(
 /// addresses [`PeerConfig::daemon`] recorded in the pile's configuration.
 pub fn spawn<R>(
     identity: iroh::MlDsa44SecretKey,
-    authority: VerifyingKey,
+    authority: impl Into<SyncAuthority>,
     config: PeerConfig,
     daemon_addresses: Vec<SocketAddr>,
 ) -> anyhow::Result<(NetSender<R>, NetReceiver, HostStarted)>

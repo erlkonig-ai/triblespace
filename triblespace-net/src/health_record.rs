@@ -13,12 +13,15 @@ use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use hifitime::Epoch;
-use triblespace_core::collection::CollectionHandle;
+use triblespace_core::blob::Blob;
+use triblespace_core::capability::capability_action;
+use triblespace_core::capability::keyed::Principal;
+use triblespace_core::collection::successor::{BindingError, quorum_binding};
+use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionHandle, descriptor};
+use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::macros::{attributes, entity, id_hex};
 use triblespace_core::metadata;
 use triblespace_core::prelude::*;
-use triblespace_core::capability::keyed::Principal;
-use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::signing::SigningPublicKey;
 
 use crate::transport::PeerId;
@@ -45,6 +48,10 @@ pub mod attrs {
         /// Observer anchor; its endpoint key is a separate queryable fact.
         "7021AD1FB8034F9ADB2A817B06B65498" as node: inlineencodings::GenId;
         "B96FB346494598B4EC8ADAF66DE8BE33" as endpoint: inlineencodings::ED25519PublicKey;
+        /// Observer endpoint by the handle of its canonical signing-key blob
+        /// (ML-DSA-44 / keyed successor of `endpoint`).
+        /// Minted with `trible genid` on 2026-12-08: `50FAB97C42A634623A306AD05436066D`.
+        "50FAB97C42A634623A306AD05436066D" as endpoint_key: Handle<SigningPublicKey>;
         /// One reporter process lifetime, not a replicated mutable generation.
         "54C94AC6FE045AA34AEF42BD522DBFA6" as session: inlineencodings::GenId;
         "FC4308E9B8914E09E38455F49FA0EA69" as collection: inlineencodings::Handle<blobencodings::SimpleArchive>;
@@ -397,10 +404,31 @@ pub struct Recorder {
     episodes: BTreeMap<Subject, Episode>,
 }
 
+/// The keyed `swarm-health` collection descriptor for the node whose key is
+/// `key` (ML-DSA-44 READ and WRITE quorum bindings, threshold 1).
+pub fn keyed_collection_descriptor(key: &Blob<SigningPublicKey>) -> Result<Fragment, BindingError> {
+    let read = quorum_binding(entity! { capability_action: ACTION_READ }, [key.clone()], 1)?;
+    let write = quorum_binding(entity! { capability_action: ACTION_WRITE }, [key.clone()], 1)?;
+    Ok(descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+        COLLECTION_NAME,
+        read + write,
+    ))
+}
+
 impl Recorder {
     pub fn new(endpoint: VerifyingKey) -> Self {
         Self {
             node: entity! { attrs::endpoint: endpoint },
+            session: genid().forget(),
+            episodes: BTreeMap::new(),
+        }
+    }
+
+    /// A recorder whose observer node is identified by its keyed signing-key
+    /// handle ([`attrs::endpoint_key`]).
+    pub fn new_keyed(_endpoint: Principal) -> Self {
+        Self {
+            node: Fragment::empty(),
             session: genid().forget(),
             episodes: BTreeMap::new(),
         }

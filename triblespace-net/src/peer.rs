@@ -129,17 +129,15 @@ where
     S: SnapshotSource,
     S::Snapshot: StoreRead,
 {
-    use triblespace_core::collection::selection::{config_facts, sync_addresses};
-
     let Some(daemon) = daemon.and_then(|daemon| daemon.authority) else {
         return Vec::new();
     };
     let facts = store
         .snapshot()
         .map_err(anyhow::Error::new)
-        .and_then(|snapshot| config_facts(&snapshot, daemon).map_err(anyhow::Error::new));
+        .and_then(|snapshot| daemon.config_facts(&snapshot));
     match facts {
-        Ok(facts) => sync_addresses(&facts, daemon).into_iter().collect(),
+        Ok(facts) => daemon.sync_addresses(&facts).into_iter().collect(),
         Err(error) => {
             tracing::warn!(%error, "sync daemon addresses unreadable; finding the daemon by key");
             Vec::new()
@@ -554,7 +552,7 @@ where
     pub fn new(
         mut store: S,
         identity: iroh::MlDsa44SecretKey,
-        authority: VerifyingKey,
+        authority: impl Into<host::SyncAuthority>,
         config: PeerConfig,
     ) -> Result<Self, PeerOpenError> {
         let daemon = daemon_addresses(&mut store, config.daemon);
@@ -580,7 +578,7 @@ where
     pub fn lazy(
         store: S,
         identity: iroh::MlDsa44SecretKey,
-        authority: VerifyingKey,
+        authority: impl Into<host::SyncAuthority>,
         config: PeerConfig,
     ) -> Self {
         let (sender, receiver, wiring) = host::wire(identity.endpoint_id(), authority);
@@ -1541,11 +1539,11 @@ mod tests {
         let mut store = MemoryRepo::default();
         // The endpoint handle plays no part in finding the addresses: they
         // are in the register the authority wrote.
-        let named = |authority| {
-            Some(host::SyncDaemon {
-                endpoint: EndpointId::from_raw([0x63; 32]),
-                authority: Some(authority),
-            })
+        let named = |authority: VerifyingKey| {
+            Some(host::SyncDaemon::with_authority(
+                EndpointId::from_raw([0x63; 32]),
+                authority,
+            ))
         };
         assert!(daemon_addresses(&mut store, named(daemon)).is_empty());
         let config = store
@@ -2718,10 +2716,10 @@ mod tests {
         .unwrap();
         let mut config = foreground_config();
         config.bind = Some("127.0.0.1:0".parse().unwrap());
-        config.daemon = Some(host::SyncDaemon {
-            endpoint: crate::identity::seeded_identity(&absent).endpoint_id(),
-            authority: Some(daemon),
-        });
+        config.daemon = Some(host::SyncDaemon::with_authority(
+            crate::identity::seeded_identity(&absent).endpoint_id(),
+            daemon,
+        ));
         let mut source = MemoryRepo::default();
         let missing = source
             .put::<UnknownBlob, _>(Bytes::from_source(
