@@ -10,14 +10,20 @@
 
 use ed25519_dalek::SigningKey;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
-use triblespace_core::capability::CapabilityProof;
+use triblespace_core::blob::{Blob, IntoBlob};
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
+use triblespace_core::capability::{CapabilityProof, CapabilityResource, capability_action};
+use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
-    AdmissionPolicy, CollectionHandle, CollectionPolicy, write_capability,
+    ACTION_READ, AdmissionPolicy, CollectionHandle, CollectionPolicy, write_capability,
 };
 use triblespace_core::patch::{Blake3Merkle, Entry, IdentitySchema, PATCH};
+use triblespace_core::prelude::entity;
 use triblespace_core::repo::{
-    BlobStorePut, CapabilityProofRead, CapabilityProofStore, SnapshotSource,
+    BlobStorePut, CapabilityProofRead, CapabilityProofStore, KeyedProofRead, KeyedProofStore,
+    SnapshotSource,
 };
+use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
 use triblespace_core::trible::TribleSet;
 
 use crate::exchange::tests::{Side, carry};
@@ -112,6 +118,90 @@ fn rooted(
     (resource.unwrap(), handle)
 }
 
+/// A keyed (v6) READ grant on R from `root`'s ML-DSA-44 key to
+/// `subject`'s, and the blobs that verify it: both keys, the signature and
+/// the definition.
+struct Keyed {
+    proof: KeyedCapabilityProof,
+    keys: [Blob<SigningPublicKey>; 2],
+    signature: Blob<SigningSignature>,
+    definition: Blob<SimpleArchive>,
+}
+
+fn pq(key: &SigningKey) -> Signer {
+    Signer::ml_dsa_44_from_seed(&key.to_bytes()).unwrap()
+}
+
+fn read_definition() -> triblespace_core::trible::Fragment {
+    entity! { capability_action: ACTION_READ }
+}
+
+/// `root` grants `subject` READ on R by a keyed proof, naming it by its
+/// `/38` id.
+fn keyed(r: CollectionHandle, root: &SigningKey, subject: &SigningKey) -> Keyed {
+    let (root, subject) = (pq(root), pq(subject));
+    let definition = read_definition().facts().clone().to_blob();
+    let (proof, signature) = KeyedCapabilityProof::new(
+        CapabilityResource::from(r),
+        &root,
+        definition.get_handle(),
+        subject.public_key().get_handle(),
+    )
+    .unwrap();
+    Keyed {
+        proof,
+        keys: [root.public_key(), subject.public_key()],
+        signature,
+        definition,
+    }
+}
+
+/// Put the blobs that verify `grant` into `node`'s store, not the proof.
+fn put_blobs(node: &mut Node, grant: &Keyed) {
+    for key in &grant.keys {
+        node.store.put::<SigningPublicKey, _>(key.clone()).unwrap();
+    }
+    node.store
+        .put::<SigningSignature, _>(grant.signature.clone())
+        .unwrap();
+    node.store
+        .put::<SimpleArchive, _>(grant.definition.clone())
+        .unwrap();
+}
+
+/// Store `grant` and the blobs that verify it in `node`, and observe.
+fn insert_keyed(node: &mut Node, grant: &Keyed) {
+    put_blobs(node, grant);
+    node.store.insert_keyed_proof(&grant.proof).unwrap();
+    node.observe();
+}
+
+/// The stored keyed proof over R with `grant`'s id, if any.
+fn stored_keyed(
+    node: &mut Node,
+    r: CollectionHandle,
+    grant: &Keyed,
+) -> Option<KeyedCapabilityProof> {
+    node.store
+        .snapshot()
+        .unwrap()
+        .keyed_proofs(CapabilityResource::from(r))
+        .unwrap()
+        .into_iter()
+        .find(|held| held.id() == grant.proof.id())
+}
+
+/// R: a collection whose READ binding roots `root`'s ML-DSA-44 key, held by
+/// each of `nodes`, so keyed grants over it are indexed.
+fn bound(root: &SigningKey, label: &str, nodes: &mut [&mut Node]) -> CollectionHandle {
+    let binding = quorum_binding(read_definition(), [pq(root).public_key()], 1).unwrap();
+    let mut resource = None;
+    for node in nodes.iter_mut() {
+        resource = Some(node.hold_bound(label, binding.clone()));
+    }
+    resource.unwrap()
+}
+
 /// Drive `side` against a scripted sender that announces exactly `values`
 /// as R's delta (the root and every leaf), answers each value request with
 /// the bytes given, says DONE, and sends LANDED once `side` said DONE.
@@ -170,16 +260,22 @@ fn value(proof: &CapabilityProof) -> ([u8; KEY_BYTES], Vec<u8>) {
     (proof.id().raw, proof.as_bytes().to_vec())
 }
 
+/// Since `/38` a peer is its ML-DSA-44 key handle, which a v5 grant naming
+/// an Ed25519 key never names: the grants are keyed, so A and B are their
+/// participants as the peers they are. Each side holds the blobs that verify
+/// both; the walk carries the proofs.
 #[test]
 fn two_grant_pins_converge_to_their_union_with_the_exact_bytes() {
     let [alice, bob, carol] = [0x30, 0x31, 0x32].map(key);
     let mut a = Node::new(0x30);
     let mut b = Node::new(0x31);
-    let (r, handle) = rooted(&alice, "walked", &mut [&mut a, &mut b]);
-    let to_bob = grant(r, &alice, handle, &bob);
-    let to_carol = grant(r, &alice, handle, &carol);
-    insert(&mut a, &[&to_bob]);
-    insert(&mut b, &[&to_carol]);
+    let r = bound(&alice, "walked", &mut [&mut a, &mut b]);
+    let to_bob = keyed(r, &alice, &bob);
+    let to_carol = keyed(r, &alice, &carol);
+    put_blobs(&mut a, &to_carol);
+    put_blobs(&mut b, &to_bob);
+    insert_keyed(&mut a, &to_bob);
+    insert_keyed(&mut b, &to_carol);
 
     let opened = a
         .walks
@@ -197,10 +293,14 @@ fn two_grant_pins_converge_to_their_union_with_the_exact_bytes() {
     assert_eq!(a.outcome(), Some(Outcome::Confirmed));
     assert_eq!(b.outcome(), Some(Outcome::Confirmed));
     for side in [&mut a, &mut b] {
-        for proof in [&to_bob, &to_carol] {
-            let held = stored(&mut side.node, proof).expect("the union landed");
-            assert_eq!(held.as_bytes(), proof.as_bytes(), "the exact bytes travel");
-            assert_eq!(held.id(), proof.id());
+        for grant in [&to_bob, &to_carol] {
+            let held = stored_keyed(&mut side.node, r, grant).expect("the union landed");
+            assert_eq!(
+                held.as_bytes(),
+                grant.proof.as_bytes(),
+                "the exact bytes travel"
+            );
+            assert_eq!(held.id(), grant.proof.id());
         }
     }
     assert_eq!(
@@ -404,21 +504,34 @@ fn a_cached_riblt_grant_walk_is_refused_and_a_prefix_one_accepted() {
 /// a proof naming the grantee whose descriptor it lacks does not land, and
 /// the agreement excludes it. A receive-only opener is refused only by a
 /// side that does not send to it.
+///
+/// Since `/38` peers are ML-DSA-44 key handles, so the grant is keyed and
+/// names Bob as the peer he is, and the stranger is a `/38` id too. Bob
+/// holds the keys, signature and definition; only the descriptor is absent.
 #[test]
 fn a_cold_grantee_receives_one_way_and_a_proof_it_cannot_validate_does_not_land() {
     let [alice, bob_key, stranger] = [0xA0, 0xA1, 0xAF].map(key);
     let mut a = Node::new(0xA0);
-    let (r, handle) = rooted(&alice, "cold", &mut [&mut a]);
-    let to_bob = grant(r, &alice, handle, &bob_key);
-    insert(&mut a, &[&to_bob]);
+    let r = bound(&alice, "cold", &mut [&mut a]);
+    let to_bob = keyed(r, &alice, &bob_key);
+    insert_keyed(&mut a, &to_bob);
     let mut bob = Node::new(0xA1);
+    put_blobs(&mut bob, &to_bob);
     bob.observe();
+    let stranger = crate::identity::authenticate_seeded(&stranger);
 
     let opened = bob.walks.start(0, a.id(), r, AUTH).unwrap();
     assert_eq!(opened.offer_role(), Some(OfferRole::Receive));
     assert!(
         a.walks
-            .start_incoming(0, id(&stranger), r, AUTH, Algorithm::Prefix, Some(OfferRole::Receive))
+            .start_incoming(
+                0,
+                stranger,
+                r,
+                AUTH,
+                Algorithm::Prefix,
+                Some(OfferRole::Receive)
+            )
             .is_none(),
         "nobody would send"
     );
@@ -432,7 +545,10 @@ fn a_cold_grantee_receives_one_way_and_a_proof_it_cannot_validate_does_not_land(
     carry(&mut a, &mut bob);
     assert_eq!(a.outcome(), Some(Outcome::Confirmed));
     assert_eq!(bob.outcome(), Some(Outcome::Confirmed));
-    assert!(stored(&mut bob.node, &to_bob).is_none(), "no descriptor, no landing");
+    assert!(
+        stored_keyed(&mut bob.node, r, &to_bob).is_none(),
+        "no descriptor, no landing"
+    );
     let local = bob.node.serving().grants().summary(r);
     let Side { exchange, .. } = bob;
     assert_eq!(exchange.end().agreed.unwrap().summary(), local);
