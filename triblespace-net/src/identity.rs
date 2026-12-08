@@ -58,6 +58,21 @@ pub fn endpoint_identity(key: &SigningKey) -> iroh::MlDsa44SecretKey {
         .expect("an ML-DSA-44 key derives from any 32-byte seed")
 }
 
+/// The ML-DSA-44 endpoint identity of the node whose typed key file holds
+/// `signer`, as triblespace-core loaded it (`signing_key_file::load_any` or
+/// `load_typed`). The endpoint authenticates with that very key pair, so its
+/// endpoint id is the key's handle and the node is, on the network, the
+/// author its keyed records are signed by. A key of any other scheme is
+/// refused.
+pub fn endpoint_identity_of(
+    signer: triblespace_core::signing::Signer,
+) -> Result<iroh::MlDsa44SecretKey> {
+    // RED: not yet the key file's own pair.
+    let seed = signer.public_key().get_handle().raw;
+    Ok(iroh::MlDsa44SecretKey::from_seed(&seed)
+        .expect("an ML-DSA-44 key derives from any 32-byte seed"))
+}
+
 /// The ML-DSA-44 endpoint identity tests and the simulator give the node
 /// whose Ed25519 pile key is `key`: derived from the same 32 seed bytes, as
 /// [`crate::transport::sim::peer_key`] derives it through triblespace-core.
