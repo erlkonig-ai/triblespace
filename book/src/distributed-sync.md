@@ -1920,7 +1920,12 @@ they change. It records the same sockets in the pile's configuration (*Where
 the sync daemon listens*) on its first pass and after every change, so a
 process that opens the pile and names the daemon's key reaches it with nothing
 copied by hand. `trible pile net identity --key KEY` prints `node: <endpoint
-id>`; there is no ticket to print, since nothing takes one. After each pass the
+id>` and a `key:` line naming the file and its format; there is no ticket to
+print, since nothing takes one. It loads an existing key file and never creates
+one. For a typed ML-DSA-44 file the endpoint id is the file's handle; an untyped
+legacy Ed25519 file still gets the placeholder endpoint derived from it, which
+is what `net sync` runs on until its configuration is keyed. `net sync` refuses
+a typed key for now and says why. After each pass the
 daemon prints one plain line on stderr per peer with which at least one
 collection's last push was confirmed or last receive landed whole since the
 previous pass: `reconciled with peer <endpoint id hex>: <n> collections`.

@@ -71,16 +71,23 @@ fn a_typed_ml_dsa_44_key_file_is_the_endpoint_core_and_net_name() {
     let before = std::fs::read(&path).unwrap();
 
     let output = identity(&path);
-    assert!(
-        output.status.success(),
-        "stderr:\n{}",
-        text(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr:\n{}", text(&output.stderr));
     let node = node_line(&output);
-    assert_eq!(node, handle, "the endpoint is core's handle of the key file");
-    assert_eq!(node, net_endpoint(&path), "the endpoint is Net's id of the key");
+    assert_eq!(
+        node, handle,
+        "the endpoint is core's handle of the key file"
+    );
+    assert_eq!(
+        node,
+        net_endpoint(&path),
+        "the endpoint is Net's id of the key"
+    );
     assert!(text(&output.stdout).contains("key: typed ML-DSA-44"));
-    assert_eq!(std::fs::read(&path).unwrap(), before, "the key file is unchanged");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the key file is unchanged"
+    );
 }
 
 #[test]
@@ -91,11 +98,7 @@ fn an_untyped_legacy_file_keeps_the_labelled_placeholder_endpoint() {
     let before = std::fs::read(&path).unwrap();
 
     let output = identity(&path);
-    assert!(
-        output.status.success(),
-        "stderr:\n{}",
-        text(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr:\n{}", text(&output.stderr));
     assert_eq!(
         node_line(&output),
         triblespace_net::identity::endpoint_identity(&key)
@@ -122,7 +125,11 @@ fn identity_never_creates_a_key() {
     let path = directory.path().join("absent.key");
 
     let output = identity(&path);
-    assert!(!output.status.success(), "stdout:\n{}", text(&output.stdout));
+    assert!(
+        !output.status.success(),
+        "stdout:\n{}",
+        text(&output.stdout)
+    );
     assert!(!path.exists(), "identity created {}", path.display());
     assert!(
         text(&output.stderr).contains(&path.display().to_string()),
@@ -138,7 +145,11 @@ fn a_typed_key_of_another_scheme_is_no_endpoint() {
     signing_key_file::init_typed(&path, SCHEME_ED25519).unwrap();
 
     let output = identity(&path);
-    assert!(!output.status.success(), "stdout:\n{}", text(&output.stdout));
+    assert!(
+        !output.status.success(),
+        "stdout:\n{}",
+        text(&output.stdout)
+    );
     let stderr = text(&output.stderr);
     assert!(stderr.contains(&path.display().to_string()), "{stderr}");
     assert!(stderr.contains("ML-DSA-44"), "{stderr}");
@@ -158,11 +169,22 @@ fn sync_refuses_a_typed_key_it_cannot_configure_under() {
         &["pile", "net", "sync", "--duration", "1", "--key"],
         &[&path, &pile],
     );
-    assert!(!output.status.success(), "stdout:\n{}", text(&output.stdout));
+    assert!(
+        !output.status.success(),
+        "stdout:\n{}",
+        text(&output.stdout)
+    );
     let stderr = text(&output.stderr);
     assert!(stderr.contains(&path.display().to_string()), "{stderr}");
     assert!(stderr.contains("typed ML-DSA-44"), "{stderr}");
-    assert!(stderr.contains(&handle), "the refusal names the endpoint; {stderr}");
+    assert!(
+        stderr.contains(&handle),
+        "the refusal names the endpoint; {stderr}"
+    );
     assert!(!stderr.contains("node: "), "no endpoint started; {stderr}");
-    assert_eq!(std::fs::read(&pile).unwrap(), pile_before, "the pile is untouched");
+    assert_eq!(
+        std::fs::read(&pile).unwrap(),
+        pile_before,
+        "the pile is untouched"
+    );
 }

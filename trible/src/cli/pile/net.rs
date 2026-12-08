@@ -20,6 +20,8 @@ use triblespace_core::collection::{
 };
 use triblespace_core::repo::pile::{Pile, PileFile};
 use triblespace_core::repo::SnapshotSource;
+use triblespace_core::signing::SCHEME_ML_DSA_44;
+use triblespace_core::signing_key_file::{self, LoadedKey};
 use triblespace_net::health_record::{self, Recorder, DEFAULT_MAX_AGE, REPORT_EVERY};
 use triblespace_net::patch_repair::PatchSummary;
 use triblespace_net::peer::{Peer, PeerConfig, Repairing};
@@ -92,7 +94,13 @@ impl From<ReplicationArg> for ReplicationMode {
 
 #[derive(Parser)]
 pub enum Command {
-    /// Show this node's network identity.
+    /// Show this node's network identity and which key file it comes from.
+    ///
+    /// Loads the existing key file once and never creates one. A typed
+    /// ML-DSA-44 file is the endpoint's own key, so `node:` is the file's
+    /// handle as `trible pile signing-key show` prints it. An untyped legacy
+    /// Ed25519 file keeps this line's placeholder derivation, labelled on
+    /// the `key:` line.
     Identity {
         /// Path to the node's signing key.
         #[arg(long)]
@@ -469,13 +477,66 @@ fn run_selection(pile_path: PathBuf, key_path: Option<PathBuf>) -> Result<()> {
     result.and(close)
 }
 
+/// Load the key file a node runs as, once, through core's validated loader:
+/// a typed file of any scheme, or an untyped legacy file recognised by its
+/// exact shape. Nothing is created, and no scheme is inferred from a length.
+fn load_node_key(path: &Path) -> Result<LoadedKey> {
+    use triblespace_core::signing_key_file::Error;
+    signing_key_file::load_any(path).map_err(|error| match error {
+        Error::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound => anyhow!(
+            "{error}; no key is created here. Create a typed node key with \
+             `trible pile signing-key init --scheme ml-dsa-44 --key {} <PILE>`",
+            path.display()
+        ),
+        error => error.into(),
+    })
+}
+
+/// The endpoint identity of the node whose key file at `path` loaded as
+/// `key`. A typed ML-DSA-44 key is the endpoint's own key pair, so the
+/// endpoint id is the handle core computes for the file
+/// ([`triblespace_net::identity::endpoint_identity_of`]). A typed key of
+/// another scheme is no endpoint. An untyped legacy Ed25519 file keeps this
+/// line's placeholder derivation, the only one `net sync` can run on while
+/// its configuration is Ed25519; [`describe_node_key`] says which applies.
+fn node_endpoint(path: &Path, key: LoadedKey) -> Result<iroh_base::MlDsa44SecretKey> {
+    match key {
+        LoadedKey::Typed(signer) => triblespace_net::identity::endpoint_identity_of(signer)
+            .map_err(|error| anyhow!("signing-key file {}: {error}", path.display())),
+        LoadedKey::Legacy(key) => Ok(triblespace_net::identity::endpoint_identity(&key)),
+    }
+}
+
+/// One line naming what the node key file is and how its endpoint follows.
+fn describe_node_key(path: &Path, key: &LoadedKey) -> String {
+    match key {
+        LoadedKey::Typed(signer) if signer.scheme() == SCHEME_ML_DSA_44 => {
+            format!(
+                "typed ML-DSA-44 {} (the endpoint is its own key)",
+                path.display()
+            )
+        }
+        LoadedKey::Typed(signer) => format!(
+            "typed scheme {} {}",
+            hex::encode_upper(signer.scheme().raw()),
+            path.display()
+        ),
+        LoadedKey::Legacy(_) => format!(
+            "untyped legacy Ed25519 {} (endpoint derived from it by the lane placeholder)",
+            path.display()
+        ),
+    }
+}
+
 fn run_identity(key: Option<PathBuf>) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let default_anchor = cwd.join("identity.pile");
-    let path = triblespace_core::signing_key_file::resolve_path(key.as_deref(), &default_anchor);
-    let key = triblespace_core::signing_key_file::init(&path)?;
-    let endpoint = triblespace_net::identity::endpoint_identity(&key).endpoint_id();
+    let path = signing_key_file::resolve_path(key.as_deref(), &default_anchor);
+    let key = load_node_key(&path)?;
+    let description = describe_node_key(&path, &key);
+    let endpoint = node_endpoint(&path, key)?.endpoint_id();
     println!("node: {endpoint}");
+    println!("key: {description}");
     Ok(())
 }
 
@@ -587,7 +648,24 @@ fn run_sync(
     config: PeerConfig,
 ) -> Result<()> {
     let provider_publication_budget = config.provider_publication_budget;
-    let key = load_existing_key(key_path, &pile_path)?;
+    let key_path = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
+    let key = match load_node_key(&key_path)? {
+        LoadedKey::Legacy(key) => key,
+        typed @ LoadedKey::Typed(_) => {
+            let description = describe_node_key(&key_path, &typed);
+            let endpoint = node_endpoint(&key_path, typed)
+                .map(|identity| format!("endpoint {}", identity.endpoint_id()))
+                .unwrap_or_else(|error| error.to_string());
+            return Err(anyhow!(
+                "the node key is a {description}, {endpoint}. `net sync` cannot run on it on \
+                 this line: the authority sync reads its configuration and selection under, \
+                 records its addresses under, and signs health and telemetry with is still an \
+                 Ed25519 key in triblespace-net. The keyed configuration exists in core but \
+                 sync does not use it yet. Nothing is wrong with the key file."
+            ));
+        }
+    };
+    let endpoint = node_endpoint(&key_path, LoadedKey::Legacy(key.clone()))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -706,12 +784,7 @@ fn run_sync(
     } else {
         None
     };
-    let mut peer = Peer::new(
-        pile,
-        triblespace_net::identity::endpoint_identity(&key),
-        key.verifying_key(),
-        config.clone(),
-    )?;
+    let mut peer = Peer::new(pile, endpoint, key.verifying_key(), config.clone())?;
     peer.activate_collections(selected.iter().copied());
 
     eprintln!("node: {}", peer.id());

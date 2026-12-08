@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+- `pile net identity` and `pile net sync` load the node key file once with
+  Core's `load_any`. For a typed ML-DSA-44 file, `identity` prints the file's
+  own handle as `node:`, the id Net's `endpoint_identity_of` gives the same
+  key. An untyped legacy Ed25519 file keeps the placeholder endpoint and
+  says so on a new `key:` line. `identity` no longer creates a key when the
+  file is missing; the error names the typed `signing-key init` to run. A
+  typed key of any other scheme is refused as an endpoint. `net sync`
+  refuses a typed key with a message naming the file, its scheme and the
+  Ed25519 configuration authority sync still needs on this line.
+
 - `pile signing-key switch --dir DIR --manifest FILE --host NAME` with
   `status`, `init`, `intent forward`, `intent rollback --authorised-by WHO`,
   `run` and `forward-only` drives Core's key switch rehearsal (Unix only).
