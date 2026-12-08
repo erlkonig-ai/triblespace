@@ -1,0 +1,273 @@
+//! `trible pile collection log --long` prints keyed (post-quantum) records.
+//!
+//! One scratch pile in a temporary directory, throwaway seeded keys, and the
+//! environment cleared of PILE, PERSONA and TRIBLESPACE_* so nothing live is
+//! read. A keyed successor holds:
+//! - a carried keyed commit, re-signed by an ML-DSA-44 adopter over the exact
+//!   (data, metadata) pair two legacy signers committed to the source;
+//! - a fresh keyed commit by an ML-DSA-44 writer;
+//! - a keyed commit by an Ed25519 typed signer;
+//! - a keyed commit whose signature no longer matches its statement;
+//! - a keyed commit whose key blob is not resident;
+//! - a legacy Ed25519 commit, beside them.
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use ed25519_dalek::SigningKey;
+use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::collection::successor::quorum_binding;
+use triblespace_core::collection::{
+    descriptor, private_policy, CollectionStoreExt, KeyedCommit, ACTION_WRITE,
+};
+use triblespace_core::capability::capability_action;
+use triblespace_core::metadata;
+use triblespace_core::prelude::entity;
+use triblespace_core::repo::pile::Pile;
+use triblespace_core::repo::BlobStorePut;
+use triblespace_core::signing::{Signer, SigningSignature};
+
+fn log(path: &Path, collection: &str) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trible"));
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name == "PILE" || name == "PERSONA" || name.starts_with("TRIBLESPACE_") {
+            command.env_remove(key);
+        }
+    }
+    let output = command
+        .args(["pile", "collection", "log", "--long", "--limit", "0"])
+        .arg(path)
+        .arg(collection)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "log failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = String::from_utf8(output.stdout).unwrap();
+    println!("{output}");
+    output
+}
+
+/// The fields of the one line whose record id is `id`, with its kind under
+/// `kind`. `key=value` is read the way the cutover scenario reads it.
+fn line_of(output: &str, id: &str) -> BTreeMap<String, String> {
+    let lines: Vec<&str> = output
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|field| field.eq_ignore_ascii_case(id))
+        })
+        .collect();
+    assert_eq!(lines.len(), 1, "exactly one line for record {id}:\n{output}");
+    let line = lines[0];
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "kind".to_owned(),
+        line.split_whitespace().next().unwrap().to_owned(),
+    );
+    for word in line.split_whitespace() {
+        if let Some((key, value)) = word.split_once('=') {
+            fields.insert(key.to_owned(), value.to_lowercase());
+        }
+    }
+    fields.insert("line".to_owned(), line.to_owned());
+    fields
+}
+
+fn id(fingerprint: impl std::fmt::UpperHex) -> String {
+    format!("{fingerprint:X}")
+}
+
+fn lower(bytes: [u8; 32]) -> String {
+    hex::encode(bytes)
+}
+
+#[test]
+fn log_long_prints_every_keyed_record_with_signer_scheme_signature_and_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-log.pile");
+    std::fs::File::create(&path).unwrap();
+
+    let host = SigningKey::from_bytes(&[81; 32]);
+    let colleague = SigningKey::from_bytes(&[82; 32]);
+    let root = Signer::ml_dsa_44_from_seed(&[83; 32]).unwrap();
+    let adopter = Signer::ml_dsa_44_from_seed(&[84; 32]).unwrap();
+    let writer = Signer::ml_dsa_44_from_seed(&[85; 32]).unwrap();
+    let typed_ed25519 = Signer::Ed25519(SigningKey::from_bytes(&[86; 32]));
+    let keyless = Signer::ml_dsa_44_from_seed(&[87; 32]).unwrap();
+
+    let mut pile = Pile::open_as(&path, host.verifying_key()).unwrap();
+    let source = pile
+        .collection("goals-legacy", private_policy(host.verifying_key()))
+        .unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [root.public_key()],
+        1,
+    )
+    .unwrap();
+    let successor = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "goals", binding,
+        ))
+        .unwrap();
+
+    // Two legacy signers commit the same content to the source.
+    let shared = entity! { metadata::name: "carried goal" };
+    let by_host = pile.commit(source, &host, shared.clone()).unwrap();
+    let by_colleague = pile.commit(source, &colleague, shared).unwrap();
+    assert_eq!(
+        (by_host.data(), by_host.metadata()),
+        (by_colleague.data(), by_colleague.metadata()),
+        "one content pair, two authors"
+    );
+
+    // Adoption re-signs the exact pair into the successor.
+    let carried = pile
+        .commit_keyed_content(
+            successor.handle(),
+            &adopter,
+            by_host.data(),
+            by_host.metadata(),
+        )
+        .unwrap();
+    let fresh = pile
+        .commit_keyed(successor, &writer, entity! { metadata::name: "fresh goal" })
+        .unwrap();
+    let ed25519_keyed = pile
+        .commit_keyed(
+            successor,
+            &typed_ed25519,
+            entity! { metadata::name: "typed ed25519 goal" },
+        )
+        .unwrap();
+
+    // A keyed commit whose statement was changed after signing: same key and
+    // signature blobs (resident), different data.
+    let mut bytes = fresh.to_bytes();
+    bytes[64..96].copy_from_slice(&[0xEE; 32]);
+    let tampered = KeyedCommit::from_bytes_trusted(&bytes).unwrap();
+    pile.insert_keyed_commit(&tampered).unwrap();
+
+    // A keyed commit whose key blob never arrived.
+    let (keyless_commit, _key, signature) = KeyedCommit::sign(
+        &keyless,
+        successor.handle(),
+        fresh.data(),
+        fresh.metadata(),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    pile.insert_keyed_commit(&keyless_commit).unwrap();
+
+    // A legacy Ed25519 commit in the successor itself.
+    let legacy_beside = pile
+        .commit(successor, &host, entity! { metadata::name: "legacy beside" })
+        .unwrap();
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let output = log(&path, &format!("blake3:{}", lower(successor.handle().raw)));
+
+    assert!(
+        output.contains("keyed-commits=5"),
+        "the header counts the keyed commits:\n{output}"
+    );
+
+    let line = line_of(&output, &id(carried.fingerprint()));
+    assert_eq!(line["kind"], "keyed-commit", "{}", line["line"]);
+    assert_eq!(line["data"], lower(carried.data().raw));
+    assert_eq!(line["meta"], lower(carried.metadata().raw));
+    assert_eq!(line["signer"], lower(adopter.public_key().get_handle().raw));
+    assert_eq!(line["scheme"], "ml-dsa-44");
+    assert_eq!(line["signature"], "ok");
+    // Sources in fingerprint order, authors paired by position.
+    let mut sources = [
+        (id(by_host.fingerprint()), lower(host.verifying_key().to_bytes())),
+        (
+            id(by_colleague.fingerprint()),
+            lower(colleague.verifying_key().to_bytes()),
+        ),
+    ];
+    sources.sort();
+    assert_eq!(
+        line["sources"],
+        format!("{},{}", sources[0].0, sources[1].0).to_lowercase()
+    );
+    assert_eq!(line["authors"], format!("{},{}", sources[0].1, sources[1].1));
+
+    let line = line_of(&output, &id(fresh.fingerprint()));
+    assert_eq!(line["kind"], "keyed-commit");
+    assert_eq!(line["signer"], lower(writer.public_key().get_handle().raw));
+    assert_eq!(line["scheme"], "ml-dsa-44");
+    assert_eq!(line["signature"], "ok");
+    assert!(!line.contains_key("sources"), "fresh: {}", line["line"]);
+    assert!(!line.contains_key("authors"), "fresh: {}", line["line"]);
+
+    let line = line_of(&output, &id(ed25519_keyed.fingerprint()));
+    assert_eq!(line["kind"], "keyed-commit");
+    assert_eq!(
+        line["signer"],
+        lower(typed_ed25519.public_key().get_handle().raw)
+    );
+    assert_eq!(line["scheme"], "ed25519");
+    assert_eq!(line["signature"], "ok");
+
+    let line = line_of(&output, &id(tampered.fingerprint()));
+    assert_eq!(line["kind"], "keyed-commit");
+    assert_eq!(line["data"], "ee".repeat(32));
+    assert_eq!(line["scheme"], "ml-dsa-44");
+    assert_eq!(line["signature"], "invalid", "{}", line["line"]);
+
+    let line = line_of(&output, &id(keyless_commit.fingerprint()));
+    assert_eq!(line["kind"], "keyed-commit");
+    assert_eq!(line["scheme"], "unavailable", "{}", line["line"]);
+    assert_eq!(line["signature"], "invalid", "{}", line["line"]);
+    assert!(
+        line["line"].contains("key blob is unavailable"),
+        "the failure is named: {}",
+        line["line"]
+    );
+
+    let line = line_of(&output, &id(legacy_beside.fingerprint()));
+    assert_eq!(line["kind"], "commit");
+    assert_eq!(line["signer"], lower(host.verifying_key().to_bytes()));
+    assert_eq!(line["signature"], "ok");
+    assert!(!line.contains_key("sources"), "{}", line["line"]);
+}
+
+#[test]
+fn log_finds_a_collection_holding_only_keyed_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-only.pile");
+    std::fs::File::create(&path).unwrap();
+    let host = SigningKey::from_bytes(&[91; 32]);
+    let root = Signer::ml_dsa_44_from_seed(&[92; 32]).unwrap();
+    let mut pile = Pile::open_as(&path, host.verifying_key()).unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [root.public_key()],
+        1,
+    )
+    .unwrap();
+    let successor = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "keyed-only", binding,
+        ))
+        .unwrap();
+    let commit = pile
+        .commit_keyed(successor, &root, entity! { metadata::name: "only keyed" })
+        .unwrap();
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let output = log(&path, &format!("blake3:{}", lower(successor.handle().raw)));
+    let line = line_of(&output, &id(commit.fingerprint()));
+    assert_eq!(line["kind"], "keyed-commit");
+    assert_eq!(line["signature"], "ok");
+    assert!(output.contains("keyed-commits=1"), "{output}");
+}
