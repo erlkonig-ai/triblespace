@@ -13,16 +13,19 @@ use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use hifitime::Epoch;
-use triblespace_core::blob::Blob;
+use triblespace_core::blob::{Blob, BlobEncoding, IntoBlob, TryFromBlob};
+use triblespace_core::capability::QuorumOutcome;
 use triblespace_core::capability::capability_action;
 use triblespace_core::capability::keyed::Principal;
-use triblespace_core::collection::successor::{BindingError, quorum_binding};
+use triblespace_core::collection::successor::{BindingError, decide_keyed_writer, quorum_binding};
 use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionHandle, descriptor};
 use triblespace_core::inline::encodings::hash::Handle;
+use triblespace_core::inline::{Inline, InlineEncoding};
 use triblespace_core::macros::{attributes, entity, id_hex};
 use triblespace_core::metadata;
 use triblespace_core::prelude::*;
-use triblespace_core::signing::SigningPublicKey;
+use triblespace_core::repo::{BlobStoreGet, KeyedProofRead};
+use triblespace_core::signing::{Signer, SigningPublicKey};
 
 use crate::transport::PeerId;
 
@@ -415,6 +418,77 @@ pub fn keyed_collection_descriptor(key: &Blob<SigningPublicKey>) -> Result<Fragm
     ))
 }
 
+/// The derived handle of the node's keyed `swarm-health` collection.
+pub fn keyed_collection_handle(
+    key: &Blob<SigningPublicKey>,
+) -> Result<CollectionHandle, BindingError> {
+    let descriptor = keyed_collection_descriptor(key)?;
+    Ok(IntoBlob::<blobencodings::SimpleArchive>::to_blob(descriptor.facts().clone()).get_handle())
+}
+
+/// Whether `signer` is admitted to author keyed COMMITs on `collection` in
+/// `snapshot` (via [`decide_keyed_writer`], refusing OPEN bindings).
+pub fn keyed_writer_is_admitted<S: BlobStoreGet + KeyedProofRead>(
+    snapshot: &S,
+    collection: CollectionHandle,
+    signer: &Signer,
+) -> anyhow::Result<bool> {
+    struct WithKey<'a, R> {
+        reader: &'a R,
+        key: Blob<SigningPublicKey>,
+    }
+    #[derive(Debug)]
+    enum WithKeyError<Read, Decode> {
+        Read(Read),
+        Decode(Decode),
+    }
+    impl<Read: std::fmt::Display, Decode: std::fmt::Display> std::fmt::Display
+        for WithKeyError<Read, Decode>
+    {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Read(e) => e.fmt(f),
+                Self::Decode(e) => write!(f, "signer key blob: {e}"),
+            }
+        }
+    }
+    impl<Read: std::error::Error, Decode: std::error::Error> std::error::Error
+        for WithKeyError<Read, Decode>
+    {
+    }
+    impl<R: BlobStoreGet> BlobStoreGet for WithKey<'_, R> {
+        type GetError<E: std::error::Error + Send + Sync + 'static> =
+            WithKeyError<R::GetError<E>, E>;
+
+        fn get<T, Enc>(
+            &self,
+            handle: Inline<Handle<Enc>>,
+        ) -> Result<T, Self::GetError<<T as TryFromBlob<Enc>>::Error>>
+        where
+            Enc: BlobEncoding + 'static,
+            T: TryFromBlob<Enc>,
+            Handle<Enc>: InlineEncoding,
+        {
+            if self.key.get_handle().raw == handle.raw {
+                return T::try_from_blob(Blob::<Enc>::new(self.key.bytes.clone()))
+                    .map_err(WithKeyError::Decode);
+            }
+            self.reader.get(handle).map_err(WithKeyError::Read)
+        }
+    }
+
+    let proofs = snapshot
+        .keyed_proofs(collection.into())
+        .map_err(|e| anyhow::anyhow!("read keyed proofs for health collection: {e}"))?;
+    let key = signer.public_key();
+    let principal = key.get_handle();
+    let reader = WithKey {
+        reader: snapshot,
+        key,
+    };
+    Ok(decide_keyed_writer(&reader, collection, principal, &proofs) == QuorumOutcome::Met)
+}
+
 impl Recorder {
     pub fn new(endpoint: VerifyingKey) -> Self {
         Self {
@@ -426,9 +500,9 @@ impl Recorder {
 
     /// A recorder whose observer node is identified by its keyed signing-key
     /// handle ([`attrs::endpoint_key`]).
-    pub fn new_keyed(_endpoint: Principal) -> Self {
+    pub fn new_keyed(endpoint: Principal) -> Self {
         Self {
-            node: Fragment::empty(),
+            node: entity! { attrs::endpoint_key: endpoint },
             session: genid().forget(),
             episodes: BTreeMap::new(),
         }

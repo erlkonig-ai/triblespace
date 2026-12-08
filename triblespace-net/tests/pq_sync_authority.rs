@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::presets;
@@ -172,8 +173,8 @@ fn keyed_health_recorder_and_telemetry_publisher_round_trip_beside_legacy() {
     let pile_path = dir.path().join("obs.pile");
     std::fs::File::create(&pile_path).unwrap();
 
-    let pq_signer = Signer::ml_dsa_44_from_seed(&[0x31; 32]).unwrap();
-    let pq_other = Signer::ml_dsa_44_from_seed(&[0x32; 32]).unwrap();
+    let pq_signer = Arc::new(Signer::ml_dsa_44_from_seed(&[0x31; 32]).unwrap());
+    let pq_other = Arc::new(Signer::ml_dsa_44_from_seed(&[0x32; 32]).unwrap());
     let pq_key = pq_signer.public_key();
     let pq_principal = pq_key.get_handle();
     let legacy_signer = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
@@ -224,18 +225,22 @@ fn keyed_health_recorder_and_telemetry_publisher_round_trip_beside_legacy() {
     // 2. Keyed telemetry collection: non-admitted signer refused, admitted signer publishes,
     //    and telemetry::observe reads BOTH keyed endpoint_key and legacy endpoint!
     let tel_keyed = store
-        .register_collection::<SimpleArchive>(shared_descriptor("keyed-tel", &[&pq_signer]))
+        .register_collection::<SimpleArchive>(shared_descriptor("keyed-tel", &[&*pq_signer]))
         .unwrap();
     assert_eq!(
-        sync::Publisher::open_keyed(&mut store, &pq_other, tel_keyed.handle(), "sync")
+        sync::Publisher::open_keyed(&mut store, Arc::clone(&pq_other), tel_keyed.handle(), "sync")
             .err()
             .unwrap(),
         sync::Error::NotAdmitted,
         "unadmitted ML-DSA-44 signer must be refused by Publisher::open_keyed"
     );
-    let mut keyed_pub =
-        sync::Publisher::open_keyed(&mut store, &pq_signer, tel_keyed.handle(), "pq-sync")
-            .expect("admitted ML-DSA-44 signer must open keyed telemetry publisher");
+    let mut keyed_pub = sync::Publisher::open_keyed(
+        &mut store,
+        Arc::clone(&pq_signer),
+        tel_keyed.handle(),
+        "pq-sync",
+    )
+    .expect("admitted ML-DSA-44 signer must open keyed telemetry publisher");
     keyed_pub.reconciled(
         &ReconcileStats {
             landed: 5,
@@ -434,4 +439,6 @@ async fn two_keyed_authority_peers_sync_with_zero_ed25519_keys() {
         received[0].public_key().raw,
         signer_a.public_key().get_handle().raw
     );
+    peer_b.into_store().close().unwrap();
+    peer_a.into_store().close().unwrap();
 }

@@ -29,7 +29,8 @@ use triblespace_core::blob::Blob;
 use triblespace_core::capability::keyed::{KeyedCapabilityProof, Principal};
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::collection::selection::{
-    Selection, config_facts, keyed_config_handle, sync_addresses, sync_selection,
+    Selection, config_facts, keyed_config_facts, keyed_config_handle, keyed_sync_addresses,
+    sync_addresses, sync_selection,
 };
 use triblespace_core::collection::successor::BindingError;
 use triblespace_core::collection::{
@@ -169,7 +170,7 @@ impl SyncAuthority {
     pub fn principal(&self) -> PeerId {
         match self {
             Self::Legacy(key) => crate::peer_keys::ed25519_handle(key),
-            Self::Keyed { .. } => [0u8; 32],
+            Self::Keyed { principal, .. } => principal.raw,
         }
     }
 
@@ -177,7 +178,9 @@ impl SyncAuthority {
     pub fn config_facts<S: StoreRead>(&self, snapshot: &S) -> anyhow::Result<TribleSet> {
         match self {
             Self::Legacy(key) => config_facts(snapshot, *key).map_err(anyhow::Error::new),
-            Self::Keyed { .. } => Ok(TribleSet::new()),
+            Self::Keyed { config, .. } => {
+                keyed_config_facts(snapshot, *config).map_err(anyhow::Error::new)
+            }
         }
     }
 
@@ -185,7 +188,7 @@ impl SyncAuthority {
     pub fn sync_addresses<P: TriblePattern + Sync>(&self, facts: &P) -> BTreeSet<SocketAddr> {
         match self {
             Self::Legacy(key) => sync_addresses(facts, *key),
-            Self::Keyed { .. } => BTreeSet::new(),
+            Self::Keyed { principal, .. } => keyed_sync_addresses(facts, *principal),
         }
     }
 }

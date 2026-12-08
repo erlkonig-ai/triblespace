@@ -366,6 +366,7 @@ pub fn observe<B: BlobStoreGet>(
         targets.dedup();
         // Reduce whole subject witnesses, never independent field bags. Extra
         // annotations and repeated labels do not invalidate admitted evidence.
+        // Read both legacy Ed25519 `endpoint` and keyed `endpoint_key` subjects.
         let mut subjects: Vec<_> = find!(
             (node: VerifyingKey, worker: TextHandle, role: TextHandle),
             pattern!(facts, [{ subject @
@@ -376,6 +377,17 @@ pub fn observe<B: BlobStoreGet>(
         )
         .filter_map(|(node, worker, role)| Some((node.to_bytes(), text(worker)?, text(role)?)))
         .collect();
+        subjects.extend(
+            find!(
+                (node: triblespace_core::capability::keyed::Principal, worker: TextHandle, role: TextHandle),
+                pattern!(facts, [{ subject @
+                    health_record::attrs::endpoint_key: ?node,
+                    attrs::worker: ?worker,
+                    attrs::role: ?role,
+                }])
+            )
+            .filter_map(|(node, worker, role)| Some((node.raw, text(worker)?, text(role)?))),
+        );
         subjects.sort_unstable();
         subjects.dedup();
         for (node, worker, role) in subjects {

@@ -11,18 +11,24 @@
 //! `repair`, `publication` and `process`. Their meanings are in the book's
 //! "Sync producer" section.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
+use triblespace_core::blob::{Blob, BlobEncoding, TryFromBlob};
+use triblespace_core::capability::QuorumOutcome;
+use triblespace_core::collection::successor::decide_keyed_writer;
 use triblespace_core::collection::{
     Collection, CollectionHandle, CollectionStoreExt, KeyedCommitStoreExt, descriptor,
 };
+use triblespace_core::inline::encodings::hash::Handle;
+use triblespace_core::inline::{Inline, InlineEncoding};
 use triblespace_core::metadata;
 use triblespace_core::prelude::*;
 use triblespace_core::repo::{
     BlobStoreGet, BlobStorePut, KeyedCommitStore, KeyedProofRead, SnapshotSource, Store, StoreRead,
 };
-use triblespace_core::signing::Signer;
+use triblespace_core::signing::{Signer, SigningPublicKey};
 
 use super::{KIND_SAMPLE, attrs, process_cpu_ns};
 use crate::health::HealthSnapshot;
@@ -78,7 +84,57 @@ impl std::error::Error for Error {}
 
 enum PublisherSigner {
     Legacy(SigningKey),
-    Keyed(Signer),
+    Keyed(Arc<Signer>),
+}
+
+/// Overlay that exposes one known public-key blob beside `reader` for pre-append
+/// keyed writer admission checks before the signer's first commit lands its key blob.
+struct WithSignerKey<'a, R> {
+    reader: &'a R,
+    key: Blob<SigningPublicKey>,
+}
+
+#[derive(Debug)]
+enum WithSignerKeyError<Read, Decode> {
+    Read(Read),
+    Decode(Decode),
+}
+
+impl<Read: std::fmt::Display, Decode: std::fmt::Display> std::fmt::Display
+    for WithSignerKeyError<Read, Decode>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(e) => e.fmt(f),
+            Self::Decode(e) => write!(f, "signer key blob: {e}"),
+        }
+    }
+}
+
+impl<Read: std::error::Error, Decode: std::error::Error> std::error::Error
+    for WithSignerKeyError<Read, Decode>
+{
+}
+
+impl<R: BlobStoreGet> BlobStoreGet for WithSignerKey<'_, R> {
+    type GetError<E: std::error::Error + Send + Sync + 'static> =
+        WithSignerKeyError<R::GetError<E>, E>;
+
+    fn get<T, S>(
+        &self,
+        handle: Inline<Handle<S>>,
+    ) -> Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
+    where
+        S: BlobEncoding + 'static,
+        T: TryFromBlob<S>,
+        Handle<S>: InlineEncoding,
+    {
+        if self.key.get_handle().raw == handle.raw {
+            return T::try_from_blob(Blob::<S>::new(self.key.bytes.clone()))
+                .map_err(WithSignerKeyError::Decode);
+        }
+        self.reader.get(handle).map_err(WithSignerKeyError::Read)
+    }
 }
 
 /// Signed aggregate work samples of one sync worker, appended to one existing
@@ -150,17 +206,63 @@ impl Publisher {
 
     /// Open a keyed producer for `worker`, signing keyed COMMITs with `signer`
     /// into `destination`.
+    ///
+    /// As [`Self::open`], opening is a read: `destination` must already be a
+    /// resident `SimpleArchive` source collection whose keyed WRITE policy
+    /// admits `signer` via [`decide_keyed_writer`] (an OPEN binding never
+    /// licenses a keyed claim). Subjects carry [`h::attrs::endpoint_key`].
     pub fn open_keyed<S>(
-        _store: &mut S,
-        _signer: &Signer,
-        _destination: CollectionHandle,
-        _worker: &str,
+        store: &mut S,
+        signer: Arc<Signer>,
+        destination: CollectionHandle,
+        worker: &str,
     ) -> Result<Self, Error>
     where
         S: SnapshotSource + BlobStorePut + KeyedCommitStore,
         S::Snapshot: StoreRead + KeyedProofRead,
     {
-        Err(Error::NotAdmitted)
+        if worker.is_empty() || worker.chars().any(char::is_control) {
+            return Err(Error::WorkerLabel);
+        }
+        let snapshot = store.snapshot().map_err(|_| Error::Observation)?;
+        let collection = Collection::<blobencodings::SimpleArchive>::open(&snapshot, destination)
+            .map_err(|_| Error::Unreadable)?;
+        let facts: TribleSet = snapshot.get(destination).map_err(|_| Error::Descriptor)?;
+        if descriptor::source(&facts)
+            .map_err(|_| Error::Lineage)?
+            .is_some()
+        {
+            return Err(Error::Derived);
+        }
+        let proofs = snapshot
+            .keyed_proofs(destination.into())
+            .map_err(|_| Error::Admission)?;
+        let key_blob = signer.public_key();
+        let principal = key_blob.get_handle();
+        let reader = WithSignerKey {
+            reader: &snapshot,
+            key: key_blob,
+        };
+        if decide_keyed_writer(&reader, destination, principal, &proofs) != QuorumOutcome::Met {
+            return Err(Error::NotAdmitted);
+        }
+        Ok(Self {
+            collection,
+            signer: PublisherSigner::Keyed(signer),
+            session: ufoid(),
+            started: Instant::now(),
+            subjects: ["hydration", "serve", "repair", "publication", "process"].map(|role| {
+                entity! {
+                    h::attrs::endpoint_key: principal,
+                    attrs::worker: worker,
+                    attrs::role: role,
+                }
+            }),
+            landed: 0,
+            received_bytes: 0,
+            reconcile_work_ns: 0,
+            pending_blobs: None,
+        })
     }
 
     /// Account one returned reconcile tick and its wall duration.
