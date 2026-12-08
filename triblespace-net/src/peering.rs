@@ -1833,6 +1833,47 @@ mod tests {
         )
     }
 
+    /// A keyed (v6) grant of READ (or WRITE) on C from `root`'s ML-DSA-44
+    /// key to `subject`'s, with the blobs a store needs to verify it.
+    struct KeyedGrant {
+        proof: triblespace_core::capability::keyed::KeyedCapabilityProof,
+        keys: [Blob<triblespace_core::signing::SigningPublicKey>; 2],
+        signature: Blob<triblespace_core::signing::SigningSignature>,
+        definition: Blob<SimpleArchive>,
+    }
+
+    /// `root` grants `subject` READ, or WRITE if `write`, on C: the keyed
+    /// grant `/38` admission reads, rooted where C's descriptor binds
+    /// `root`'s ML-DSA-44 key ([`root_bindings`]) and naming `subject` by
+    /// its `/38` id.
+    fn keyed(
+        root: &SigningKey,
+        subject: &SigningKey,
+        write: bool,
+        collection: CollectionHandle,
+    ) -> KeyedGrant {
+        use triblespace_core::collection::ACTION_WRITE;
+        use triblespace_core::signing::Signer;
+        let action = if write { ACTION_WRITE } else { ACTION_READ };
+        // The definition core's READ and WRITE policies bind.
+        let definition = entity! { capability_action: action }.facts().clone().to_blob();
+        let root = Signer::ml_dsa_44_from_seed(&root.to_bytes()).unwrap();
+        let subject = Signer::ml_dsa_44_from_seed(&subject.to_bytes()).unwrap();
+        let (proof, signature) = triblespace_core::capability::keyed::KeyedCapabilityProof::new(
+            CapabilityResource::from(collection),
+            &root,
+            definition.get_handle(),
+            subject.public_key().get_handle(),
+        )
+        .unwrap();
+        KeyedGrant {
+            proof,
+            keys: [root.public_key(), subject.public_key()],
+            signature,
+            definition,
+        }
+    }
+
     /// One node's pile: its store, its configuration, its active
     /// collections and those it replicates in full.
     struct Pile {
@@ -1985,6 +2026,21 @@ mod tests {
 
         fn learn(&mut self, proof: CapabilityProof) {
             self.pile.store.insert_proof(proof).unwrap();
+            self.observe();
+        }
+
+        /// Store a keyed grant with its keys, signature and definition, as
+        /// loading it locally or grant gossip landing it would, and observe.
+        fn learn_keyed(&mut self, grant: &KeyedGrant) {
+            use triblespace_core::repo::KeyedProofStore;
+            use triblespace_core::signing::{SigningPublicKey, SigningSignature};
+            let store = &mut self.pile.store;
+            for key in &grant.keys {
+                store.put::<SigningPublicKey, _>(key.clone()).unwrap();
+            }
+            store.put::<SigningSignature, _>(grant.signature.clone()).unwrap();
+            store.put::<SimpleArchive, _>(grant.definition.clone()).unwrap();
+            store.insert_keyed_proof(&grant.proof).unwrap();
             self.observe();
         }
 
@@ -2489,17 +2545,17 @@ mod tests {
     }
 
     /// A request refused for want of credentials is followed by an
-    /// invitation once the asker's credential reaches the refuser.
+    /// invitation once the asker's credential reaches the refuser. Under
+    /// `/38` the asker presents none (v5 credentials name Ed25519 keys and
+    /// are retired): its keyed grant reaches the refuser as grant gossip
+    /// lands it, and the refuser invites it back.
     #[test]
     fn an_invitation_follows_a_later_credential() {
         let mut owner = Node::new(5);
         let mut reader = Node::new(6);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-        );
-        let collection = owner.hold(policy.clone());
-        reader.hold(policy);
+        let bindings = root_bindings(&[&owner.key], &[&owner.key]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(reader.hold_bound(bindings), collection);
         owner.select(collection, true);
         reader.select(collection, true);
         let mut wire = connect(&mut reader, &mut owner, 1);
@@ -2510,35 +2566,36 @@ mod tests {
             [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_REFUSE)]
         );
 
-        // Only the reader learns its grant, and it tells the refuser.
-        reader.learn(grant(
-            &owner.key,
-            &reader.key,
-            read_capability(),
-            collection,
-        ));
+        // Only the reader learns its grant: it tells the refuser nothing.
+        let read = keyed(&owner.key, &reader.key, false, collection);
+        reader.learn_keyed(&read);
+        let carried = carry(&mut reader, &mut owner, &mut wire);
+        assert_eq!(kinds(&carried), []);
+
+        // The grant reaches the refuser.
+        owner.learn_keyed(&read);
         let carried = carry(&mut reader, &mut owner, &mut wire);
         assert_eq!(
             kinds(&carried),
-            [
-                ("left", FRAME_CREDENTIAL),
-                ("right", FRAME_PEER_REQUEST),
-                ("left", FRAME_PEER_ACCEPT)
-            ]
+            [("right", FRAME_PEER_REQUEST), ("left", FRAME_PEER_ACCEPT)]
         );
         assert!(matches!(
-            carried[1].1,
+            carried[0].1,
             Frame::PeerRequest {
                 invitation: true,
                 ..
             }
         ));
-        for (node, peer) in [(&owner, reader.id()), (&reader, owner.id())] {
-            let peered = peering(node, peer).unwrap();
-            assert!(
-                peered.peered && peered.sends && peered.receives,
-                "{peered:?}"
-            );
+        // The invitation serves the reader and solicits nothing: the owner
+        // receives only once the reader may WRITE.
+        let inviting = peering(&owner, reader.id()).unwrap();
+        assert!(
+            inviting.peered && inviting.sends && !inviting.receives,
+            "{inviting:?}"
+        );
+        let invited = peering(&reader, owner.id()).unwrap();
+        assert!(invited.peered && invited.receives, "{invited:?}");
+        for peered in [inviting, invited] {
             assert!(
                 !peered.asked,
                 "an invitation counts as inbound on both sides"
@@ -2554,19 +2611,13 @@ mod tests {
         let mut owner = Node::new(7);
         let mut writer = Node::new(8);
         let mut stranger = Node::new(9);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-            AdmissionPolicy::direct(owner.key.verifying_key()),
-        );
-        let collection = owner.hold(policy.clone());
-        writer.hold(policy.clone());
-        stranger.hold(policy);
-        writer.learn(grant(
-            &owner.key,
-            &writer.key,
-            write_capability(),
-            collection,
-        ));
+        let bindings = root_bindings(&[&owner.key], &[&owner.key]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(writer.hold_bound(bindings.clone()), collection);
+        assert_eq!(stranger.hold_bound(bindings), collection);
+        let write = keyed(&owner.key, &writer.key, true, collection);
+        writer.learn_keyed(&write);
+        owner.learn_keyed(&write);
         for node in [&mut owner, &mut writer, &mut stranger] {
             node.select(collection, true);
         }
@@ -2580,18 +2631,8 @@ mod tests {
         assert!(delivering.peered && delivering.sends && !delivering.receives);
         assert!(peering(&stranger, owner.id()).unwrap().refused_by_them);
 
-        owner.learn(grant(
-            &owner.key,
-            &writer.key,
-            read_capability(),
-            collection,
-        ));
-        owner.learn(grant(
-            &owner.key,
-            &stranger.key,
-            read_capability(),
-            collection,
-        ));
+        owner.learn_keyed(&keyed(&owner.key, &writer.key, false, collection));
+        owner.learn_keyed(&keyed(&owner.key, &stranger.key, false, collection));
         let carried = carry(&mut writer, &mut owner, &mut to_writer);
         assert_eq!(kinds(&carried), [("right", FRAME_PEER_FLAGS)]);
         let both = peering(&writer, owner.id()).unwrap();
