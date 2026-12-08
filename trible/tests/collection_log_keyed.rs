@@ -9,6 +9,7 @@
 //! - a keyed commit by an Ed25519 typed signer;
 //! - a keyed commit whose signature no longer matches its statement;
 //! - a keyed commit whose key blob is not resident;
+//! - a keyed ATTACH naming the successor;
 //! - a legacy Ed25519 commit, beside them.
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,11 +17,12 @@ use std::process::Command;
 
 use ed25519_dalek::SigningKey;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::capability::capability_action;
 use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
     descriptor, private_policy, CollectionStoreExt, KeyedCommit, ACTION_WRITE,
 };
-use triblespace_core::capability::capability_action;
+use triblespace_core::inline::Inline;
 use triblespace_core::metadata;
 use triblespace_core::prelude::entity;
 use triblespace_core::repo::pile::Pile;
@@ -62,7 +64,11 @@ fn line_of(output: &str, id: &str) -> BTreeMap<String, String> {
                 .is_some_and(|field| field.eq_ignore_ascii_case(id))
         })
         .collect();
-    assert_eq!(lines.len(), 1, "exactly one line for record {id}:\n{output}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "exactly one line for record {id}:\n{output}"
+    );
     let line = lines[0];
     let mut fields = BTreeMap::new();
     fields.insert(
@@ -154,19 +160,28 @@ fn log_long_prints_every_keyed_record_with_signer_scheme_signature_and_provenanc
     pile.insert_keyed_commit(&tampered).unwrap();
 
     // A keyed commit whose key blob never arrived.
-    let (keyless_commit, _key, signature) = KeyedCommit::sign(
-        &keyless,
-        successor.handle(),
-        fresh.data(),
-        fresh.metadata(),
-    )
-    .unwrap();
+    let (keyless_commit, _key, signature) =
+        KeyedCommit::sign(&keyless, successor.handle(), fresh.data(), fresh.metadata()).unwrap();
     pile.put::<SigningSignature, _>(signature).unwrap();
     pile.insert_keyed_commit(&keyless_commit).unwrap();
 
+    // A keyed ATTACH naming the successor, by the ML-DSA-44 writer.
+    let attach = pile
+        .attach_keyed(
+            &writer,
+            successor.handle(),
+            fresh.data(),
+            Inline::new([0xAB; 32]),
+        )
+        .unwrap();
+
     // A legacy Ed25519 commit in the successor itself.
     let legacy_beside = pile
-        .commit(successor, &host, entity! { metadata::name: "legacy beside" })
+        .commit(
+            successor,
+            &host,
+            entity! { metadata::name: "legacy beside" },
+        )
         .unwrap();
     pile.flush().unwrap();
     pile.close().unwrap();
@@ -187,7 +202,10 @@ fn log_long_prints_every_keyed_record_with_signer_scheme_signature_and_provenanc
     assert_eq!(line["signature"], "ok");
     // Sources in fingerprint order, authors paired by position.
     let mut sources = [
-        (id(by_host.fingerprint()), lower(host.verifying_key().to_bytes())),
+        (
+            id(by_host.fingerprint()),
+            lower(host.verifying_key().to_bytes()),
+        ),
         (
             id(by_colleague.fingerprint()),
             lower(colleague.verifying_key().to_bytes()),
@@ -198,7 +216,10 @@ fn log_long_prints_every_keyed_record_with_signer_scheme_signature_and_provenanc
         line["sources"],
         format!("{},{}", sources[0].0, sources[1].0).to_lowercase()
     );
-    assert_eq!(line["authors"], format!("{},{}", sources[0].1, sources[1].1));
+    assert_eq!(
+        line["authors"],
+        format!("{},{}", sources[0].1, sources[1].1)
+    );
 
     let line = line_of(&output, &id(fresh.fingerprint()));
     assert_eq!(line["kind"], "keyed-commit");
@@ -233,6 +254,18 @@ fn log_long_prints_every_keyed_record_with_signer_scheme_signature_and_provenanc
         line["line"]
     );
 
+    assert!(
+        output.contains("keyed-attaches=1"),
+        "the header counts the keyed attaches:\n{output}"
+    );
+    let line = line_of(&output, &id(attach.fingerprint()));
+    assert_eq!(line["kind"], "keyed-attach", "{}", line["line"]);
+    assert_eq!(line["node"], lower(fresh.data().raw));
+    assert_eq!(line["attachment"], "ab".repeat(32));
+    assert_eq!(line["signer"], lower(writer.public_key().get_handle().raw));
+    assert_eq!(line["scheme"], "ml-dsa-44");
+    assert_eq!(line["signature"], "ok");
+
     let line = line_of(&output, &id(legacy_beside.fingerprint()));
     assert_eq!(line["kind"], "commit");
     assert_eq!(line["signer"], lower(host.verifying_key().to_bytes()));
@@ -254,10 +287,10 @@ fn log_finds_a_collection_holding_only_keyed_records() {
         1,
     )
     .unwrap();
-    let successor = pile
-        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
-            "keyed-only", binding,
-        ))
+    let successor =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("keyed-only", binding),
+        )
         .unwrap();
     let commit = pile
         .commit_keyed(successor, &root, entity! { metadata::name: "only keyed" })

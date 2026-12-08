@@ -68,7 +68,7 @@ use crate::repo::{
 use crate::signing::{Signer, SigningPublicKey};
 
 use super::discovery::CollectionDiscoveryError;
-use super::records::{CollectionCommit, KeyedCommitVerificationError};
+use super::records::{CollectionCommit, CollectionRecordFingerprint, KeyedCommitVerificationError};
 use super::{
     Collection, CollectionData, CollectionHandle, CollectionRead, CollectionRecord, CollectionStore,
 };
@@ -384,6 +384,69 @@ impl MigrationSurvey {
     }
 }
 
+/// The content pair a COMMIT asserts, or `None` when its signature does not
+/// verify: an unverifiable signature is not an assertion, so such a commit is
+/// neither a source nor an author. This is the one definition of what a
+/// COMMIT carries; [`survey`] and [`resolve_sources`] both decide through it.
+pub fn carried_pair(commit: &CollectionCommit) -> Option<CommitPair> {
+    commit.verify_strict().ok()?;
+    Some((commit.data(), commit.metadata()))
+}
+
+/// One COMMIT that carried content resolves to: the commit and its author.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CarrySource {
+    /// The source COMMIT's record id.
+    pub commit: CollectionRecordFingerprint,
+    /// The raw Ed25519 public key that signed it.
+    pub author: [u8; 32],
+}
+
+/// Resolve content pairs held by `target` against the COMMITs that assert
+/// them elsewhere.
+///
+/// For each pair in `pairs`: every COMMIT of a collection other than
+/// `target` whose [`carried_pair`] is exactly that pair, in record-id order.
+/// Adoption records no provenance (the adopter signs only the act of
+/// adoption), so original authors are resolved here, not recorded. Content
+/// asserted identically in several collections, or by several signers,
+/// resolves to every one of those commits. A pair with no source is absent
+/// from the result.
+pub fn resolve_sources<S>(
+    snapshot: &S,
+    target: CollectionHandle,
+    pairs: &BTreeSet<CommitPair>,
+) -> Result<BTreeMap<CommitPair, Vec<CarrySource>>, S::RecordsError>
+where
+    S: CollectionRead,
+{
+    let mut resolved: BTreeMap<CommitPair, BTreeSet<CarrySource>> = BTreeMap::new();
+    if pairs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    for record in snapshot.records()? {
+        let CollectionRecord::Commit(commit) = record? else {
+            continue;
+        };
+        if commit.collection() == target {
+            continue;
+        }
+        let Some(pair) = carried_pair(&commit) else {
+            continue;
+        };
+        if pairs.contains(&pair) {
+            resolved.entry(pair).or_default().insert(CarrySource {
+                commit: commit.fingerprint(),
+                author: commit.public_key().raw,
+            });
+        }
+    }
+    Ok(resolved
+        .into_iter()
+        .map(|(pair, sources)| (pair, sources.into_iter().collect()))
+        .collect())
+}
+
 /// Failure of [`survey`]: only the record walk can fail.
 ///
 /// Everything else this module reads — a descriptor, a policy, a proof — is
@@ -449,7 +512,7 @@ where
             }
             continue;
         };
-        if commit.verify_strict().is_err() {
+        let Some(pair) = carried_pair(commit) else {
             // An unverifiable signature is not an assertion. On a source it
             // carries no author claim, and the author claim is what the
             // admission split is about; on the target it does not make the
@@ -460,8 +523,7 @@ where
                 target_invalid += 1;
             }
             continue;
-        }
-        let pair = (commit.data(), commit.metadata());
+        };
         if is_target {
             target_content.insert(pair);
             if Some(commit.public_key().raw) == signer_bytes {

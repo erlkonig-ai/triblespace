@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+- `pile collection log` prints keyed records: `keyed-commit` and
+  `keyed-attach` lines with `signer=` (the key handle), `scheme=`
+  (`ml-dsa-44`, `ed25519`, or `unavailable` when the key blob is not
+  resident) and `signature=ok` or `signature=INVALID (...)` from Core's
+  verification. A keyed commit carrying content that verified legacy COMMITs
+  of other collections assert prints `sources=` and `authors=`, resolved
+  through Core's `migration::resolve_sources`, not recorded. The header
+  counts `keyed-commits=` and `keyed-attaches=`, and a collection holding
+  only keyed commits is found.
+
 - `pile net identity` and `pile net sync` load the node key file once with
   Core's `load_any`. For a typed ML-DSA-44 file, `identity` prints the file's
   own handle as `node:`, the id Net's `endpoint_identity_of` gives the same

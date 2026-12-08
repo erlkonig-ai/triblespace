@@ -48,6 +48,9 @@ use triblespace_core::collection::{
     CollectionSnapshotExt, CollectionStoreExt, TryFromCover,
 };
 use triblespace_core::collection::{CollectionRead, HeldRead, HeldStore};
+use triblespace_core::collection::migration::{self, CommitPair};
+use triblespace_core::collection::KeyedCommitVerificationError;
+use triblespace_core::signing::{PublicKey, SigningPublicKey};
 use triblespace_core::id::Id;
 use triblespace_core::inline::encodings::genid::GenId;
 use triblespace_core::inline::encodings::hash::{Blake3, Handle, Hash};
@@ -183,11 +186,18 @@ pub enum Command {
         /// to disambiguate a name that itself looks like a handle.
         collection: String,
     },
-    /// List the commit, merge, and derive records that name one collection.
+    /// List the commit, merge, derive and attach records that name one
+    /// collection, then its keyed commits and keyed attaches.
     ///
     /// This is the record stream itself, in the store's deterministic
     /// fingerprint order — not a commit chain, because a collection has no
-    /// head to walk back from. Signatures are verified as they are printed.
+    /// head to walk back from. Signatures are verified as they are printed;
+    /// a failure is printed as `signature=INVALID (...)`, never skipped. A
+    /// keyed line names its signer by key handle and its `scheme=`. A keyed
+    /// commit whose exact content pair a verified legacy COMMIT of another
+    /// collection asserts prints `sources=` (those commits) and `authors=`
+    /// (their signers), paired by position. These are resolved from the
+    /// pile, not recorded: adoption signs only the act of adoption.
     Log {
         /// Path to the pile file to read.
         pile: PathBuf,
@@ -1979,8 +1989,20 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         let snapshot = pile
             .snapshot()
             .map_err(|e| anyhow!("pile snapshot: {e:?}"))?;
-        let rows = enumerate(&snapshot)?;
+        // A keyed successor may hold no legacy record at all; count its keyed
+        // commits as a row so it resolves like any other collection.
+        let mut refs = referenced_collections(&snapshot)?;
+        for collection in snapshot.keyed_commit_collections() {
+            refs.entry(collection).or_default();
+        }
+        let rows = enumerate_references(&snapshot, refs);
         let handle = resolve(&rows, &reference)?;
+        let keyed_commits = snapshot
+            .keyed_commits(handle)
+            .map_err(|e| anyhow!("decode keyed commits: {e:?}"))?;
+        let keyed_attaches = snapshot
+            .keyed_attaches(handle)
+            .map_err(|e| anyhow!("decode keyed attaches: {e:?}"))?;
         let row = rows
             .iter()
             .find(|row| row.handle == handle)
@@ -2000,13 +2022,16 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         }
         println!();
         println!(
-            "records: {} (commits={} merges={} derives-from={} derives-into={} attaches={})",
-            row.refs.total(),
+            "records: {} (commits={} merges={} derives-from={} derives-into={} attaches={} \
+             keyed-commits={} keyed-attaches={})",
+            row.refs.total() + keyed_commits.len() + keyed_attaches.len(),
             row.refs.commits,
             row.refs.merges,
             row.refs.derives_from,
             row.refs.derives_into,
             row.refs.attaches,
+            keyed_commits.len(),
+            keyed_attaches.len(),
         );
         println!();
 
@@ -2071,6 +2096,80 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
                     );
                 }
             }
+        }
+        // Keyed records, in fingerprint order. Each is verified by core
+        // against its resident key and signature blobs; a failure is printed
+        // as a failure. Keyed carried content has its sources and original
+        // authors resolved (not recorded) through the migration module's one
+        // definition of carried.
+        let pairs: BTreeSet<CommitPair> = keyed_commits
+            .iter()
+            .map(|commit| (commit.data(), commit.metadata()))
+            .collect();
+        let sources = migration::resolve_sources(&snapshot, handle, &pairs)
+            .map_err(|e| anyhow!("resolve carried sources: {e:?}"))?;
+        let scheme = |key: Inline<Handle<SigningPublicKey>>| -> &'static str {
+            match snapshot.get::<Blob<SigningPublicKey>, SigningPublicKey>(key) {
+                Err(_) => "unavailable",
+                Ok(blob) => match PublicKey::try_from_blob(blob) {
+                    Err(_) => "malformed",
+                    Ok(key) => Id::new(key.scheme())
+                        .map(super::signing::scheme_name)
+                        .unwrap_or("unknown"),
+                },
+            }
+        };
+        let keyed_signature = |result: Result<(), KeyedCommitVerificationError>| match result {
+            Ok(()) => "ok".to_owned(),
+            Err(error) => format!("INVALID ({error})"),
+        };
+        for commit in &keyed_commits {
+            if limit != 0 && printed == limit {
+                skipped += 1;
+                continue;
+            }
+            printed += 1;
+            let mut provenance = String::new();
+            if let Some(resolved) = sources.get(&(commit.data(), commit.metadata())) {
+                let ids: Vec<String> = resolved
+                    .iter()
+                    .map(|source| abbrev(&format!("{:X}", source.commit), long))
+                    .collect();
+                let authors: Vec<String> = resolved
+                    .iter()
+                    .map(|source| abbrev(&hex::encode_upper(source.author), long))
+                    .collect();
+                provenance = format!(
+                    "  sources={}  authors={}",
+                    ids.join(","),
+                    authors.join(",")
+                );
+            }
+            println!(
+                "keyed-commit  {:X}  data={}  meta={}  signer={}  scheme={}  signature={}{provenance}",
+                commit.fingerprint(),
+                short(commit.data().raw),
+                short(commit.metadata().raw),
+                abbrev(&hex::encode_upper(commit.public_key().raw), long),
+                scheme(commit.public_key()),
+                keyed_signature(commit.verify(&snapshot)),
+            );
+        }
+        for attach in &keyed_attaches {
+            if limit != 0 && printed == limit {
+                skipped += 1;
+                continue;
+            }
+            printed += 1;
+            println!(
+                "keyed-attach  {:X}  node={}  attachment={}  signer={}  scheme={}  signature={}",
+                attach.fingerprint(),
+                short(attach.node().raw),
+                short(attach.attachment().raw),
+                abbrev(&hex::encode_upper(attach.public_key().raw), long),
+                scheme(attach.public_key()),
+                keyed_signature(attach.verify(&snapshot)),
+            );
         }
         if skipped > 0 {
             println!();
