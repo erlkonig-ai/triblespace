@@ -3327,6 +3327,188 @@ mod tests {
         }
         assert_ne!(choices[0], choices[1]);
     }
+
+    #[test]
+    fn keyed_config_reloads_when_late_blob_or_delegated_proof_arrives() {
+        use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+        use triblespace_core::blob::{Blob, IntoBlob};
+        use triblespace_core::capability::keyed::KeyedCapabilityProof;
+        use triblespace_core::capability::{CapabilityResource, capability_action};
+        use triblespace_core::collection::selection::{
+            Selection, keyed_config_descriptor, keyed_config_facts, keyed_config_handle,
+            sync_collection, sync_selected, sync_selection,
+        };
+        use triblespace_core::collection::{
+            ACTION_WRITE, CollectionHandle, CollectionStoreExt, KeyedCommit, write_capability,
+        };
+        use triblespace_core::prelude::{TribleSet, entity};
+        use triblespace_core::repo::memoryrepo::MemoryRepo;
+        use triblespace_core::repo::{
+            BlobStorePut, KeyedCommitStore, KeyedProofStore, SnapshotSource, StoreChanges,
+            StoreSnapshot as _,
+        };
+        use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+        let root = Signer::ml_dsa_44_from_seed(&[31; 32]).unwrap();
+        let delegate = Signer::ml_dsa_44_from_seed(&[32; 32]).unwrap();
+        let root_blob = root.public_key();
+        let authority = super::SyncAuthority::keyed(&root_blob).unwrap();
+        let local = root_blob.get_handle().raw;
+        let config_handle = keyed_config_handle(&root_blob).unwrap();
+
+        let mut store = MemoryRepo::default();
+        store
+            .register_collection::<SimpleArchive>(keyed_config_descriptor(&root_blob).unwrap())
+            .unwrap();
+        let empty_meta = store.put::<SimpleArchive, _>(TribleSet::new()).unwrap();
+        let active = super::ActiveCollections::new();
+
+        // Part A: keyed config COMMIT arrives before its payload blob (`StoreChanges::BLOBS` only).
+        let target_a = CollectionHandle::new(*blake3::hash(b"late-blob-config-target").as_bytes());
+        let facts_a = entity! {
+            sync_collection: target_a,
+            sync_selected: true,
+        };
+        let data_blob_a: Blob<SimpleArchive> = facts_a.facts().clone().to_blob();
+        let (commit_a, key_blob_a, sig_blob_a) = KeyedCommit::sign(
+            &root,
+            config_handle,
+            data_blob_a.get_handle().transmute(),
+            empty_meta,
+        )
+        .unwrap();
+        store.put::<SigningPublicKey, _>(key_blob_a).unwrap();
+        store.put::<SigningSignature, _>(sig_blob_a).unwrap();
+        store.insert_keyed_commit(&commit_a).unwrap();
+
+        let before_a = store.snapshot().unwrap();
+        let serving_before_a = super::StoreSnapshot::from_store_changes(
+            before_a.clone(),
+            &active,
+            &active,
+            local,
+            authority,
+            None,
+            None,
+            StoreChanges::ALL,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_before_a.config, target_a),
+            Selection::Unset,
+            "without its payload blob, the keyed selection is not yet readable"
+        );
+
+        // Now deliver ONLY the missing payload blob (no COLLECTION_RECORDS change).
+        store.put::<SimpleArchive, _>(data_blob_a).unwrap();
+        let after_a = store.snapshot().unwrap();
+        let changes_a = after_a.changes_since(&before_a);
+        assert_eq!(
+            changes_a,
+            StoreChanges::BLOBS,
+            "delivering the payload blob must produce a BLOBS-only change"
+        );
+        let cli_facts_a = keyed_config_facts(&after_a, config_handle).unwrap();
+        assert_eq!(sync_selection(&cli_facts_a, target_a), Selection::Selected);
+
+        let serving_after_a = super::StoreSnapshot::from_store_changes(
+            after_a.clone(),
+            &active,
+            &active,
+            local,
+            authority,
+            Some(&before_a),
+            Some(&serving_before_a),
+            changes_a,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_after_a.config, target_a),
+            Selection::Selected,
+            "StoreSnapshot must reload keyed config when BLOBS arrive without COLLECTION_RECORDS"
+        );
+
+        // Part B: keyed config COMMIT from a delegated writer arrives before its WRITE proof
+        // (`StoreChanges::CAPABILITY_PROOFS` only).
+        let target_b = CollectionHandle::new(*blake3::hash(b"late-proof-config-target").as_bytes());
+        let facts_b = entity! {
+            sync_collection: target_b,
+            sync_selected: true,
+        };
+        let data_blob_b: Blob<SimpleArchive> = facts_b.facts().clone().to_blob();
+        let (commit_b, key_blob_b, sig_blob_b) = KeyedCommit::sign(
+            &delegate,
+            config_handle,
+            data_blob_b.get_handle().transmute(),
+            empty_meta,
+        )
+        .unwrap();
+        let write_def_blob: Blob<SimpleArchive> = entity! { capability_action: ACTION_WRITE }
+            .facts()
+            .clone()
+            .to_blob();
+        assert_eq!(write_def_blob.get_handle(), write_capability());
+        let (proof_b, proof_sig_b) = KeyedCapabilityProof::new(
+            CapabilityResource::from(config_handle),
+            &root,
+            write_capability(),
+            delegate.public_key().get_handle(),
+        )
+        .unwrap();
+        store.put::<SimpleArchive, _>(data_blob_b).unwrap();
+        store.put::<SigningPublicKey, _>(key_blob_b).unwrap();
+        store.put::<SigningSignature, _>(sig_blob_b).unwrap();
+        store.put::<SimpleArchive, _>(write_def_blob).unwrap();
+        store.put::<SigningSignature, _>(proof_sig_b).unwrap();
+        store.insert_keyed_commit(&commit_b).unwrap();
+
+        let before_b = store.snapshot().unwrap();
+        let serving_before_b = super::StoreSnapshot::from_store_changes(
+            before_b.clone(),
+            &active,
+            &active,
+            local,
+            authority,
+            Some(&after_a),
+            Some(&serving_after_a),
+            before_b.changes_since(&after_a),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_before_b.config, target_b),
+            Selection::Unset,
+            "without its delegated WRITE proof, delegate's keyed config commit is not admitted"
+        );
+
+        // Now deliver ONLY the delegated WRITE capability proof (no COLLECTION_RECORDS change).
+        store.insert_keyed_proof(&proof_b).unwrap();
+        let after_b = store.snapshot().unwrap();
+        let changes_b = after_b.changes_since(&before_b);
+        assert_eq!(
+            changes_b,
+            StoreChanges::CAPABILITY_PROOFS,
+            "delivering the delegated WRITE proof must produce a CAPABILITY_PROOFS-only change"
+        );
+        let cli_facts_b = keyed_config_facts(&after_b, config_handle).unwrap();
+        assert_eq!(sync_selection(&cli_facts_b, target_b), Selection::Selected);
+
+        let serving_after_b = super::StoreSnapshot::from_store_changes(
+            after_b,
+            &active,
+            &active,
+            local,
+            authority,
+            Some(&before_b),
+            Some(&serving_before_b),
+            changes_b,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_after_b.config, target_b),
+            Selection::Selected,
+            "StoreSnapshot must reload keyed config when CAPABILITY_PROOFS arrive without COLLECTION_RECORDS"
+        );
+    }
 }
 
 #[cfg(test)]

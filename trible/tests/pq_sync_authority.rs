@@ -20,8 +20,8 @@ use triblespace_core::collection::selection::{
 };
 use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
-    CollectionHandle, CollectionSnapshotExt, CollectionStoreExt, CoverageRead, ACTION_READ,
-    ACTION_WRITE,
+    read_capability, write_capability, AdmissionPolicy, CollectionHandle, CollectionSnapshotExt,
+    CollectionStoreExt, CoverageRead, KeyedCommitStoreExt, ACTION_READ, ACTION_WRITE,
 };
 use triblespace_core::macros::entity;
 use triblespace_core::metadata;
@@ -31,6 +31,7 @@ use triblespace_core::repo::SnapshotSource;
 use triblespace_core::signing::{Signer, SCHEME_ED25519, SCHEME_ML_DSA_44};
 use triblespace_core::signing_key_file::{self, LoadedKey};
 use triblespace_core::trible::Fragment;
+use triblespace_net::health_record::{Component, Condition, Recorder, State};
 use triblespace_net::telemetry;
 
 struct ChildGuard(Option<Child>);
@@ -520,5 +521,131 @@ fn legacy_ed25519_sync_still_works_beside_keyed() {
     assert!(
         h_out.contains(&format!("node {legacy_hex}: fresh observation")),
         "expected fresh legacy health observation:\n{h_out}"
+    );
+}
+
+#[test]
+fn legacy_ed25519_health_reader_also_reports_keyed_endpoint_key_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let pile_path = dir.path().join("mixed-health.pile");
+    let legacy_key_path = dir.path().join("legacy.key");
+    let keyed_key_path = dir.path().join("keyed.key");
+    std::fs::File::create(&pile_path).unwrap();
+
+    let legacy = signing_key_file::init(&legacy_key_path).unwrap();
+    let legacy_vk = legacy.verifying_key();
+    let legacy_hex = hex::encode(legacy_vk.as_bytes());
+
+    signing_key_file::init_typed(&keyed_key_path, SCHEME_ML_DSA_44).unwrap();
+    let keyed = load_typed(&keyed_key_path);
+    let keyed_pk = keyed.public_key();
+    let keyed_principal = keyed_pk.get_handle();
+    let keyed_hex = hex::encode(keyed_principal.raw);
+
+    // One shared health collection admitting both the legacy Ed25519 key and the ML-DSA-44 key.
+    let legacy_read = AdmissionPolicy::direct(legacy_vk).binding(read_capability());
+    let legacy_write = AdmissionPolicy::direct(legacy_vk).binding(write_capability());
+    let keyed_read = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [keyed_pk.clone()],
+        1,
+    )
+    .unwrap();
+    let keyed_write = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [keyed_pk],
+        1,
+    )
+    .unwrap();
+    let shared_desc = named_with_policies::<SimpleArchive>(
+        "mixed-swarm-health",
+        legacy_read + legacy_write + keyed_read + keyed_write,
+    );
+
+    let mut pile = Pile::open(&pile_path).unwrap();
+    let shared_col = pile
+        .register_collection::<SimpleArchive>(shared_desc)
+        .unwrap();
+    let shared_hex = hex::encode(shared_col.handle().raw);
+
+    let now = triblespace_core::clock::epoch_now();
+    let mut legacy_rec = Recorder::new(legacy_vk);
+    let legacy_frag = legacy_rec
+        .record(
+            now,
+            [Condition {
+                component: Component::Host,
+                collection: None,
+                peer: None,
+                state: State::Current,
+                alert: false,
+            }],
+        )
+        .unwrap();
+    pile.commit(shared_col, &legacy, legacy_frag).unwrap();
+
+    let mut keyed_rec = Recorder::new_keyed(keyed_principal);
+    let keyed_frag = keyed_rec
+        .record(
+            now,
+            [Condition {
+                component: Component::Store,
+                collection: None,
+                peer: None,
+                state: State::Current,
+                alert: false,
+            }],
+        )
+        .unwrap();
+    pile.commit_keyed_fragment(shared_col, &keyed, keyed_frag)
+        .unwrap();
+    pile.close().unwrap();
+
+    // Control: keyed reader already sees both legacy and keyed reports.
+    let keyed_out = trible_cmd(&["pile", "net", "health"])
+        .arg(&pile_path)
+        .arg("--key")
+        .arg(&keyed_key_path)
+        .arg("--collection")
+        .arg(&shared_hex)
+        .output()
+        .unwrap();
+    let k_stdout = text(&keyed_out.stdout);
+    assert!(
+        keyed_out.status.success(),
+        "keyed health reader failed:\n{}",
+        text(&keyed_out.stderr)
+    );
+    assert!(
+        k_stdout.contains(&format!("node {legacy_hex}: fresh observation")),
+        "keyed reader must see legacy report:\n{k_stdout}"
+    );
+    assert!(
+        k_stdout.contains(&format!("node {keyed_hex}: fresh observation")),
+        "keyed reader must see keyed report:\n{k_stdout}"
+    );
+
+    // Target: legacy Ed25519 reader must ALSO see both legacy and keyed reports on the shared collection.
+    let legacy_out = trible_cmd(&["pile", "net", "health"])
+        .arg(&pile_path)
+        .arg("--key")
+        .arg(&legacy_key_path)
+        .arg("--collection")
+        .arg(&shared_hex)
+        .output()
+        .unwrap();
+    let l_stdout = text(&legacy_out.stdout);
+    assert!(
+        legacy_out.status.success(),
+        "legacy health reader failed:\n{}",
+        text(&legacy_out.stderr)
+    );
+    assert!(
+        l_stdout.contains(&format!("node {legacy_hex}: fresh observation")),
+        "legacy reader must see legacy report:\n{l_stdout}"
+    );
+    assert!(
+        l_stdout.contains(&format!("node {keyed_hex}: fresh observation")),
+        "legacy reader must also see keyed endpoint_key report on shared collection:\n{l_stdout}"
     );
 }
