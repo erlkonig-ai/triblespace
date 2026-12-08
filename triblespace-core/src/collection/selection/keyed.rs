@@ -19,9 +19,9 @@
 //! because an ML-DSA-44 endpoint has no Ed25519 public key to name it by.
 //!
 //! Writes are keyed COMMITs signed by a typed [`Signer`] through
-//! [`PileFile::commit_keyed`](crate::repo::pile::PileFile::commit_keyed). A
-//! keyed claim is admitted only by a reader that decides it, which a [`Pile`]
-//! does as it settles its coverage, so the writers take a `Pile`.
+//! [`KeyedCommitStoreExt::commit_keyed_fragment`], so any store implementing
+//! `BlobStorePut + KeyedCommitStore` (including [`Pile`](crate::repo::pile::Pile)
+//! and `Covered<Repairing<PileFile>>`) can write them.
 //!
 //! [`read_capability`]: crate::collection::read_capability
 //! [`write_capability`]: crate::collection::write_capability

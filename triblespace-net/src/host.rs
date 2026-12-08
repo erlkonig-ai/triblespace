@@ -431,7 +431,7 @@ impl<R> StoreSnapshot<R> {
         active: &ActiveCollections,
         full: &ActiveCollections,
         local: PeerId,
-        authority: SyncAuthority,
+        authority: impl Into<SyncAuthority>,
         previous_store: Option<&R>,
         previous: Option<&Self>,
         changes: StoreChanges,
@@ -439,6 +439,7 @@ impl<R> StoreSnapshot<R> {
     where
         R: StoreRead + HeldRead + KeyedProofRead + KeyedCommitRead + Clone,
     {
+        let authority = authority.into();
         let mut collections = CollectionSnapshotIndex::new();
         let bearer_locators = match (previous_store, previous) {
             (Some(_), Some(previous)) if !changes.contains(StoreChanges::BLOBS) => {
