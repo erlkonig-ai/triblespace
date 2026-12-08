@@ -16,7 +16,7 @@ use triblespace_core::capability::{CapabilityHandle, CapabilityProof, Capability
 use triblespace_core::clock::{self, VirtualClock};
 use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
 use triblespace_core::collection::{
-    AdmissionPolicy, Collection, CollectionCommit, CollectionHandle, CollectionPolicy,
+    ACTION_READ, AdmissionPolicy, Collection, CollectionCommit, CollectionHandle, CollectionPolicy,
     CollectionRead, CollectionRecord, CollectionSnapshotExt, CollectionStore, CollectionStoreExt,
     private_policy, read_capability, write_capability,
 };
@@ -72,8 +72,11 @@ fn proof(
     )
 }
 
+/// The name every pile here holds its collection under.
+const NAME: &str = "collection-host-e2e";
+
 fn register(store: &mut MemoryRepo, policy: CollectionPolicy) -> Collection<SimpleArchive> {
-    store.collection("collection-host-e2e", policy).unwrap()
+    store.collection(NAME, policy).unwrap()
 }
 
 /// The records naming `collection`, leaving out the pile's configuration.
@@ -252,15 +255,23 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
             AdmissionPolicy::direct(issuer_key.verifying_key()),
         );
 
+        // C's ML-DSA-44 READ and WRITE root is the issuer's node, and the
+        // grant is keyed: on /38 a v5 grant names no node (78ed5353).
         let mut issuer_store = MemoryRepo::default();
-        let collection = register(&mut issuer_store, policy);
-        let read_proof = proof(
+        let collection = roots::collection(
+            &mut issuer_store,
+            NAME,
+            policy,
+            &[&issuer_key],
+            &[&issuer_key],
+        );
+        let read_proof = roots::grant(
             &issuer_key,
+            roots::read_def(),
             &recipient_key,
-            read_capability(),
             collection.handle(),
         );
-        issuer_store.insert_proof(read_proof.clone()).unwrap();
+        read_proof.load(&mut issuer_store);
         select(&mut issuer_store, &issuer_key, collection.handle());
         let payload_facts = entity! {
             triblespace_core::metadata::tag: triblespace_core::metadata::KIND_MULTI,
@@ -325,21 +336,18 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
         // the grant converged.
         assert!(net.dial_count(issuer_id, recipient_id) >= 1);
         assert_eq!(
-            before_selection
-                .proofs()
-                .unwrap()
-                .map(Result::unwrap)
-                .collect::<Vec<_>>(),
-            [read_proof.clone()]
+            roots::keyed(&before_selection, collection.handle()),
+            [read_proof.proof.clone()]
         );
         assert!(before_selection.contains_blob(read_capability()).unwrap());
         assert!(!before_selection.contains_blob(write_capability()).unwrap());
         assert_eq!(before_selection.records().unwrap().count(), 0);
-        assert!(
-            recipient_collection
-                .reader_is_admitted(&before_selection, recipient_key.verifying_key())
-                .unwrap()
-        );
+        assert!(roots::admits(
+            &before_selection,
+            collection.handle(),
+            &recipient_key,
+            ACTION_READ
+        ));
         // The recipient sees it was granted C, which it does not sync yet.
         assert_eq!(recipient.health().named_unselected, [collection.handle()]);
         // Selecting C makes the recipient ask the issuer, a key of C's grant
@@ -354,20 +362,19 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
         advance(&clock, &mut [&mut issuer, &mut recipient], 32).await;
         let dangling = recipient.snapshot().unwrap();
         assert_eq!(records_of(&dangling, collection.handle()), 1);
-        assert!(recipient.health().named_unselected.is_empty(), "selected now");
-        let received = dangling
-            .proofs()
-            .unwrap()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>();
-        assert_eq!(received, [read_proof]);
+        assert!(
+            recipient.health().named_unselected.is_empty(),
+            "selected now"
+        );
+        assert_eq!(
+            roots::keyed(&dangling, collection.handle()),
+            [read_proof.proof]
+        );
         assert!(dangling.contains_blob(read_capability()).unwrap());
         assert!(dangling.contains_blob(write_capability()).unwrap());
         assert!(!dangling.contains_blob(payload_handle).unwrap());
         assert!(
-            recipient_collection
-                .reader_is_admitted(&dangling, recipient_key.verifying_key())
-                .unwrap(),
+            roots::admits(&dangling, collection.handle(), &recipient_key, ACTION_READ),
             "selected definitions interpret the already-received valid READ evidence",
         );
         assert_eq!(recipient_collection.admitted(&dangling).unwrap().len(), 1);
@@ -392,11 +399,12 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
             "ordinary exact acquisition remains available for the prepared READ definition",
         );
         let read_ready = recipient.snapshot().unwrap();
-        assert!(
-            recipient_collection
-                .reader_is_admitted(&read_ready, recipient_key.verifying_key())
-                .unwrap()
-        );
+        assert!(roots::admits(
+            &read_ready,
+            collection.handle(),
+            &recipient_key,
+            ACTION_READ
+        ));
         assert!(read_ready.contains_blob(write_capability()).unwrap());
         assert_eq!(recipient_collection.admitted(&read_ready).unwrap().len(), 1);
         assert!(!read_ready.contains_blob(payload_handle).unwrap());
@@ -424,7 +432,7 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
                 .is_empty()
         );
         assert_eq!(records_of(&admitted, collection.handle()), 1);
-        assert_eq!(admitted.proofs().unwrap().count(), 1);
+        assert_eq!(roots::keyed(&admitted, collection.handle()).len(), 1);
         assert_eq!(admitted.wants().unwrap().count(), 0);
 
         // The committed payload remains an ordinary exact-H bearer read.
@@ -442,11 +450,12 @@ fn issuer_held_read_proof_reaches_a_handle_only_recipient_by_grant_exchange() {
         );
 
         let ready = recipient.snapshot().unwrap();
-        assert!(
-            recipient_collection
-                .reader_is_admitted(&ready, recipient_key.verifying_key())
-                .unwrap()
-        );
+        assert!(roots::admits(
+            &ready,
+            collection.handle(),
+            &recipient_key,
+            ACTION_READ
+        ));
         assert_eq!(recipient_collection.admitted(&ready).unwrap().len(), 1,);
         assert_eq!(
             ready
@@ -496,8 +505,16 @@ fn write_proof_later_activates_repaired_commit_without_reaching_publisher() {
             AdmissionPolicy::direct(write_root.verifying_key()),
         );
 
+        // C's ML-DSA-44 READ and WRITE roots are the roots' nodes, beside the
+        // v5 policy that admits the writer's record (78ed5353).
         let mut server_store = MemoryRepo::default();
-        let collection = register(&mut server_store, policy.clone());
+        let collection = roots::collection(
+            &mut server_store,
+            NAME,
+            policy.clone(),
+            &[&read_root],
+            &[&write_root],
+        );
         let payload = TribleSet::new().to_blob();
         let payload_handle = server_store.put::<SimpleArchive, _>(payload).unwrap();
         server_store
@@ -516,18 +533,24 @@ fn write_proof_later_activates_repaired_commit_without_reaching_publisher() {
         );
 
         let mut reader_store = MemoryRepo::default();
-        let reader_collection = register(&mut reader_store, policy);
+        let reader_collection = roots::collection(
+            &mut reader_store,
+            NAME,
+            policy,
+            &[&read_root],
+            &[&write_root],
+        );
         assert_eq!(reader_collection.handle(), collection.handle());
-        reader_store
-            .insert_proof(proof(
-                &read_root,
-                &reader_key,
-                read_capability(),
-                collection.handle(),
-            ))
-            .unwrap();
-        // Both select C: the reader's READ proof reaches the server as the
-        // credential of its peering request.
+        roots::grant(
+            &read_root,
+            roots::read_def(),
+            &reader_key,
+            collection.handle(),
+        )
+        .load(&mut reader_store);
+        // Both select C: the reader's keyed READ grant reaches the server as
+        // the credential of its peering request. The WRITE proof stays v5:
+        // it admits the writer's Ed25519-signed record.
         select(&mut server_store, &server_key, collection.handle());
         select(&mut reader_store, &reader_key, collection.handle());
 
@@ -581,7 +604,12 @@ fn write_proof_later_activates_repaired_commit_without_reaching_publisher() {
         reader.refresh();
         let after = reader.snapshot().unwrap();
         assert_eq!(records_of(&after, collection.handle()), 1);
-        assert_eq!(after.proofs().unwrap().count(), 2);
+        assert_eq!(after.proofs().unwrap().count(), 1, "the v5 WRITE proof");
+        assert_eq!(
+            roots::keyed(&after, collection.handle()).len(),
+            1,
+            "the keyed READ grant"
+        );
         assert_eq!(reader_collection.admitted(&after).unwrap().len(), 1);
         // Nor any other grant over C: the reader sends C to no key it does
         // not admit to READ C, so it lists the publisher none of C's grants,
@@ -589,6 +617,7 @@ fn write_proof_later_activates_repaired_commit_without_reaching_publisher() {
         // when the reader presented it.
         let publisher = server.snapshot().unwrap();
         assert_eq!(publisher.proofs().unwrap().count(), 0);
+        assert!(roots::keyed(&publisher, collection.handle()).is_empty());
         assert!(collection.admitted(&publisher).unwrap().is_empty());
     }));
 }
@@ -616,8 +645,13 @@ fn native_read_credential_admits_on_retry_and_rejects_writer_only_peer() {
             AdmissionPolicy::direct(write_root.verifying_key()),
         );
 
+        // C's ML-DSA-44 READ and WRITE roots are the roots' nodes, beside the
+        // v5 policy that admits the writer's record (78ed5353).
+        let rooted = |store: &mut MemoryRepo| {
+            roots::collection(store, NAME, policy.clone(), &[&read_root], &[&write_root])
+        };
         let mut server_store = MemoryRepo::default();
-        let collection = register(&mut server_store, policy.clone());
+        let collection = rooted(&mut server_store);
         let write = proof(
             &write_root,
             &writer_key,
@@ -643,19 +677,16 @@ fn native_read_credential_admits_on_retry_and_rejects_writer_only_peer() {
             .unwrap();
 
         let mut reader_store = MemoryRepo::default();
-        let reader_collection = register(&mut reader_store, policy.clone());
-        let read = proof(
-            &read_root,
-            &reader_key,
-            read_capability(),
-            collection.handle(),
-        );
-        reader_store.insert_proof(read.clone()).unwrap();
+        let reader_collection = rooted(&mut reader_store);
+        let read = roots::grant(&read_root, roots::read_def(), &reader_key, collection.handle());
+        read.load(&mut reader_store);
         let mut writer_store = MemoryRepo::default();
-        register(&mut writer_store, policy);
+        rooted(&mut writer_store);
         writer_store.insert_proof(write.clone()).unwrap();
         // Each selects C. The readers find the server as a DHT provider of C
-        // and ask it to peer, presenting their proofs naming themselves. The
+        // and ask it to peer, presenting their proofs naming themselves: the
+        // reader its keyed READ grant, the writer its v5 WRITE proof, which
+        // names no node and admits its Ed25519-signed record. The
         // server keeps the reader's valid READ proof, which admits the
         // reader's next repair.
         for (store, key) in [
@@ -726,9 +757,10 @@ fn native_read_credential_admits_on_retry_and_rejects_writer_only_peer() {
         let dangling = reader.snapshot().unwrap();
         assert_eq!(
             dangling.proofs().unwrap().count(),
-            2,
+            1,
             "the signed WRITE proof repairs with the collection records",
         );
+        assert_eq!(roots::keyed(&dangling, collection.handle()), [read.proof.clone()]);
         assert!(dangling.contains_blob(write_capability()).unwrap());
         let admitted = reader_collection.admitted(&dangling).unwrap();
         assert_eq!(
@@ -776,11 +808,13 @@ fn native_read_credential_admits_on_retry_and_rejects_writer_only_peer() {
             .unwrap()
             .map(Result::unwrap)
             .collect::<Vec<_>>();
-        assert!(held.contains(&write));
-        assert!(held.iter().all(|proof| *proof == write || *proof == read));
-        assert!(!reader_collection
-            .reader_is_admitted(&writer_snapshot, writer_key.verifying_key())
-            .unwrap());
+        assert_eq!(held, [write]);
+        assert!(
+            roots::keyed(&writer_snapshot, collection.handle())
+                .iter()
+                .all(|proof| *proof == read.proof)
+        );
+        assert!(!roots::admits(&writer_snapshot, collection.handle(), &writer_key, ACTION_READ));
         assert!(!writer_snapshot.contains_blob(payload_handle).unwrap());
         assert_eq!(writer_snapshot.wants().unwrap().count(), 0);
     }));

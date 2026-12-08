@@ -15,6 +15,10 @@
 //! simulation's determinism contract makes reproducible.
 #![cfg(feature = "sim")]
 
+mod roots;
+
+use roots::{Share, grant, read_def, write_def};
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -28,16 +32,19 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::blob::{Blob, IntoBlob};
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::capability::policy::resource_policy;
 use triblespace_core::capability::{
     CapabilityHandle, CapabilityProof, CapabilityResource, capability_action,
 };
 use triblespace_core::clock::{self, VirtualClock};
+use triblespace_core::collection::descriptor::named_with_policies;
 use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
+use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
     AdmissionPolicy, Collection, CollectionCommit, CollectionData, CollectionHandle,
     CollectionPolicy, CollectionRead, CollectionRecord, CollectionStore, CollectionStoreExt,
-    empty_metadata_handle, private_policy, read_capability, write_capability,
+    empty_metadata_handle, private_policy, write_capability,
 };
 use triblespace_core::id::Id;
 use triblespace_core::macros::id_hex;
@@ -46,9 +53,10 @@ use triblespace_core::patch::{Blake3Merkle, Entry, IdentitySchema, PATCH};
 use triblespace_core::prelude::entity;
 use triblespace_core::repo::memoryrepo::MemoryRepo;
 use triblespace_core::repo::{
-    BlobStoreList, BlobStorePut, CapabilityProofRead, CapabilityProofStore, SnapshotSource,
+    BlobStoreList, BlobStorePut, CapabilityProofRead, CapabilityProofStore, KeyedProofRead,
+    SnapshotSource,
 };
-use triblespace_core::trible::TribleSet;
+use triblespace_core::trible::{Fragment, TribleSet};
 use triblespace_net::connection::RESET_WALK_REFUSED;
 use triblespace_net::health::{GrantHealth, GrantPeerHealth, PairState};
 use triblespace_net::health_record::{self, Component, DEFAULT_MAX_AGE, State};
@@ -223,27 +231,69 @@ impl Pile {
         }
     }
 
-    /// Hold the collection `name` under `policy` (descriptor and definitions).
-    fn hold(&mut self, name: &str, policy: &CollectionPolicy) -> CollectionHandle {
+    /// Hold the collection `name` under `policy` (descriptor, definitions
+    /// and root keys), with `root`'s ML-DSA-44 key as its one READ and WRITE
+    /// root ([`descriptor`]).
+    fn hold(
+        &mut self,
+        name: &str,
+        policy: &CollectionPolicy,
+        root: &SigningKey,
+    ) -> CollectionHandle {
+        self.collection(name, policy, root).handle()
+    }
+
+    /// [`Self::hold`] with every key of `roots` a root of one 1-of-n READ
+    /// and one 1-of-n WRITE binding.
+    fn hold_rooted(
+        &mut self,
+        name: &str,
+        policy: &CollectionPolicy,
+        roots: &[&SigningKey],
+    ) -> CollectionHandle {
         self.store
-            .collection(name, policy.clone())
+            .register_collection::<SimpleArchive>(descriptor(name, policy, roots))
             .unwrap()
             .handle()
+    }
+
+    /// [`Self::hold`], typed.
+    fn collection(
+        &mut self,
+        name: &str,
+        policy: &CollectionPolicy,
+        root: &SigningKey,
+    ) -> Collection<SimpleArchive> {
+        self.store
+            .register_collection::<SimpleArchive>(descriptor(name, policy, &[root]))
+            .unwrap()
     }
 
     fn select(&mut self, collection: CollectionHandle) {
         write_sync_selection(&mut self.store, self.config, &self.key, collection, true).unwrap();
     }
 
-    fn insert(&mut self, proofs: &[&CapabilityProof]) {
-        for proof in proofs {
-            self.store.insert_proof((*proof).clone()).unwrap();
+    /// Load each grant, with every blob it references, as its issuer keeps
+    /// it.
+    fn insert(&mut self, grants: &[&Share]) {
+        for grant in grants {
+            grant.load(&mut self.store);
         }
     }
 }
 
-/// `root` grants `subject` the capability `definition` over `resource`.
-fn grant(
+/// The descriptor of the collection `name`: the v5 `policy`, which admits
+/// the nodes' Ed25519-signed records, beside one-share ML-DSA-44 READ and
+/// WRITE bindings rooted at the `roots`' keys ([`roots::bindings`]). On /38
+/// a node's id is its ML-DSA-44 key handle, so only those bindings, and
+/// keyed grants from their roots, make a node a candidate or admit it.
+fn descriptor(name: &str, policy: &CollectionPolicy, roots: &[&SigningKey]) -> Fragment {
+    named_with_policies::<SimpleArchive>(name, policy.fragment() + roots::bindings(roots, roots))
+}
+
+/// A v5 grant: `root`'s Ed25519 key grants `subject`'s. It names no node
+/// on /38; it is what admits a record `subject` signs.
+fn v5_grant(
     root: &SigningKey,
     definition: CapabilityHandle,
     subject: &SigningKey,
@@ -257,14 +307,23 @@ fn grant(
     )
 }
 
-fn holds_proof(peer: &mut Peer<MemoryRepo>, proof: &CapabilityProof) -> bool {
+/// The keyed grants `peer`'s store holds over `resource`.
+fn keyed(peer: &mut Peer<MemoryRepo>, resource: CollectionHandle) -> Vec<KeyedCapabilityProof> {
     peer.snapshot()
         .unwrap()
-        .proofs()
+        .keyed_proofs(CapabilityResource::from(resource))
         .unwrap()
-        .any(|held| held.unwrap().id() == proof.id())
 }
 
+fn holds_proof(peer: &mut Peer<MemoryRepo>, grant: &Share) -> bool {
+    keyed(peer, grant.resource()).contains(&grant.proof)
+}
+
+fn holds_v5(peer: &mut Peer<MemoryRepo>, proof: &CapabilityProof) -> bool {
+    proofs(peer).iter().any(|held| held.id() == proof.id())
+}
+
+/// The v5 proofs `peer`'s store holds, over any resource.
 fn proofs(peer: &mut Peer<MemoryRepo>) -> Vec<CapabilityProof> {
     peer.snapshot()
         .unwrap()
@@ -396,28 +455,38 @@ fn grant_peer(
 
 /// The test's delivery definition, as Secrets binds one: an action and a
 /// name, nothing that makes it a collection's.
-fn delivery_definition() -> Blob<SimpleArchive> {
+fn delivery() -> Fragment {
     entity! {
         capability_action: ACTION_TEST_DELIVER,
         metadata::name: "test delivery",
     }
-    .facts()
-    .clone()
-    .to_blob()
+}
+
+fn delivery_definition() -> Blob<SimpleArchive> {
+    delivery().facts().clone().to_blob()
 }
 
 /// A Secrets-shaped resource descriptor rooted at `root`: a non-collection
-/// tag and one `resource_policy` binding of `definition`, with or without
-/// the retired backlink to `backlink`.
-fn resource_descriptor(
+/// tag and two bindings of the delivery definition, a v5 `resource_policy`
+/// one at `root`'s Ed25519 key and a one-share ML-DSA-44 quorum binding at
+/// its node key, with or without the retired backlink to `backlink`.
+fn resource_descriptor(root: &SigningKey, backlink: Option<CollectionHandle>) -> TribleSet {
+    resource_named(root, None, backlink)
+}
+
+/// [`resource_descriptor`] with a name, so many can be told apart.
+fn resource_named(
     root: &SigningKey,
-    definition: CapabilityHandle,
+    name: Option<String>,
     backlink: Option<CollectionHandle>,
 ) -> TribleSet {
+    let definition = delivery_definition().get_handle();
+    let keyed = quorum_binding(delivery(), [roots::peer_key(root)], 1).unwrap();
     entity! {
         metadata::tag: KIND_TEST_RESOURCE,
+        metadata::name?: name,
         retired::resource_collection?: backlink,
-        resource_policy*: AdmissionPolicy::direct(root.verifying_key()).binding(definition),
+        resource_policy*: AdmissionPolicy::direct(root.verifying_key()).binding(definition) + keyed,
     }
     .facts()
     .clone()
@@ -441,6 +510,30 @@ struct Late {
     /// After convergence the four stay quiet for ten minutes.
     quiet: bool,
 }
+
+/// The late grant of [`late_write_grant_reaches_the_readers`], in either
+/// grammar.
+enum LateGrant {
+    V5(CapabilityProof),
+    Keyed(Share),
+}
+
+impl LateGrant {
+    fn load(&self, store: &mut MemoryRepo) {
+        match self {
+            Self::V5(proof) => store.insert_proof(proof.clone()).unwrap(),
+            Self::Keyed(grant) => grant.load(store),
+        }
+    }
+
+    fn held_by(&self, peer: &mut Peer<MemoryRepo>) -> bool {
+        match self {
+            Self::V5(proof) => holds_v5(peer, proof),
+            Self::Keyed(grant) => holds_proof(peer, grant),
+        }
+    }
+}
+
 
 /// W roots C; S is a server holding READ and WRITE; R1 and R2 read C and
 /// reach W only through S (W–R1, W–R2 and R1–R2 are partitioned). The four
@@ -483,10 +576,10 @@ fn late_write_grant_reaches_the_readers(case: Late) {
             let policy =
                 CollectionPolicy::new(read_policy, AdmissionPolicy::direct(w.verifying_key()));
             let mut piles = [&w, &s, &r1, &r2].map(Pile::new);
-            let typed = piles[0].store.collection("late", policy.clone()).unwrap();
+            let typed = piles[0].collection("late", &policy, &w);
             let collection = typed.handle();
             for pile in &mut piles[1..] {
-                assert_eq!(pile.hold("late", &policy), collection);
+                assert_eq!(pile.hold("late", &policy, &w), collection);
             }
             let parked_data = case.parked.then(|| {
                 let record = commit(
@@ -508,12 +601,12 @@ fn late_write_grant_reaches_the_readers(case: Late) {
                     .any(|member| member.raw == data)
             };
             let mut initial = vec![
-                grant(&w, write_capability(), &s, collection),
-                grant(&w, read_capability(), &s, collection),
+                grant(&w, write_def(), &s, collection),
+                grant(&w, read_def(), &s, collection),
             ];
             if !case.open_read {
-                initial.push(grant(&w, read_capability(), &r1, collection));
-                initial.push(grant(&w, read_capability(), &r2, collection));
+                initial.push(grant(&w, read_def(), &r1, collection));
+                initial.push(grant(&w, read_def(), &r2, collection));
             }
             for pile in &mut piles {
                 pile.insert(&initial.iter().collect::<Vec<_>>());
@@ -522,10 +615,10 @@ fn late_write_grant_reaches_the_readers(case: Late) {
             let outsider = case.outsider.then(|| {
                 let beside_policy = private_policy(s.verifying_key());
                 let mut pile = Pile::new(&u);
-                assert_eq!(pile.hold("late", &policy), collection);
-                let beside = pile.hold("beside", &beside_policy);
-                assert_eq!(piles[1].hold("beside", &beside_policy), beside);
-                let reads = grant(&s, read_capability(), &u, beside);
+                assert_eq!(pile.hold("late", &policy, &w), collection);
+                let beside = pile.hold("beside", &beside_policy, &s);
+                assert_eq!(piles[1].hold("beside", &beside_policy, &s), beside);
+                let reads = grant(&s, read_def(), &u, beside);
                 pile.insert(&[&reads]);
                 piles[1].insert(&[&reads]);
                 pile.select(beside);
@@ -581,19 +674,25 @@ fn late_write_grant_reaches_the_readers(case: Late) {
             }
 
             let from = taps.len();
-            let late = grant(&w, write_capability(), &x, collection);
-            wh.store().insert_proof(late.clone()).unwrap();
+            // X's parked record is signed by X's Ed25519 key, which only a v5
+            // WRITE grant admits; otherwise the late grant is keyed.
+            let late = if case.parked {
+                LateGrant::V5(v5_grant(&w, write_capability(), &x, collection))
+            } else {
+                LateGrant::Keyed(grant(&w, write_def(), &x, collection))
+            };
+            late.load(&mut *wh.store());
             wh.refresh();
             let reached = until(
                 &clock,
                 &mut [&mut wh, &mut sh, &mut r1h, &mut r2h],
                 20,
                 "the late WRITE grant at both readers",
-                |hosts| holds_proof(hosts[2], &late) && holds_proof(hosts[3], &late),
+                |hosts| late.held_by(hosts[2]) && late.held_by(hosts[3]),
             )
             .await;
             let to = taps.len();
-            assert!(holds_proof(&mut sh, &late));
+            assert!(late.held_by(&mut sh));
             assert_eq!(
                 record_opens_between(&taps, from, to),
                 0,
@@ -643,7 +742,7 @@ fn late_write_grant_reaches_the_readers(case: Late) {
 
             if let Some((mut host, beside)) = uh {
                 host.refresh();
-                assert!(!holds_proof(&mut host, &late), "the outsider holds the grant");
+                assert!(!late.held_by(&mut host), "the outsider holds the grant");
                 let told = listed(&taps, 0, u_id, true);
                 assert!(told.contains(&beside), "the outsider was listed D: {told:?}");
                 assert!(!told.contains(&collection), "the outsider was listed C");
@@ -756,11 +855,11 @@ fn a_late_grant_opens_no_record_walk() {
             let policy = private_policy(w.verifying_key());
             let mut w_pile = Pile::new(&w);
             let mut s_pile = Pile::new(&s);
-            let collection = w_pile.hold("quiet", &policy);
-            s_pile.hold("quiet", &policy);
+            let collection = w_pile.hold("quiet", &policy, &w);
+            s_pile.hold("quiet", &policy, &w);
             let initial = [
-                grant(&w, write_capability(), &s, collection),
-                grant(&w, read_capability(), &s, collection),
+                grant(&w, write_def(), &s, collection),
+                grant(&w, read_def(), &s, collection),
             ];
             for pile in [&mut w_pile, &mut s_pile] {
                 pile.insert(&initial.iter().collect::<Vec<_>>());
@@ -777,8 +876,8 @@ fn a_late_grant_opens_no_record_walk() {
             assert!(receives_from(&sh, id(&w), collection));
 
             let from = taps.len();
-            let late = grant(&w, write_capability(), &x, collection);
-            wh.store().insert_proof(late.clone()).unwrap();
+            let late = grant(&w, write_def(), &x, collection);
+            late.load(&mut *wh.store());
             wh.refresh();
             until(
                 &clock,
@@ -837,23 +936,20 @@ fn a_routed_delivery_grant_relays_through_a_third_participant() {
             let [alice, carol, bob] = [0x41, 0x42, 0x43].map(key);
             let policy = private_policy(alice.verifying_key());
             let mut piles = [&alice, &carol, &bob].map(Pile::new);
-            let c1 = piles[0].hold("shared", &policy);
+            let c1 = piles[0].hold("shared", &policy, &alice);
             for pile in &mut piles[1..] {
-                pile.hold("shared", &policy);
+                pile.hold("shared", &policy, &alice);
             }
             let reads = [
-                grant(&alice, read_capability(), &carol, c1),
-                grant(&alice, read_capability(), &bob, c1),
+                grant(&alice, read_def(), &carol, c1),
+                grant(&alice, read_def(), &bob, c1),
             ];
-            let definition = delivery_definition();
-            let delivery = definition.get_handle();
-            piles[0].store.put::<SimpleArchive, _>(definition).unwrap();
             let resource = piles[0]
                 .store
-                .put::<SimpleArchive, _>(resource_descriptor(&alice, delivery, Some(c1)))
+                .put::<SimpleArchive, _>(resource_descriptor(&alice, Some(c1)))
                 .unwrap();
-            let to_carol = grant(&alice, delivery, &carol, resource);
-            let to_bob = grant(&alice, delivery, &bob, resource);
+            let to_carol = grant(&alice, delivery_definition(), &carol, resource);
+            let to_bob = grant(&alice, delivery_definition(), &bob, resource);
             piles[0].insert(&[&to_carol, &to_bob]);
             for pile in &mut piles {
                 pile.insert(&reads.iter().collect::<Vec<_>>());
@@ -979,7 +1075,7 @@ impl Arrivals {
         }
     }
 
-    fn note(&mut self, host: &mut Peer<MemoryRepo>, grant: &CapabilityProof, resource: CollectionHandle) {
+    fn note(&mut self, host: &mut Peer<MemoryRepo>, grant: &Share, resource: CollectionHandle) {
         let now = clock::mono_now().duration_since(self.started);
         if self.grant.is_none() && holds_proof(host, grant) {
             self.grant = Some(now);
@@ -1009,9 +1105,9 @@ async fn third_participant(
     Peer<MemoryRepo>,
     Peer<MemoryRepo>,
     Taps,
-    CapabilityProof,
+    Share,
     CollectionHandle,
-    CapabilityHandle,
+    CollectionHandle,
     CollectionHandle,
     Arrivals,
 ) {
@@ -1023,24 +1119,22 @@ async fn third_participant(
         AdmissionPolicy::Open,
         AdmissionPolicy::direct(carol.verifying_key()),
     );
-    let c1 = a.hold("alice and carol", &c1_policy);
-    c.hold("alice and carol", &c1_policy);
-    let c2 = c.hold("carol and bob", &c2_policy);
-    b.hold("carol and bob", &c2_policy);
-    let carol_reads = grant(alice, read_capability(), carol, c1);
+    let c1 = a.hold("alice and carol", &c1_policy, alice);
+    c.hold("alice and carol", &c1_policy, alice);
+    let c2 = c.hold("carol and bob", &c2_policy, carol);
+    b.hold("carol and bob", &c2_policy, carol);
+    let carol_reads = grant(alice, read_def(), carol, c1);
     a.insert(&[&carol_reads]);
     c.insert(&[&carol_reads]);
-    let definition = delivery_definition();
-    let delivery = definition.get_handle();
-    a.store.put::<SimpleArchive, _>(definition).unwrap();
+    let delivery = delivery_definition().get_handle();
     let resource = a
         .store
-        .put::<SimpleArchive, _>(resource_descriptor(alice, delivery, None))
+        .put::<SimpleArchive, _>(resource_descriptor(alice, None))
         .unwrap();
-    let to_bob = grant(alice, delivery, bob, resource);
+    let to_bob = grant(alice, delivery_definition(), bob, resource);
     a.insert(&[&to_bob]);
     if carol_participates {
-        a.insert(&[&grant(alice, delivery, carol, resource)]);
+        a.insert(&[&grant(alice, delivery_definition(), carol, resource)]);
     }
     a.select(c1);
     c.select(c1);
@@ -1069,7 +1163,17 @@ async fn third_participant(
         },
     )
     .await;
-    (ah, ch, bh, taps, to_bob, resource, delivery, c2, arrivals)
+    (
+        ah,
+        ch,
+        bh,
+        taps,
+        to_bob,
+        resource,
+        CollectionHandle::new(delivery.raw),
+        c2,
+        arrivals,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,30 +1198,28 @@ fn old_and_new_resource_descriptors_travel_alike() {
             let mut b = Pile::new(&bob);
             let c1_policy = private_policy(alice.verifying_key());
             let c2_policy = private_policy(carol.verifying_key());
-            let c1 = a.hold("alice and carol", &c1_policy);
-            c.hold("alice and carol", &c1_policy);
-            let c2 = c.hold("carol and bob", &c2_policy);
-            b.hold("carol and bob", &c2_policy);
-            let carol_reads = grant(&alice, read_capability(), &carol, c1);
-            let bob_reads = grant(&carol, read_capability(), &bob, c2);
+            let c1 = a.hold("alice and carol", &c1_policy, &alice);
+            c.hold("alice and carol", &c1_policy, &alice);
+            let c2 = c.hold("carol and bob", &c2_policy, &carol);
+            b.hold("carol and bob", &c2_policy, &carol);
+            let carol_reads = grant(&alice, read_def(), &carol, c1);
+            let bob_reads = grant(&carol, read_def(), &bob, c2);
             a.insert(&[&carol_reads]);
             c.insert(&[&carol_reads, &bob_reads]);
             b.insert(&[&bob_reads]);
-            let definition = delivery_definition();
-            let delivery = definition.get_handle();
-            a.store.put::<SimpleArchive, _>(definition).unwrap();
             let old = a
                 .store
-                .put::<SimpleArchive, _>(resource_descriptor(&alice, delivery, Some(c1)))
+                .put::<SimpleArchive, _>(resource_descriptor(&alice, Some(c1)))
                 .unwrap();
             let new = a
                 .store
-                .put::<SimpleArchive, _>(resource_descriptor(&alice, delivery, None))
+                .put::<SimpleArchive, _>(resource_descriptor(&alice, None))
                 .unwrap();
             assert_ne!(old, new);
-            let to_bob = [old, new].map(|resource| grant(&alice, delivery, &bob, resource));
+            let to_bob =
+                [old, new].map(|resource| grant(&alice, delivery_definition(), &bob, resource));
             for resource in [old, new] {
-                a.insert(&[&grant(&alice, delivery, &carol, resource)]);
+                a.insert(&[&grant(&alice, delivery_definition(), &carol, resource)]);
             }
             a.insert(&to_bob.iter().collect::<Vec<_>>());
             a.select(c1);
@@ -1175,22 +1277,22 @@ fn two_teams_on_one_host_see_only_their_own_grants() {
             let mut hp = Pile::new(&h);
             let mut ap = Pile::new(&a1);
             let mut bp = Pile::new(&b1);
-            let ca = hp.hold("team a", &policy_a);
-            let cb = hp.hold("team b", &policy_b);
-            ap.hold("team a", &policy_a);
-            bp.hold("team b", &policy_b);
+            let ca = hp.hold("team a", &policy_a, &ka);
+            let cb = hp.hold("team b", &policy_b, &kb);
+            ap.hold("team a", &policy_a, &ka);
+            bp.hold("team b", &policy_b, &kb);
             let host_a = [
-                grant(&ka, read_capability(), &h, ca),
-                grant(&ka, write_capability(), &h, ca),
+                grant(&ka, read_def(), &h, ca),
+                grant(&ka, write_def(), &h, ca),
             ];
             let host_b = [
-                grant(&kb, read_capability(), &h, cb),
-                grant(&kb, write_capability(), &h, cb),
+                grant(&kb, read_def(), &h, cb),
+                grant(&kb, write_def(), &h, cb),
             ];
-            let a1_reads = grant(&ka, read_capability(), &a1, ca);
-            let b1_reads = grant(&kb, read_capability(), &b1, cb);
-            let a2_reads = grant(&ka, read_capability(), &a2, ca);
-            let b2_writes = grant(&kb, write_capability(), &b2, cb);
+            let a1_reads = grant(&ka, read_def(), &a1, ca);
+            let b1_reads = grant(&kb, read_def(), &b1, cb);
+            let a2_reads = grant(&ka, read_def(), &a2, ca);
+            let b2_writes = grant(&kb, write_def(), &b2, cb);
             hp.insert(&[
                 &host_a[0], &host_a[1], &host_b[0], &host_b[1], &a1_reads, &b1_reads, &a2_reads,
                 &b2_writes,
@@ -1226,10 +1328,9 @@ fn two_teams_on_one_host_see_only_their_own_grants() {
                     !heard.contains(&other),
                     "seed {seed}: H listed the other team's collection"
                 );
-                let held = proofs(host);
+                assert!(!keyed(host, own).is_empty(), "control: grants over its own");
                 assert!(
-                    held.iter()
-                        .all(|proof| proof.resource() == CapabilityResource::from(own)),
+                    keyed(host, other).is_empty() && proofs(host).is_empty(),
                     "seed {seed}: a member holds a proof over the other team's collection"
                 );
                 assert!(!holds_blob(host, other), "the other team's descriptor");
@@ -1255,9 +1356,11 @@ fn two_teams_on_one_host_see_only_their_own_grants() {
 /// reaches neither S nor R1, and neither dials Z.
 ///
 /// `empty_definition` names a definition with no actions at all in the G→Z
-/// step: `validate_delegation` only checks that the child's actions are a
-/// subset of the parent's delegated ones, so an empty child passes it
-/// vacuously (critique: delegation validity for participation must not).
+/// step: a subset check of the child's actions against the parent's
+/// delegated ones passes an empty child vacuously (critique: delegation
+/// validity for participation must not). Every grant here is keyed; core
+/// signs any extension, so the index's participation hardening is what
+/// refuses the chain.
 fn junk_delegation_does_not_spread(empty_definition: bool, base_seed: u64) {
     for seed in 0..SEEDS {
         run(async |clock| {
@@ -1265,34 +1368,30 @@ fn junk_delegation_does_not_spread(empty_definition: bool, base_seed: u64) {
             let [s, g, r1, z, y] = [0x61, 0x62, 0x63, 0x64, 0x65].map(key);
             let policy = private_policy(s.verifying_key());
             let mut piles = [&s, &g, &r1].map(Pile::new);
-            let collection = piles[0].hold("junk", &policy);
+            let collection = piles[0].hold("junk", &policy, &s);
             for pile in &mut piles[1..] {
-                pile.hold("junk", &policy);
+                pile.hold("junk", &policy, &s);
             }
-            let g_reads = grant(&s, read_capability(), &g, collection);
+            let g_reads = grant(&s, read_def(), &g, collection);
             let initial = [
                 g_reads.clone(),
-                grant(&s, write_capability(), &g, collection),
-                grant(&s, read_capability(), &r1, collection),
+                grant(&s, write_def(), &g, collection),
+                grant(&s, read_def(), &r1, collection),
             ];
             for pile in &mut piles {
                 pile.insert(&initial.iter().collect::<Vec<_>>());
                 pile.select(collection);
             }
-            let only_at_g = grant(&s, read_capability(), &y, collection);
+            let only_at_g = grant(&s, read_def(), &y, collection);
             let child = if empty_definition {
-                piles[1]
-                    .store
-                    .put::<SimpleArchive, _>(
-                        entity! { metadata::name: "no actions at all" }
-                            .facts()
-                            .clone(),
-                    )
-                    .unwrap()
+                entity! { metadata::name: "no actions at all" }
+                    .facts()
+                    .clone()
+                    .to_blob()
             } else {
-                read_capability()
+                read_def()
             };
-            let junk = g_reads.delegate(&g, child, z.verifying_key()).unwrap();
+            let junk = g_reads.then(&g, child, &z);
             piles[1].insert(&[&only_at_g, &junk]);
             net.partition(id(&g), id(&r1));
             let [sp, gp, rp] = piles;
@@ -1343,12 +1442,12 @@ fn an_extension_through_an_empty_definition_does_not_spread() {
 // Scenario 5: the unknown-resource budget, and junk that never lands.
 // ---------------------------------------------------------------------------
 
-/// The root and the leaf a sender announces of a grant walk over `proof`'s
-/// resource whose only grant is `proof`.
-fn one_grant(resource: CollectionHandle, proof: &CapabilityProof) -> (PatchSummary, PatchSummary) {
+/// The root and the leaf a sender announces of a grant walk over
+/// `resource` whose only grant is the proof `id`, of either grammar.
+fn one_grant(resource: CollectionHandle, id: [u8; 32]) -> (PatchSummary, PatchSummary) {
     let mut key = [0; 64];
     key[..32].copy_from_slice(&resource.raw);
-    key[32..].copy_from_slice(&proof.id().raw);
+    key[32..].copy_from_slice(&id);
     let mut patch = PATCH::<64, IdentitySchema, (), Blake3Merkle>::new();
     patch.insert(&Entry::new(&key));
     let node = |prefix: &[u8]| {
@@ -1426,7 +1525,7 @@ async fn serve_walk(
         served.opened.insert(resource);
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (root, leaf) = one_grant(resource, &proof);
+    let (root, leaf) = one_grant(resource, proof.id().raw);
     let id = proof.id().raw;
     let mut value = id.to_vec();
     value.extend_from_slice(proof.as_bytes());
@@ -1503,9 +1602,9 @@ fn a_stranger_s_listing_is_bounded_and_its_junk_never_lands() {
             let policy = private_policy(h.verifying_key());
             let mut vp = Pile::new(&v);
             let mut hp = Pile::new(&h);
-            let collection = hp.hold("honest", &policy);
-            vp.hold("honest", &policy);
-            let reads = grant(&h, read_capability(), &v, collection);
+            let collection = hp.hold("honest", &policy, &h);
+            vp.hold("honest", &policy, &h);
+            let reads = grant(&h, read_def(), &v, collection);
             for pile in [&mut vp, &mut hp] {
                 pile.insert(&[&reads]);
                 pile.select(collection);
@@ -1532,8 +1631,9 @@ fn a_stranger_s_listing_is_bounded_and_its_junk_never_lands() {
                 if resident {
                     mismatched.insert(resource);
                 }
-                let proof = grant(&z, delivery, &v, resource);
-                listing.push((resource, one_grant(resource, &proof).0));
+                // The stranger's junk is v5, which grant gossip still carries.
+                let proof = v5_grant(&z, delivery, &v, resource);
+                listing.push((resource, one_grant(resource, proof.id().raw).0));
                 junk.insert(resource, proof);
             }
             assert_eq!(mismatched.len(), SPAM / 2);
@@ -1550,7 +1650,7 @@ fn a_stranger_s_listing_is_bounded_and_its_junk_never_lands() {
                 |hosts| receives_from(hosts[0], h_id, collection),
             )
             .await;
-            let before = proofs(&mut vh).len();
+            let before = keyed(&mut vh, collection).len();
 
             // Z, by hand: dial, list, and answer the walks V opens.
             let served = Rc::new(RefCell::new(Served::default()));
@@ -1588,8 +1688,8 @@ fn a_stranger_s_listing_is_bounded_and_its_junk_never_lands() {
                 while harness.incoming.recv().await.is_some() {}
             });
 
-            let late = grant(&h, read_capability(), &x, collection);
-            hh.store().insert_proof(late.clone()).unwrap();
+            let late = grant(&h, read_def(), &x, collection);
+            late.load(&mut *hh.store());
             hh.refresh();
             let z_id = id(&z);
             let opened_over = |taps: &Taps| {
@@ -1643,7 +1743,7 @@ fn a_stranger_s_listing_is_bounded_and_its_junk_never_lands() {
                 held.iter().all(|proof| !junk.values().any(|spam| spam.id() == proof.id())),
                 "seed {seed}: a stranger's junk grant landed"
             );
-            assert_eq!(held.len(), before + 1, "seed {seed}");
+            assert_eq!(keyed(&mut vh, collection).len(), before + 1, "seed {seed}");
             assert!(holds_proof(&mut vh, &late), "the honest late grant");
             for (host, other) in [(&vh, h_id), (&hh, v_id)] {
                 let honest = grant_peer(host, collection, other).expect("the honest pair");
@@ -1683,10 +1783,10 @@ fn a_new_grantee_behind_a_full_neighbour_set_receives_its_grant() {
             let (g_id, n_id) = (id(&g), id(&n));
             let policy = private_policy(g.verifying_key());
             let mut gp = Pile::new(&g);
-            let collection = gp.hold("busy", &policy);
+            let collection = gp.hold("busy", &policy, &g);
             let reads = readers
                 .iter()
-                .map(|reader| grant(&g, read_capability(), reader, collection))
+                .map(|reader| grant(&g, read_def(), reader, collection))
                 .collect::<Vec<_>>();
             gp.insert(&reads.iter().collect::<Vec<_>>());
             gp.select(collection);
@@ -1695,7 +1795,7 @@ fn a_new_grantee_behind_a_full_neighbour_set_receives_its_grant() {
             let mut hosts = vec![gh];
             for (reader, read) in readers.iter().zip(&reads) {
                 let mut pile = Pile::new(reader);
-                pile.hold("busy", &policy);
+                pile.hold("busy", &policy, &g);
                 pile.insert(&[read]);
                 pile.select(collection);
                 let mut host = bring_up(net.join(reader), reader, pile.store);
@@ -1735,8 +1835,8 @@ fn a_new_grantee_behind_a_full_neighbour_set_receives_its_grant() {
             assert!(asked(&hosts[0]) >= 5, "seed {seed}: the set is full");
             assert_eq!(net.dial_count(g_id, n_id), 0);
 
-            let to_n = grant(&g, read_capability(), &n, collection);
-            hosts[0].store().insert_proof(to_n.clone()).unwrap();
+            let to_n = grant(&g, read_def(), &n, collection);
+            to_n.load(&mut *hosts[0].store());
             hosts[0].refresh();
             let reached = until(
                 &clock,
@@ -1793,11 +1893,11 @@ fn a_failed_grant_walk_is_retried(fault: bool, base_seed: u64) {
             let policy = private_policy(w.verifying_key());
             let mut wp = Pile::new(&w);
             let mut sp = Pile::new(&s);
-            let collection = wp.hold("lossy", &policy);
-            sp.hold("lossy", &policy);
+            let collection = wp.hold("lossy", &policy, &w);
+            sp.hold("lossy", &policy, &w);
             let initial = [
-                grant(&w, read_capability(), &s, collection),
-                grant(&w, write_capability(), &s, collection),
+                grant(&w, read_def(), &s, collection),
+                grant(&w, write_def(), &s, collection),
             ];
             for pile in [&mut wp, &mut sp] {
                 pile.insert(&initial.iter().collect::<Vec<_>>());
@@ -1822,8 +1922,8 @@ fn a_failed_grant_walk_is_retried(fault: bool, base_seed: u64) {
             if fault {
                 taps.silence_walks(Some(WALK_AUTHORIZATION));
             }
-            let late = grant(&w, write_capability(), &x, collection);
-            wh.store().insert_proof(late.clone()).unwrap();
+            let late = grant(&w, write_def(), &x, collection);
+            late.load(&mut *wh.store());
             wh.refresh();
             advance(&clock, &mut [&mut wh, &mut sh], 2).await;
             taps.silence_walks(None);
@@ -1919,17 +2019,20 @@ fn a_delegated_grant_landed_through_a_peering_is_completed_and_indexed() {
             )
             .with_capability(delegable, AdmissionPolicy::direct(w.verifying_key()));
             let mut piles = [&w, &b].map(Pile::new);
-            let typed = piles[0].store.collection("delegated", policy.clone()).unwrap();
+            let typed = piles[0].collection("delegated", &policy, &w);
             let collection = typed.handle();
-            assert_eq!(piles[1].hold("delegated", &policy), collection);
+            assert_eq!(piles[1].hold("delegated", &policy, &w), collection);
             let q: CapabilityHandle = piles[0]
                 .store
                 .put::<SimpleArchive, _>(attenuated)
                 .unwrap();
-            let chain = grant(&w, p, &x, collection)
+            // The chain is v5: its subject is the writer admission of Y's
+            // Ed25519 key, which signs records. W's ML-DSA-44 root makes W
+            // B's candidate, and the Open READ admits B.
+            let chain = v5_grant(&w, p, &x, collection)
                 .delegate(&x, q, y.verifying_key())
                 .unwrap();
-            piles[0].insert(&[&chain]);
+            piles[0].store.insert_proof(chain.clone()).unwrap();
             for pile in &mut piles {
                 pile.select(collection);
             }
@@ -1967,7 +2070,7 @@ fn a_delegated_grant_landed_through_a_peering_is_completed_and_indexed() {
                 &mut [&mut wh, &mut bh],
                 30,
                 "the chain landed at B through the peering",
-                |hosts| holds_proof(hosts[1], &chain),
+                |hosts| holds_v5(hosts[1], &chain),
             )
             .await;
             let local = grant_health(&wh, collection).expect("W's grants over C").local;
@@ -2080,8 +2183,8 @@ struct Shared {
     wp: Pile,
     sp: Pile,
     collections: Vec<CollectionHandle>,
-    early: CapabilityProof,
-    missed: CapabilityProof,
+    early: Share,
+    missed: Share,
 }
 
 impl Shared {
@@ -2092,17 +2195,17 @@ impl Shared {
         let mut collections = Vec::new();
         for index in 0..shared {
             let name = format!("shared {index}");
-            let collection = wp.hold(&name, &policy);
-            assert_eq!(sp.hold(&name, &policy), collection);
+            let collection = wp.hold(&name, &policy, &w);
+            assert_eq!(sp.hold(&name, &policy, &w), collection);
             for pile in [&mut wp, &mut sp] {
-                pile.insert(&[&grant(&w, read_capability(), &s, collection)]);
+                pile.insert(&[&grant(&w, read_def(), &s, collection)]);
                 pile.select(collection);
             }
             collections.push(collection);
         }
         collections.sort_unstable_by_key(|collection| collection.raw);
-        let missed = grant(&w, write_capability(), &key(0x99), *collections.last().unwrap());
-        let early = grant(&w, write_capability(), &key(0x99), collections[0]);
+        let missed = grant(&w, write_def(), &key(0x99), *collections.last().unwrap());
+        let early = grant(&w, write_def(), &key(0x99), collections[0]);
         wp.insert(&[&early, &missed]);
         Self { w, s, wp, sp, collections, early, missed }
     }
@@ -2396,7 +2499,7 @@ fn a_stranger_cut_short_early_keeps_its_budget_and_is_never_dialled() {
         let [s, z] = [0x98, 0x9A].map(key);
         let (s_id, z_id) = (id(&s), id(&z));
         let mut sp = Pile::new(&s);
-        let own = sp.hold("own", &private_policy(s.verifying_key()));
+        let own = sp.hold("own", &private_policy(s.verifying_key()), &s);
         sp.select(own);
         let delivery = delivery_definition().get_handle();
         let listing = (0..UNKNOWN_RESOURCES_PER_LINK + 44)
@@ -2404,7 +2507,10 @@ fn a_stranger_cut_short_early_keeps_its_budget_and_is_never_dialled() {
                 let mut raw = delivery.raw;
                 raw[..8].copy_from_slice(&(index as u64).to_be_bytes());
                 let resource = CollectionHandle::new(raw);
-                (resource, one_grant(resource, &grant(&z, delivery, &s, resource)).0)
+                (
+                    resource,
+                    one_grant(resource, v5_grant(&z, delivery, &s, resource).id().raw).0,
+                )
             })
             .collect::<Vec<_>>();
         let (sender, receiver) = bring_up_cold(net.join(&s), &s, None);
@@ -2465,8 +2571,7 @@ fn a_stranger_cut_short_early_keeps_its_budget_and_is_never_dialled() {
         })
         .await;
         // A later observation that changes something is no first one.
-        let late = grant(&s, read_capability(), &key(0x9B), own);
-        sh.store().insert_proof(late).unwrap();
+        grant(&s, read_def(), &key(0x9B), own).load(&mut *sh.store());
         advance(&clock, &mut [&mut sh], 60).await;
         assert!(!second.borrow().0, "not dropped");
         let kept = sh
@@ -2630,8 +2735,8 @@ fn a_grant_whose_listing_was_lost_arrives_at_the_next_repeat() {
                 // A retry left from the first walks would walk the change.
                 advance(&clock, &mut [&mut wh, &mut sh], 10 + seed * 10).await;
                 taps.lose_listings(usize::MAX);
-                let late = grant(&shared.w, read_capability(), &key(0x9C), shared.collections[0]);
-                wh.store().insert_proof(late.clone()).unwrap();
+                let late = grant(&shared.w, read_def(), &key(0x9C), shared.collections[0]);
+                late.load(&mut *wh.store());
                 wh.refresh();
                 advance(&clock, &mut [&mut wh, &mut sh], 5).await;
                 assert!(taps.lost() >= 1);
@@ -2651,11 +2756,14 @@ fn a_grant_whose_listing_was_lost_arrives_at_the_next_repeat() {
     }
 }
 
-/// W and S root 300 collections together, over which nobody holds a grant.
-/// S has observed its store but has nothing active, so it can tell nothing
-/// it takes part in: the budget keeps 256 of W's entries and skips 44, and
-/// no first observation is ahead that would drop the connection. S activates
-/// them all later. The next repeat heals the 44 on the same connection.
+/// W and S root 300 collections together, over which S holds no grant. W
+/// holds S's READ grant over each: since 40a0e2e8 a quorum root takes part
+/// only through a keyed grant naming it, so that grant is what W lists them
+/// to S for. S has observed its store but has nothing active, so it can
+/// tell nothing it takes part in: the budget keeps 256 of W's entries and
+/// skips 44, and no first observation is ahead that would drop the
+/// connection. S activates them all later. The next repeat heals the 44 on
+/// the same connection.
 #[test]
 fn collections_activated_after_their_listing_was_skipped_are_heard_at_the_next_repeat() {
     for s_lower in [true, false] {
@@ -2672,8 +2780,9 @@ fn collections_activated_after_their_listing_was_skipped_are_heard_at_the_next_r
                 let collections = (0..UNKNOWN_RESOURCES_PER_LINK + 44)
                     .map(|index| {
                         let name = format!("grantless {index}");
-                        let collection = wp.hold(&name, &policy);
-                        assert_eq!(sp.hold(&name, &policy), collection);
+                        let collection = wp.hold_rooted(&name, &policy, &[&w, &s]);
+                        assert_eq!(sp.hold_rooted(&name, &policy, &[&w, &s]), collection);
+                        wp.insert(&[&grant(&w, read_def(), &s, collection)]);
                         wp.select(collection);
                         sp.select(collection);
                         collection
@@ -2794,7 +2903,14 @@ fn junk_listing(root: &SigningKey, subject: &SigningKey) -> Vec<(CollectionHandl
             let mut raw = delivery.raw;
             raw[..8].copy_from_slice(&(index as u64).to_be_bytes());
             let resource = CollectionHandle::new(raw);
-            (resource, one_grant(resource, &grant(root, delivery, subject, resource)).0)
+            (
+                resource,
+                one_grant(
+                    resource,
+                    v5_grant(root, delivery, subject, resource).id().raw,
+                )
+                .0,
+            )
         })
         .collect()
 }
@@ -2813,7 +2929,7 @@ fn a_stranger_gains_nothing_by_repeating_its_listing() {
                 let net = SimNet::new(0x6A47_10C0 ^ seed, SimConfig::default());
                 let [s, z] = [0x98, 0x9A].map(key);
                 let mut sp = Pile::new(&s);
-                let own = sp.hold("own", &private_policy(s.verifying_key()));
+                let own = sp.hold("own", &private_policy(s.verifying_key()), &s);
                 sp.select(own);
                 let mut sh = bring_up(net.join(&s), &s, sp.store);
                 sh.activate_collection(own);
@@ -2865,27 +2981,20 @@ impl Granted {
         let mut wp = Pile::new(&w);
         let mut sp = Pile::new(&s);
         let policy = private_policy(w.verifying_key());
-        let synced = wp.hold("synced", &policy);
-        sp.hold("synced", &policy);
-        let reads = grant(&w, read_capability(), &s, synced);
+        let synced = wp.hold("synced", &policy, &w);
+        sp.hold("synced", &policy, &w);
+        let reads = grant(&w, read_def(), &s, synced);
         let definition = delivery_definition();
-        let delivery = definition.get_handle();
         for pile in [&mut wp, &mut sp] {
             pile.insert(&[&reads]);
             pile.store.put::<SimpleArchive, _>(definition.clone()).unwrap();
         }
         let resources = (0..resources)
             .map(|index| {
-                let descriptor = entity! {
-                    metadata::tag: KIND_TEST_RESOURCE,
-                    metadata::name: format!("version {index}"),
-                    resource_policy*: AdmissionPolicy::direct(w.verifying_key()).binding(delivery),
-                }
-                .facts()
-                .clone();
+                let descriptor = resource_named(&w, Some(format!("version {index}")), None);
                 let resource = wp.store.put::<SimpleArchive, _>(descriptor.clone()).unwrap();
                 sp.store.put::<SimpleArchive, _>(descriptor).unwrap();
-                let proof = grant(&w, delivery, &s, resource);
+                let proof = grant(&w, definition.clone(), &s, resource);
                 wp.insert(&[&proof]);
                 sp.insert(&[&proof]);
                 resource
@@ -3100,13 +3209,12 @@ fn a_peer_s_recon_frames_hold_no_connection_open() {
             advance(&clock, &mut [&mut sh], 2).await;
             let Harness { transport, mut incoming } = net.join(&granted.w);
             tokio::task::spawn_local(async move { while incoming.recv().await.is_some() {} });
-            let delivery = delivery_definition().get_handle();
             let listing = granted
                 .resources
                 .iter()
                 .map(|resource| {
-                    let proof = grant(&granted.w, delivery, &granted.s, *resource);
-                    (*resource, one_grant(*resource, &proof).0)
+                    let proof = grant(&granted.w, delivery_definition(), &granted.s, *resource);
+                    (*resource, one_grant(*resource, proof.proof.id().raw).0)
                 })
                 .collect::<Vec<_>>();
             let mut by_hand = ByHand::dial(&transport, s_id, 1).await;
@@ -3203,16 +3311,16 @@ fn quiet_peerings_stay_open_for_an_hour() {
                 let (w_id, s_id) = (id(&w), id(&s));
                 let policy = private_policy(w.verifying_key());
                 let (mut wp, mut sp) = (Pile::new(&w), Pile::new(&s));
-                let collection = wp.hold("quiet", &policy);
-                assert_eq!(sp.hold("quiet", &policy), collection);
+                let collection = wp.hold("quiet", &policy, &w);
+                assert_eq!(sp.hold("quiet", &policy, &w), collection);
                 let reads = !matches!(quiet, WriterOnly);
                 let writes = !matches!(quiet, ReaderOnly);
                 for pile in [&mut wp, &mut sp] {
                     if reads {
-                        pile.insert(&[&grant(&w, read_capability(), &s, collection)]);
+                        pile.insert(&[&grant(&w, read_def(), &s, collection)]);
                     }
                     if writes {
-                        pile.insert(&[&grant(&w, write_capability(), &s, collection)]);
+                        pile.insert(&[&grant(&w, write_def(), &s, collection)]);
                     }
                     pile.select(collection);
                 }
@@ -3324,8 +3432,8 @@ fn a_request_refused_long_ago_is_admitted_once_it_may() {
             let (w_id, s_id) = (id(&w), id(&s));
             let policy = private_policy(w.verifying_key());
             let (mut wp, mut sp) = (Pile::new(&w), Pile::new(&s));
-            let collection = wp.hold("refused", &policy);
-            assert_eq!(sp.hold("refused", &policy), collection);
+            let collection = wp.hold("refused", &policy, &w);
+            assert_eq!(sp.hold("refused", &policy, &w), collection);
             wp.select(collection);
             sp.select(collection);
             let record = commit(&mut wp.store, &w, collection, b"W's");
@@ -3346,7 +3454,7 @@ fn a_request_refused_long_ago_is_admitted_once_it_may() {
             advance(&clock, &mut [&mut wh, &mut sh], 600).await;
             assert!(!holds_record(&mut sh, record));
             let stood = connections(&taps, 0, w_id);
-            wh.store().insert_proof(grant(&w, read_capability(), &s, collection)).unwrap();
+            grant(&w, read_def(), &s, collection).load(&mut *wh.store());
             wh.refresh();
             let took = until(&clock, &mut [&mut wh, &mut sh], IDLE + 70, "W's record at S", |hosts| {
                 holds_record(hosts[1], record)
@@ -3374,13 +3482,12 @@ fn a_connection_that_closes_amid_a_repeat_is_listed_afresh() {
             advance(&clock, &mut [&mut sh], 2).await;
             let Harness { transport, mut incoming } = net.join(&granted.w);
             tokio::task::spawn_local(async move { while incoming.recv().await.is_some() {} });
-            let delivery = delivery_definition().get_handle();
             let listing = granted
                 .resources
                 .iter()
                 .map(|resource| {
-                    let proof = grant(&granted.w, delivery, &granted.s, *resource);
-                    (*resource, one_grant(*resource, &proof).0)
+                    let proof = grant(&granted.w, delivery_definition(), &granted.s, *resource);
+                    (*resource, one_grant(*resource, proof.proof.id().raw).0)
                 })
                 .collect::<Vec<_>>();
             let sent = |from: usize| {

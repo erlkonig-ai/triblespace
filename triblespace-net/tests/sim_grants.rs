@@ -5,6 +5,8 @@
 //! on a grant's behalf.
 #![cfg(feature = "sim")]
 
+mod roots;
+
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ed25519_dalek::SigningKey;
@@ -12,22 +14,19 @@ use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::blob::encodings::utf8string::UTF8String;
 use triblespace_core::blob::{Blob, IntoBlob};
 use triblespace_core::capability::policy::resource_policy;
-use triblespace_core::capability::{
-    CapabilityHandle, CapabilityProof, CapabilityResource, capability_action,
-};
+use triblespace_core::capability::{CapabilityHandle, capability_action};
 use triblespace_core::clock::{self, VirtualClock};
 use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
+use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
-    ACTION_READ, AdmissionPolicy, Collection, CollectionHandle, CollectionPolicy,
+    ACTION_READ, ACTION_WRITE, AdmissionPolicy, Collection, CollectionHandle, CollectionPolicy,
     CollectionStoreExt, KIND_COLLECTION_DESCRIPTOR, private_policy, read_capability,
     write_capability,
 };
 use triblespace_core::metadata;
 use triblespace_core::prelude::entity;
 use triblespace_core::repo::memoryrepo::MemoryRepo;
-use triblespace_core::repo::{
-    BlobStoreList, BlobStorePut, CapabilityProofRead, CapabilityProofStore, SnapshotSource,
-};
+use triblespace_core::repo::{BlobStoreList, BlobStorePut, SnapshotSource};
 use triblespace_core::trible::TribleSet;
 use triblespace_net::host::{self, PeerConfig};
 use triblespace_net::peer::Peer;
@@ -56,18 +55,15 @@ fn test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// `issuer` grants `subject` the capability `definition` over
+/// `collection`: a keyed grant between their nodes' ML-DSA-44 keys.
 fn grant(
     issuer: &SigningKey,
     subject: &SigningKey,
-    action: CapabilityHandle,
+    definition: Blob<SimpleArchive>,
     collection: CollectionHandle,
-) -> CapabilityProof {
-    CapabilityProof::new(
-        CapabilityResource::from(collection),
-        issuer,
-        action,
-        subject.verifying_key(),
-    )
+) -> roots::Share {
+    roots::grant(issuer, definition, subject, collection)
 }
 
 /// A host on `net`. No host publishes provider records or starts with a
@@ -115,13 +111,12 @@ fn holds_blob(peer: &mut Peer<MemoryRepo>, handle: CapabilityHandle) -> bool {
     peer.snapshot().unwrap().contains_blob(handle).unwrap()
 }
 
-fn proofs(peer: &mut Peer<MemoryRepo>) -> Vec<CapabilityProof> {
-    peer.snapshot()
-        .unwrap()
-        .proofs()
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+/// The keyed grants `peer`'s store holds over `collection`.
+fn proofs(
+    peer: &mut Peer<MemoryRepo>,
+    collection: CollectionHandle,
+) -> Vec<triblespace_core::capability::keyed::KeyedCapabilityProof> {
+    roots::keyed(&peer.snapshot().unwrap(), collection)
 }
 
 /// The owner's host selects C, so its discovery dials C's READ grantee, a
@@ -144,10 +139,13 @@ fn discovery_brings_a_read_grantee_its_grant_and_descriptor() {
             AdmissionPolicy::direct(owner_key.verifying_key()),
         );
         let mut owner_store = MemoryRepo::default();
-        let collection = owner_store
-            .collection("granted", policy.clone())
-            .unwrap()
-            .handle();
+        let collection = roots::hold(
+            &mut owner_store,
+            "granted",
+            policy,
+            &[&owner_key],
+            &[&owner_key],
+        );
         select(&mut owner_store, &owner_key, collection);
         let mut owner = bring_up(&net, &owner_key, owner_store);
         let mut subject = bring_up(&net, &subject_key, MemoryRepo::default());
@@ -160,8 +158,8 @@ fn discovery_brings_a_read_grantee_its_grant_and_descriptor() {
         );
         assert_eq!(net.dial_count(owner_id, subject_id), 0);
 
-        let read = grant(&owner_key, &subject_key, read_capability(), collection);
-        owner.store().insert_proof(read.clone()).unwrap();
+        let read = grant(&owner_key, &subject_key, roots::read_def(), collection);
+        read.load(&mut *owner.store());
         owner.refresh();
         advance(&clock, &mut [&mut owner, &mut subject], 10).await;
         assert!(net.dial_count(owner_id, subject_id) >= 1);
@@ -171,7 +169,7 @@ fn discovery_brings_a_read_grantee_its_grant_and_descriptor() {
             "the descriptor came from the owner"
         );
         assert!(holds_blob(&mut subject, read_capability()));
-        assert_eq!(proofs(&mut subject), [read]);
+        assert_eq!(proofs(&mut subject, collection), [read.proof]);
         let name = IntoBlob::<UTF8String>::to_blob("granted").get_handle();
         assert!(
             subject.snapshot().unwrap().contains_blob(name).unwrap(),
@@ -207,7 +205,13 @@ fn a_stranger_cannot_make_the_subject_store_a_large_definition() {
             AdmissionPolicy::direct(stranger_key.verifying_key()),
         );
         let mut stranger_store = MemoryRepo::default();
-        let collection = stranger_store.collection("bait", policy).unwrap().handle();
+        let collection = roots::hold(
+            &mut stranger_store,
+            "bait",
+            policy,
+            &[&stranger_key],
+            &[&stranger_key],
+        );
         select(&mut stranger_store, &stranger_key, collection);
         let junk: Blob<SimpleArchive> = {
             use triblespace_core::trible::Trible;
@@ -221,9 +225,8 @@ fn a_stranger_cannot_make_the_subject_store_a_large_definition() {
         };
         assert!(junk.bytes.len() >= 4 << 20);
         let junk_handle = junk.get_handle();
-        stranger_store.put::<SimpleArchive, _>(junk).unwrap();
-        let bait = grant(&stranger_key, &subject_key, junk_handle, collection);
-        stranger_store.insert_proof(bait.clone()).unwrap();
+        let bait = grant(&stranger_key, &subject_key, junk, collection);
+        bait.load(&mut stranger_store);
         let mut stranger = bring_up(&net, &stranger_key, stranger_store);
         let mut subject = bring_up(&net, &subject_key, MemoryRepo::default());
         stranger.activate_collection(collection);
@@ -237,7 +240,7 @@ fn a_stranger_cannot_make_the_subject_store_a_large_definition() {
             !holds_blob(&mut subject, junk_handle),
             "the subject stored the stranger's 4 MiB definition"
         );
-        assert_eq!(proofs(&mut subject), [bait]);
+        assert_eq!(proofs(&mut subject, collection), [bait.proof]);
     });
 }
 
@@ -272,11 +275,16 @@ impl Pile {
 }
 
 /// READ is bound to a custom definition only the owner holds for sure. A
-/// reader asks an acceptor that lacks it, presenting its grant. The
-/// acceptor refuses, fetches the definition from the reader, or, when the
-/// reader lacks it too, from the grant's root among its connected peers, and
-/// then invites the reader. A reader that lacks the definition completes its
-/// own grant the same way.
+/// reader asks an acceptor that lacks it. The reader's grant reaches the
+/// acceptor, which takes part in C, by grant gossip: since 78ed5353 a
+/// request presents no credential. The acceptor refuses, fetches the
+/// definition from the reader, or, when the reader lacks it too, from the
+/// grant's root among its connected peers, and then invites the reader. A
+/// reader that lacks the definition completes its own grant the same way.
+///
+/// C's descriptor binds the custom READ and core's WRITE twice: to the
+/// owner's Ed25519 key (v5) and to its node's ML-DSA-44 key, the bindings a
+/// /38 node is found and admitted by.
 #[test]
 fn a_custom_definition_credential_is_admitted_after_its_definition_is_fetched() {
     for presenter_holds in [true, false] {
@@ -286,19 +294,21 @@ fn a_custom_definition_credential_is_admitted_after_its_definition_is_fetched() 
             let owner_key = key(71);
             let reader_key = key(72);
             let acceptor_key = key(73);
-            let definition: Blob<SimpleArchive> = entity! {
+            let custom_read = entity! {
                 capability_action: ACTION_READ,
                 metadata::name: "custom read",
-            }
-            .facts()
-            .clone()
-            .to_blob();
+            };
+            let definition: Blob<SimpleArchive> = custom_read.facts().clone().to_blob();
             let custom = definition.get_handle();
             let owner_root = AdmissionPolicy::direct(owner_key.verifying_key());
+            let owner_node = || [roots::peer_key(&owner_key)];
+            let core_write = entity! { capability_action: ACTION_WRITE };
             let descriptor = entity! {
                 metadata::tag: KIND_COLLECTION_DESCRIPTOR,
                 resource_policy*: owner_root.binding(custom)
-                    + owner_root.binding(write_capability()),
+                    + owner_root.binding(write_capability())
+                    + quorum_binding(custom_read, owner_node(), 1).unwrap()
+                    + quorum_binding(core_write, owner_node(), 1).unwrap(),
             }
             .facts()
             .clone();
@@ -309,20 +319,23 @@ fn a_custom_definition_credential_is_admitted_after_its_definition_is_fetched() 
                 .store
                 .put::<SimpleArchive, _>(definition.clone())
                 .unwrap();
-            if presenter_holds {
-                reader.store.put::<SimpleArchive, _>(definition).unwrap();
-            }
+
             // The reader holds the acceptor's WRITE grant, which makes the
             // acceptor its candidate and admits the acceptor's invitation.
             // Only the reader holds its own READ grant: the acceptor, which
-            // takes part in C, learns of it no earlier than the reader asks.
-            let write = grant(&owner_key, &acceptor_key, write_capability(), collection);
-            let read = grant(&owner_key, &reader_key, custom, collection);
-            owner.store.insert_proof(write.clone()).unwrap();
-            for proof in [&write, &read] {
-                reader.store.insert_proof(proof.clone()).unwrap();
+            // takes part in C, learns of it from the reader's grant listing.
+            let write = grant(&owner_key, &acceptor_key, roots::write_def(), collection);
+            let read = grant(&owner_key, &reader_key, definition, collection);
+            // The reader's copy carries the custom definition only when it
+            // holds it.
+            let mut readers_read = read.clone();
+            if !presenter_holds {
+                readers_read.definitions.clear();
             }
-            acceptor.store.insert_proof(write).unwrap();
+            write.load(&mut owner.store);
+            write.load(&mut reader.store);
+            readers_read.load(&mut reader.store);
+            write.load(&mut acceptor.store);
             // The owner does not select C, so it asks nobody, and nobody
             // learns the definition from a request of its own.
             acceptor.select(collection);
