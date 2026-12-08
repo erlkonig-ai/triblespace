@@ -448,3 +448,71 @@ fn no_unrelated_root_authorises_a_resource() {
         assert_eq!(judged(share), (Some(Verdict::Junk(Junk::Root)), false), "{why}");
     }
 }
+
+/// An index entry knows whether R's descriptor describes a collection,
+/// decided once, when the entry is made, under the bound every reader of
+/// resident descriptor metadata decodes under: a collection descriptor
+/// larger than `METADATA_BLOB_BYTES` describes none here, though a keyed
+/// grant over it is still judged by its binding and indexed. Controls: the
+/// same descriptor within the bound is a collection; a Secrets-shaped
+/// resource is not.
+#[test]
+fn an_oversized_descriptor_describes_no_collection_here() {
+    use triblespace_core::id::Id;
+    use triblespace_core::metadata;
+    use triblespace_core::prelude::rngid;
+    let mut f = Fixture::new();
+    let s = pq(0x65);
+    let binding =
+        || quorum_binding(read_definition(), f.roots.iter().map(Signer::public_key), 1).unwrap();
+    let small_facts = named_with_policies::<SimpleArchive>("small", binding())
+        .facts()
+        .clone();
+    let pad = rngid();
+    let tags = (1_u32..=17_000).map(|ordinal| {
+        let mut raw = [0; 16];
+        raw[..4].copy_from_slice(&ordinal.to_be_bytes());
+        Id::new(raw).unwrap()
+    });
+    let mut big_facts = named_with_policies::<SimpleArchive>("big", binding())
+        .facts()
+        .clone();
+    big_facts += entity! { &pad @ metadata::tag*: tags }.facts().clone();
+    let big_blob: Blob<SimpleArchive> = big_facts.clone().to_blob();
+    assert!(
+        big_blob.bytes.len() as u64 > crate::host::METADATA_BLOB_BYTES,
+        "control: the descriptor is oversized"
+    );
+    let small = CollectionHandle::new(f.store.put::<SimpleArchive, _>(small_facts).unwrap().raw);
+    let big = CollectionHandle::new(f.store.put::<SimpleArchive, _>(big_facts).unwrap().raw);
+    let r_root = pq(0x68);
+    let r = secret_shaped(&mut f.store, &r_root, None);
+    let shares = [
+        (small, Share::root(small, &f.roots[0], read_def(), &s)),
+        (big, Share::root(big, &f.roots[0], read_def(), &s)),
+        (r, Share::root(r, &r_root, read_def(), &s)),
+    ];
+    for (_, share) in &shares {
+        share.put(&mut f.store, true);
+        f.store.insert_keyed_proof(&share.proof).unwrap();
+    }
+    let snapshot = f.store.snapshot().unwrap();
+    let index = GrantIndex::observe(&snapshot, &f.active, None, StoreChanges::ALL).unwrap();
+    for (resource, share) in &shares {
+        assert_eq!(
+            index.verdict(share.proof.id()),
+            Some(&Verdict::Indexed(*resource)),
+            "control: judged by its binding and indexed"
+        );
+    }
+    let collection = |resource| index.grants(resource).unwrap().collection;
+    assert!(
+        collection(small),
+        "control: a collection descriptor within the bound"
+    );
+    assert!(!collection(r), "control: a Secrets-shaped resource");
+    assert!(
+        !collection(big),
+        "an oversized descriptor describes no collection"
+    );
+}

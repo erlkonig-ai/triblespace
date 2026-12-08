@@ -121,6 +121,10 @@ pub(crate) struct ResourceGrants {
     /// ([`ed25519_handle`](crate::peer_keys::ed25519_handle)): peers, never
     /// key bytes.
     pub(crate) participants: PATCH<32, IdentitySchema, ()>,
+    /// Whether R's descriptor describes a collection, as
+    /// [`read_descriptor`] read it once when the entry was made:
+    /// descriptors are immutable, so no later reader decodes it again.
+    pub(crate) collection: bool,
 }
 
 /// Indexed proofs of one resource, keyed R | proof id.
@@ -373,9 +377,10 @@ impl GrantIndex {
             if index.resources.get(raw).is_some() || !resident(snapshot, *raw) {
                 continue;
             }
+            let (descriptor, collection) = read_descriptor(snapshot, *raw);
             index.resources.insert(&PatchEntry::with_value(
                 raw,
-                Arc::new(ResourceGrants::rooted(&read_facts(snapshot, *raw))),
+                Arc::new(ResourceGrants::rooted(&descriptor, collection)),
             ));
         }
         // Keyed proofs name their resource, and the store lists the
@@ -424,7 +429,7 @@ impl GrantIndex {
                 .replace(&PatchEntry::with_value(&id, Verdict::Waiting(missing.into())));
             return;
         }
-        let descriptor = read_facts(snapshot, resource.raw);
+        let (descriptor, collection) = read_descriptor(snapshot, resource.raw);
         let definitions: Vec<TribleSet> = proof
             .definitions()
             .into_iter()
@@ -437,7 +442,7 @@ impl GrantIndex {
         if verdict == Verdict::Indexed(resource) {
             let mut grants = match self.resources.get(&resource.raw) {
                 Some(grants) => ResourceGrants::clone(grants),
-                None => ResourceGrants::rooted(&descriptor),
+                None => ResourceGrants::rooted(&descriptor, collection),
             };
             for key in proof.participants() {
                 grants.participants.insert(&PatchEntry::new(&key));
@@ -571,8 +576,11 @@ impl ResourceGrants {
     /// peering slot. Peering still dials such roots through the
     /// descriptor-root candidate tier (`peering::candidate_order`), and a
     /// root that a keyed grant names takes part through that grant.
-    fn rooted(descriptor: &TribleSet) -> Self {
-        let mut grants = Self::default();
+    fn rooted(descriptor: &TribleSet, collection: bool) -> Self {
+        let mut grants = Self {
+            collection,
+            ..Self::default()
+        };
         for policy in resource_grant_policies(descriptor) {
             for root in policy.roots().unwrap_or_default() {
                 grants.participants.insert(&PatchEntry::new(&crate::peer_keys::ed25519_handle(root)));
@@ -596,6 +604,24 @@ fn resident<R: BlobStoreList>(snapshot: &R, handle: RawHash) -> bool {
     snapshot
         .contains_blob(Inline::<Handle<UnknownBlob>>::new(handle))
         .unwrap_or(false)
+}
+
+/// R's descriptor as an index entry reads it, decoded once: its facts (none
+/// when it does not read as an archive), and whether it describes a
+/// collection, an entity tagged as a collection descriptor. A descriptor
+/// larger than [`METADATA_BLOB_BYTES`], the bound every reader of resident
+/// descriptor metadata decodes under, describes none.
+fn read_descriptor<R: BlobStoreGet>(snapshot: &R, resource: RawHash) -> (TribleSet, bool) {
+    use triblespace_core::collection::KIND_COLLECTION_DESCRIPTOR;
+    use triblespace_core::metadata;
+    let Ok(blob) = snapshot.get::<Blob<SimpleArchive>, SimpleArchive>(Inline::new(resource)) else {
+        return (TribleSet::new(), false);
+    };
+    let bounded = blob.bytes.len() as u64 <= METADATA_BLOB_BYTES;
+    let facts: TribleSet = blob.try_from_blob().unwrap_or_default();
+    let collection = bounded
+        && exists!(pattern!(&facts, [{ _?entity @ metadata::tag: KIND_COLLECTION_DESCRIPTOR }]));
+    (facts, collection)
 }
 
 /// The facts of one resident blob; none when it does not read as an archive.
@@ -1129,22 +1155,6 @@ fn keyed_lands<R: BlobStoreGet>(snapshot: &StoreSnapshot<R>, grant: &Grant) -> O
     )
 }
 
-/// Whether a resident descriptor describes a collection: an entity tagged as
-/// a collection descriptor. None larger than any descriptor this node
-/// fetches, or not readable as an archive, does.
-fn is_collection_descriptor(bytes: anybytes::Bytes, resource: CollectionHandle) -> bool {
-    use triblespace_core::collection::KIND_COLLECTION_DESCRIPTOR;
-    use triblespace_core::metadata;
-    if bytes.len() as u64 > METADATA_BLOB_BYTES {
-        return false;
-    }
-    Blob::<SimpleArchive>::with_handle(bytes, Inline::new(resource.raw))
-        .try_from_blob::<TribleSet>()
-        .is_ok_and(|facts| {
-            exists!(pattern!(&facts, [{ _?entity @ metadata::tag: KIND_COLLECTION_DESCRIPTOR }]))
-        })
-}
-
 /// The name a resident descriptor gives its resource, if it reads as one.
 fn descriptor_name(bytes: anybytes::Bytes, resource: CollectionHandle) -> Option<RawHash> {
     if bytes.len() as u64 > METADATA_BLOB_BYTES {
@@ -1446,9 +1456,9 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                 })
             })
             .filter(|resource| {
-                snapshot
-                    .get_blob(&resource.raw)
-                    .is_some_and(|bytes| is_collection_descriptor(bytes, *resource))
+                index
+                    .grants(*resource)
+                    .is_some_and(|grants| grants.collection)
             })
             .collect()
     }
