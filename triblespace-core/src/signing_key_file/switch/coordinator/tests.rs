@@ -640,3 +640,135 @@ fn evidence_records_keep_the_journal_known() {
         "{result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Astra's review (267f6f82): the decisions consult the coordinator journal
+// ---------------------------------------------------------------------------
+
+/// Stand-in for a rollback interrupted between its durable decision and the
+/// first host's `intent rollback`: exactly what [`rollback`] writes before
+/// it tells any host.
+fn rollback_recorded_only(fixture: &Colonies) {
+    let colony = fixture.colony();
+    let held = hold(&colony).unwrap();
+    append_to(
+        &held.parent,
+        COORDINATOR_JOURNAL_NAME,
+        colony.coordinator_manifest(),
+        held.inode,
+        &Entry::Rollback {
+            authorised_by: COORDINATOR.into(),
+        },
+        &mut |_: Point| ControlFlow::Continue(()),
+    )
+    .unwrap();
+}
+
+/// A recorded rollback stops D, even when no host has heard of it yet:
+/// every host still reads forward at state 5, and advance writes nothing.
+/// Recovery continues the rollback.
+#[test]
+fn a_recorded_rollback_stops_d_before_any_host_heard_of_it() {
+    let fixture = Colonies::new();
+    fixture.all_switched();
+    rollback_recorded_only(&fixture);
+    for host in HOSTS {
+        assert!(!fixture.has_rollback_intent(host), "{host}");
+        assert_eq!(fixture.state(host), Some(State::Five), "{host}");
+    }
+    let colony = fixture.colony();
+    let before = fixture.journals();
+    let result = advance(&colony);
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(fixture.journals(), before);
+    for host in HOSTS {
+        assert!(!fixture.known(host).forward_only(), "{host}");
+    }
+    assert!(fixture.acknowledged().is_empty());
+    assert!(may_start_c6(&colony).is_err());
+
+    rollback(&colony, COORDINATOR).unwrap();
+    for host in HOSTS {
+        assert!(fixture.has_rollback_intent(host), "{host}");
+        assert_eq!(
+            run(&fixture.dir(host), &fixture.manifest(host)).unwrap(),
+            State::One
+        );
+    }
+    assert!(advance(&colony).is_err());
+}
+
+/// D acknowledged for A, then the coordinator interrupted before B. A
+/// returns with a valid journal under M from just before D (a stale copy),
+/// and B and C hold no D. The coordinator's own acknowledgement means
+/// forward only: rollback is refused and writes nothing; advance writes D
+/// on A again and goes on.
+#[test]
+fn an_acknowledged_d_refuses_rollback_whatever_the_hosts_show_now() {
+    let fixture = Colonies::new();
+    fixture.all_switched();
+    let stale = fixture.journal("a");
+    let interrupt = |step: &Step| {
+        if *step == (Step::Acknowledged { host: "a".into() }) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    assert_eq!(
+        advance_with_hook(&fixture.colony(), interrupt).unwrap(),
+        Outcome::Interrupted
+    );
+    assert_eq!(fixture.acknowledged(), ["a"]);
+    fs::write(fixture.dir("a").join(JOURNAL_NAME), &stale).unwrap();
+    for host in HOSTS {
+        assert!(!fixture.known(host).forward_only(), "{host}");
+    }
+    let colony = fixture.colony();
+    let before = fixture.journals();
+    let result = rollback(&colony, COORDINATOR);
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(fixture.journals(), before);
+    for host in HOSTS {
+        assert!(!fixture.has_rollback_intent(host), "{host}");
+    }
+    assert_eq!(advance(&colony).unwrap(), Outcome::Decided);
+    for host in HOSTS {
+        assert!(fixture.known(host).forward_only(), "{host}");
+    }
+    assert_eq!(fixture.acknowledged(), ["a", "b", "c"]);
+    may_start_c6(&colony).unwrap();
+}
+
+/// D synced on B (A already acknowledged), then B's read-back fails. The
+/// error must not say that nothing was written; once B reads back, recovery
+/// is forward: rollback refused, advance completes.
+#[test]
+fn a_failed_read_back_after_d_is_reported_as_a_possible_write() {
+    let fixture = Colonies::new();
+    fixture.all_switched();
+    let journal_b = fixture.dir("b").join(JOURNAL_NAME);
+    let unreadable = |step: &Step| {
+        if *step == (Step::Written { host: "b".into() }) {
+            fs::set_permissions(&journal_b, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        ControlFlow::Continue(())
+    };
+    let result = advance_with_hook(&fixture.colony(), unreadable);
+    let error = result.expect_err("the read-back of B failed");
+    let text = error.to_string();
+    assert!(!text.contains("nothing written"), "{text}");
+    assert!(text.contains("may"), "{text}");
+    assert!(text.contains("forward"), "{text}");
+    assert_eq!(fixture.acknowledged(), ["a"]);
+
+    fs::set_permissions(&journal_b, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(fixture.known("b").forward_only());
+    let colony = fixture.colony();
+    let before = fixture.journals();
+    assert!(rollback(&colony, COORDINATOR).is_err());
+    assert_eq!(fixture.journals(), before);
+    assert_eq!(advance(&colony).unwrap(), Outcome::Decided);
+    assert_eq!(fixture.acknowledged(), ["a", "b", "c"]);
+    may_start_c6(&colony).unwrap();
+}
