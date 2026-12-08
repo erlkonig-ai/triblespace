@@ -1,0 +1,288 @@
+//! The keyed successor of the pile's configuration collection.
+//!
+//! The legacy configuration ([`super::config_handle`]) is a collection under
+//! [`private_policy`](crate::collection::private_policy): READ and WRITE each
+//! admit one Ed25519 key directly. Its keyed successor names the same role,
+//! [`CONFIG_COLLECTION_NAME`], with two ML-DSA-44 quorum bindings instead: one
+//! whose capability definition invokes READ and one whose definition invokes
+//! WRITE, each with the node's own key as the only root at threshold 1. That
+//! is the keyed form of `private_policy`, and like it the handle is a pure
+//! function of what a process holding the key already knows: the name, the
+//! key and the two fixed definitions ([`read_capability`] and
+//! [`write_capability`]).
+//!
+//! The registers are the legacy ones. A selection state is still
+//! [`sync_collection`] plus [`sync_selected`], ordered by
+//! [`metadata::supersedes`], and [`super::sync_selection`] reads it from the
+//! keyed configuration's facts unchanged. Only the address register differs:
+//! it is anchored by the endpoint's key handle ([`sync_endpoint_key`]),
+//! because an ML-DSA-44 endpoint has no Ed25519 public key to name it by.
+//!
+//! Writes are keyed COMMITs signed by a typed [`Signer`] through
+//! [`PileFile::commit_keyed`](crate::repo::pile::PileFile::commit_keyed). A
+//! keyed claim is admitted only by a reader that decides it, which a [`Pile`]
+//! does as it settles its coverage, so the writers take a `Pile`.
+//!
+//! [`read_capability`]: crate::collection::read_capability
+//! [`write_capability`]: crate::collection::write_capability
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::error::Error;
+use std::fmt;
+use std::net::SocketAddr;
+
+use crate::blob::encodings::simplearchive::SimpleArchive;
+use crate::blob::{Blob, IntoBlob};
+use crate::capability::keyed::Principal;
+use crate::collection::policy::{read_definition, write_definition};
+use crate::collection::simplearchive_union::FactViewError;
+use crate::collection::successor::{quorum_binding, BindingError};
+use crate::collection::{
+    descriptor, Collection, CollectionHandle, CollectionReadError, CollectionSnapshotExt,
+};
+use crate::id::{genid, Id};
+use crate::inline::encodings::hash::Handle;
+use crate::macros::{attributes, entity};
+use crate::metadata;
+use crate::prelude::{and, find, pattern};
+use crate::query::register::{maximal, ObservationOrder};
+use crate::query::TriblePattern;
+use crate::repo::pile::{Pile, ReadError, SuccessorWriteError};
+use crate::repo::{BlobStoreGet, BlobStoreList, SnapshotSource, StoreRead};
+use crate::signing::{Signer, SigningPublicKey};
+use crate::trible::{Fragment, TribleSet};
+
+use super::{
+    sync_address, sync_collection, sync_selected, ConfigReadError, CONFIG_COLLECTION_NAME,
+};
+
+attributes! {
+    /// The endpoint whose addresses this state lists, by the handle of its
+    /// canonical signing-key blob: the key the sync daemon runs as.
+    ///
+    /// The anchor of the keyed endpoint register, as [`super::sync_endpoint`]
+    /// is of the legacy one. Anchor minted with `trible genid` on
+    /// 2026-12-06: `BDC8FBE24CA0897D27AD4BE134D26FC2`.
+    "BDC8FBE24CA0897D27AD4BE134D26FC2" as pub sync_endpoint_key: Handle<SigningPublicKey>;
+}
+
+/// The keyed configuration descriptor for the node whose key is `key`.
+///
+/// Register this whole fragment: it carries the key blob and both capability
+/// definitions, which admission reads. Refused unless `key` is a valid
+/// ML-DSA-44 key, because no other scheme may be a successor root.
+pub fn keyed_config_descriptor(key: &Blob<SigningPublicKey>) -> Result<Fragment, BindingError> {
+    let read = quorum_binding(read_definition(), [key.clone()], 1)?;
+    let write = quorum_binding(write_definition(), [key.clone()], 1)?;
+    Ok(descriptor::named_with_policies::<SimpleArchive>(
+        CONFIG_COLLECTION_NAME,
+        read + write,
+    ))
+}
+
+/// The keyed configuration collection of the node whose key is `key`.
+///
+/// Derived, never configured, as [`super::config_handle`] is. A reader may
+/// open it without registering it; a writer registers
+/// [`keyed_config_descriptor`] and receives the same handle.
+pub fn keyed_config_handle(key: &Blob<SigningPublicKey>) -> Result<CollectionHandle, BindingError> {
+    let descriptor = keyed_config_descriptor(key)?;
+    Ok(IntoBlob::<SimpleArchive>::to_blob(descriptor.facts().clone()).get_handle())
+}
+
+/// The keyed configuration `snapshot` holds at `config`, the handle
+/// [`keyed_config_handle`] derives.
+///
+/// As [`super::config_facts`]: a pile that holds no descriptor there reads
+/// as an empty configuration rather than as an error, and whether the
+/// descriptor is there is observed, never fetched. Only the keyed claims the
+/// snapshot admits are read: those signed by the configuration's own root,
+/// and those whose signer the root granted WRITE through a valid proof the
+/// snapshot holds. A claim by a key with no such grant is not read.
+pub fn keyed_config_facts<S>(
+    snapshot: &S,
+    config: CollectionHandle,
+) -> Result<
+    TribleSet,
+    ConfigReadError<<S as BlobStoreList>::Err, <S as BlobStoreGet>::GetError<Infallible>>,
+>
+where
+    S: StoreRead,
+{
+    if !snapshot
+        .contains_blob(config)
+        .map_err(ConfigReadError::Residency)?
+    {
+        return Ok(TribleSet::new());
+    }
+    snapshot
+        .collection(Collection::<SimpleArchive>::from_handle(config))
+        .map_err(|error| ConfigReadError::Read(CollectionReadError::Realization(error)))?
+        .view()
+        .map_err(|error| ConfigReadError::Read(CollectionReadError::View(error)))
+}
+
+/// The addresses the heads of `endpoint`'s keyed register in `facts` list.
+///
+/// As [`super::sync_addresses`], for an endpoint named by its key handle.
+pub fn keyed_sync_addresses<P>(facts: &P, endpoint: Principal) -> BTreeSet<SocketAddr>
+where
+    P: TriblePattern + Sync,
+{
+    let order = ObservationOrder::new(facts, metadata::supersedes.id());
+    find!(
+        (state: Id, address: SocketAddr),
+        and!(
+            pattern!(facts, [{ ?state @
+                sync_endpoint_key: endpoint,
+                sync_address: ?address,
+            }]),
+            maximal(state, &order),
+        )
+    )
+    .map(|(_, address)| address)
+    .collect()
+}
+
+/// Select or unselect `collection` in the keyed `config`, superseding every
+/// head.
+///
+/// As [`super::write_sync_selection`], with the state committed as a keyed
+/// COMMIT signed by `signer`. Every head nothing supersedes is superseded,
+/// whatever it says, so a deliberate write settles a conflict; a reader
+/// still sees a conflict until someone writes.
+///
+/// `Ok` acknowledges that the signed claim was appended to the pile. Whether
+/// a reader sees it is decided by admission when that reader settles its
+/// coverage, and the append becomes durable at the pile's ordinary close or
+/// flush.
+pub fn write_keyed_sync_selection(
+    pile: &mut Pile,
+    config: Collection<SimpleArchive>,
+    signer: &Signer,
+    collection: CollectionHandle,
+    selected: bool,
+) -> Result<(), KeyedSelectionWriteError> {
+    let facts = read_config(pile, config)?;
+    let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+    let heads: BTreeSet<Id> = find!(
+        state: Id,
+        and!(
+            pattern!(&facts, [{ ?state @ sync_collection: collection }]),
+            maximal(state, &order),
+        )
+    )
+    .collect();
+
+    let state = entity! { &genid() @
+        sync_collection: collection,
+        sync_selected: selected,
+        metadata::supersedes*: heads,
+    };
+    pile.commit_keyed(config, signer, state)
+        .map(|_| ())
+        .map_err(KeyedSelectionWriteError::Commit)
+}
+
+/// Record in the keyed `config` that `endpoint` is bound to `addresses`,
+/// superseding every head of its register.
+///
+/// As [`super::write_sync_addresses`], with the register anchored by the
+/// endpoint's key handle and the state committed as a keyed COMMIT signed by
+/// `signer`.
+///
+/// `Ok` acknowledges that the signed claim was appended to the pile. Whether
+/// a reader sees it is decided by admission when that reader settles its
+/// coverage, and the append becomes durable at the pile's ordinary close or
+/// flush.
+pub fn write_keyed_sync_addresses(
+    pile: &mut Pile,
+    config: Collection<SimpleArchive>,
+    signer: &Signer,
+    endpoint: Principal,
+    addresses: impl IntoIterator<Item = SocketAddr>,
+) -> Result<(), KeyedSelectionWriteError> {
+    let facts = read_config(pile, config)?;
+    let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+    let heads: BTreeSet<Id> = find!(
+        state: Id,
+        and!(
+            pattern!(&facts, [{ ?state @ sync_endpoint_key: endpoint }]),
+            maximal(state, &order),
+        )
+    )
+    .collect();
+
+    let state = entity! { &genid() @
+        sync_endpoint_key: endpoint,
+        sync_address*: addresses,
+        metadata::supersedes*: heads,
+    };
+    pile.commit_keyed(config, signer, state)
+        .map(|_| ())
+        .map_err(KeyedSelectionWriteError::Commit)
+}
+
+/// The admitted facts of `config` in one fresh snapshot of `pile`.
+fn read_config(
+    pile: &mut Pile,
+    config: Collection<SimpleArchive>,
+) -> Result<TribleSet, KeyedSelectionWriteError> {
+    let snapshot = pile
+        .snapshot()
+        .map_err(KeyedSelectionWriteError::Snapshot)?;
+    snapshot
+        .collection(config)
+        .map_err(|error| KeyedSelectionWriteError::Read(CollectionReadError::Realization(error)))?
+        .view()
+        .map_err(|error| KeyedSelectionWriteError::Read(CollectionReadError::View(error)))
+}
+
+type PileGetError = <<Pile as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>;
+
+/// Failure to write one register state of the keyed configuration.
+#[derive(Debug)]
+pub enum KeyedSelectionWriteError {
+    /// The pile could not freeze the observation the heads are read from.
+    Snapshot(ReadError),
+    /// The configuration collection could not be read.
+    Read(CollectionReadError<PileGetError, FactViewError>),
+    /// The keyed COMMIT could not be signed or appended.
+    Commit(SuccessorWriteError),
+}
+
+impl fmt::Display for KeyedSelectionWriteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Snapshot(source) => {
+                write!(formatter, "failed to freeze pile snapshot: {source}")
+            }
+            Self::Read(source) => {
+                write!(
+                    formatter,
+                    "failed to read the keyed configuration: {source}"
+                )
+            }
+            Self::Commit(source) => {
+                write!(
+                    formatter,
+                    "failed to commit to the keyed configuration: {source}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for KeyedSelectionWriteError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Snapshot(source) => Some(source),
+            Self::Read(source) => Some(source),
+            Self::Commit(source) => Some(source),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

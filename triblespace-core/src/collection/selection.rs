@@ -93,6 +93,13 @@ use super::{
     CollectionStoreExt,
 };
 
+mod keyed;
+pub use keyed::{
+    keyed_config_descriptor, keyed_config_facts, keyed_config_handle, keyed_sync_addresses,
+    sync_endpoint_key, write_keyed_sync_addresses, write_keyed_sync_selection,
+    KeyedSelectionWriteError,
+};
+
 /// The name of every pile's own configuration collection.
 ///
 /// The same on every host. The policy names each host's key, so the handles

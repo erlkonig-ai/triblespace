@@ -27,12 +27,18 @@ use super::store::selectors_match_record;
 use super::{CollectionRead, CollectionRecord, CollectionRecordSelector};
 
 type AuthoredRecords = PATCH<32, IdentitySchema, CollectionRecord, XorSip128>;
+/// `attached || node || attachment` for every keyed ATTACH the operation
+/// signed. Its record is local to the store and not a collection record, so
+/// only the coverage it adds is overlaid; a retried pass believes it and
+/// signs no second, distinct hedged signature over the same attachment.
+type AuthoredKeyedAttachments = PATCH<96, IdentitySchema>;
 
 /// The immutable control-plane observation for one active operation.
 #[derive(Clone)]
 pub(crate) struct OperationFrontier<C> {
     control: C,
     authored: AuthoredRecords,
+    keyed_attachments: AuthoredKeyedAttachments,
 }
 
 impl<C> OperationFrontier<C> {
@@ -40,7 +46,22 @@ impl<C> OperationFrontier<C> {
         Self {
             control,
             authored: AuthoredRecords::new(),
+            keyed_attachments: AuthoredKeyedAttachments::new(),
         }
+    }
+
+    /// Believe, for the rest of this operation, a keyed ATTACH it signed.
+    pub(crate) fn include_keyed_attachment(
+        &mut self,
+        attached: super::CollectionHandle,
+        node: super::CollectionData,
+        attachment: super::CollectionData,
+    ) {
+        let mut key = [0u8; 96];
+        key[..32].copy_from_slice(&attached.raw);
+        key[32..64].copy_from_slice(&node.raw);
+        key[64..].copy_from_slice(&attachment.raw);
+        self.keyed_attachments.insert(&Entry::new(&key));
     }
 
     pub(crate) fn include_record(&mut self, record: CollectionRecord) {
@@ -60,6 +81,7 @@ impl<C> OperationFrontier<C> {
             control: self.control.clone(),
             residency,
             authored: self.authored.clone(),
+            keyed_attachments: self.keyed_attachments.clone(),
         }
     }
 }
@@ -70,6 +92,7 @@ pub(crate) struct OperationSnapshot<C, R> {
     control: C,
     residency: R,
     authored: AuthoredRecords,
+    keyed_attachments: AuthoredKeyedAttachments,
 }
 
 /// The control snapshot's records, then the authored records it does not
@@ -115,7 +138,9 @@ where
                 changes = changes.union(component);
             }
         }
-        if self.authored != previous.authored {
+        if self.authored != previous.authored
+            || self.keyed_attachments != previous.keyed_attachments
+        {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
         changes
@@ -233,6 +258,17 @@ where
             index.park_record(record);
         }
         index.settle_collections(&super::coverage::StoreWriters::new(self), lineage);
+        for key in self.keyed_attachments.iter_ordered() {
+            let segment = |at: usize| -> [u8; 32] { key[at..at + 32].try_into().unwrap() };
+            let attached = Inline::new(segment(0));
+            if lineage.contains(&attached) {
+                index.believe_authored_keyed_attachment(
+                    attached,
+                    Inline::new(segment(32)),
+                    Inline::new(segment(64)),
+                );
+            }
+        }
         Ok(index)
     }
 }

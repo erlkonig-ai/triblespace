@@ -25,8 +25,8 @@ pub mod pile;
 pub mod proof;
 pub use crate::collection::observed_store::ObservedStore;
 pub use proof::{
-    CapabilityProofRead, CapabilityProofStore, KeyedCommitRead, KeyedCommitStore, KeyedProofRead,
-    KeyedProofStore,
+    CapabilityProofRead, CapabilityProofStore, KeyedAttachStore, KeyedCommitRead, KeyedCommitStore,
+    KeyedProofRead, KeyedProofStore,
 };
 /// Generational collection of piles for lazy-retention blob storage.
 pub mod yard;

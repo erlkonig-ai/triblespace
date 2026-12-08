@@ -39,6 +39,16 @@
 //! is silent: dropping content is the failure this module exists to prevent,
 //! and promoting unadmitted content is a privilege escalation.
 //!
+//! **A keyed successor changes the second property.** ML-DSA-44 signing is
+//! hedged, so signing a pair twice appends two distinct records with the same
+//! content. Idempotence then cannot come from the bytes; it comes from the
+//! decision. [`survey_keyed`] also reads the target's keyed claims, and
+//! [`MigrationSurvey::net_new`] then names exactly the pairs the adopter's key
+//! handle does not yet hold, so a resumed [`carry_keyed`] signs each pair once.
+//! [`MigrationSurvey::missing`] is the wrong question for that: it compares
+//! content under any author, so a pair another signer already holds reads as
+//! carried before this adopter has signed it.
+//!
 //! Comparison is by the `(data, metadata)` pair, matching
 //! [`super::generation::unreached_records`]. That pair is exactly what
 //! re-signing reproduces, so the same payload under two different authors is
@@ -51,10 +61,14 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::inline::encodings::hash::Handle;
 use crate::inline::Inline;
-use crate::repo::{BlobStoreGet, BlobStoreMeta, CapabilityProofRead, StoreSnapshot};
+use crate::repo::pile::{PileFile, SuccessorWriteError};
+use crate::repo::{
+    BlobStoreGet, BlobStoreMeta, CapabilityProofRead, KeyedCommitRead, StoreSnapshot,
+};
+use crate::signing::{Signer, SigningPublicKey};
 
 use super::discovery::CollectionDiscoveryError;
-use super::records::CollectionCommit;
+use super::records::{CollectionCommit, KeyedCommitVerificationError};
 use super::{
     Collection, CollectionData, CollectionHandle, CollectionRead, CollectionRecord, CollectionStore,
 };
@@ -64,6 +78,10 @@ use super::{
 /// Identity for every comparison in this module. Two commits carrying this same
 /// pair under different authors assert the same content.
 pub type CommitPair = (CollectionData, Inline<Handle<SimpleArchive>>);
+
+/// The key handle a keyed adopter signs under: the handle of its canonical
+/// signing-key blob, as a [`super::KeyedCommit`] names it.
+pub type KeyedSigner = Inline<Handle<SigningPublicKey>>;
 
 /// Which of a source's content a caller means.
 ///
@@ -172,11 +190,14 @@ impl SourceSurvey {
 pub struct MigrationSurvey {
     target: CollectionHandle,
     signer: Option<VerifyingKey>,
+    keyed_signer: Option<KeyedSigner>,
     sources: Vec<SourceSurvey>,
     target_content: BTreeSet<CommitPair>,
     target_by_signer: BTreeSet<CommitPair>,
+    target_undecided_by_signer: BTreeSet<CommitPair>,
     target_other_records: usize,
     target_invalid: usize,
+    target_unavailable: usize,
 }
 
 impl MigrationSurvey {
@@ -188,6 +209,12 @@ impl MigrationSurvey {
     /// The key whose re-signing was priced, if one was supplied.
     pub fn signer(&self) -> Option<VerifyingKey> {
         self.signer
+    }
+
+    /// The keyed signer whose claims were priced, if [`survey_keyed`] was
+    /// given one.
+    pub fn keyed_signer(&self) -> Option<KeyedSigner> {
+        self.keyed_signer
     }
 
     /// The surveyed sources, in the order they were requested.
@@ -253,15 +280,67 @@ impl MigrationSurvey {
     /// reports zero, and a run under a key that did not author the target's
     /// existing records reports all of them.
     ///
+    /// For a keyed signer the tuple is `(target, data, metadata, key handle)`.
+    /// Signing is hedged there, so this is not only the price but the resume
+    /// rule: a carry of exactly these pairs signs no pair the signer holds,
+    /// and none it has a claim for whose evidence has not arrived
+    /// ([`Self::undecided`]).
+    ///
     /// Empty when no key was supplied: without one there is nothing to price.
     pub fn net_new(&self, scope: Scope) -> BTreeSet<CommitPair> {
-        if self.signer.is_none() {
+        if self.signer.is_none() && self.keyed_signer.is_none() {
             return BTreeSet::new();
         }
         self.carried(scope)
             .into_iter()
-            .filter(|pair| !self.target_by_signer.contains(pair))
+            .filter(|pair| {
+                !self.target_by_signer.contains(pair)
+                    && !self.target_undecided_by_signer.contains(pair)
+            })
             .collect()
+    }
+
+    /// Planned pairs this survey's keyed signer already has a claim for whose
+    /// key or signature blob this store does not hold yet.
+    ///
+    /// Such a claim may verify once its bytes arrive, so it is neither held
+    /// nor invalid: it is undecided. Signing the pair again would leave two
+    /// claims by the same key once it verifies (signing is hedged), so
+    /// [`Self::net_new`] leaves these pairs out, and [`Self::outstanding`]
+    /// keeps them until the evidence arrives. A pair the signer also holds
+    /// through a claim that verifies is held, not undecided.
+    pub fn undecided(&self, scope: Scope) -> BTreeSet<CommitPair> {
+        self.carried(scope)
+            .into_iter()
+            .filter(|pair| {
+                self.target_undecided_by_signer.contains(pair)
+                    && !self.target_by_signer.contains(pair)
+            })
+            .collect()
+    }
+
+    /// Target claims by other signers whose key or signature blob this store
+    /// does not hold yet.
+    ///
+    /// They hold nothing until they verify, so their content still counts as
+    /// missing, and they do not block this signer: its own claim for the same
+    /// pair is a different record.
+    pub fn target_unavailable(&self) -> usize {
+        self.target_unavailable
+    }
+
+    /// What keeps the migration from being complete for this survey's signer.
+    ///
+    /// Without a signer this is [`Self::missing`]. With one it is also every
+    /// pair the signer has not signed ([`Self::net_new`]) or whose own claim
+    /// awaits its evidence ([`Self::undecided`]). `missing` alone compares
+    /// content under any author, so a pair another signer holds would read as
+    /// complete before this signer has carried it.
+    pub fn outstanding(&self, scope: Scope) -> BTreeSet<CommitPair> {
+        let mut outstanding = self.missing(scope);
+        outstanding.extend(self.net_new(scope));
+        outstanding.extend(self.undecided(scope));
+        outstanding
     }
 
     /// Records that would be appended while adding no content the target lacks.
@@ -451,11 +530,14 @@ where
     Ok(MigrationSurvey {
         target,
         signer,
+        keyed_signer: None,
         sources: surveyed,
         target_content,
         target_by_signer,
+        target_undecided_by_signer: BTreeSet::new(),
         target_other_records: target_other,
         target_invalid,
+        target_unavailable: 0,
     })
 }
 
@@ -487,6 +569,113 @@ where
     Ok(pairs.len())
 }
 
+/// Failure of [`survey_keyed`]: the record walk, or reading the target's
+/// keyed claims.
+#[derive(Debug)]
+pub enum KeyedSurveyError<R, K> {
+    Records(SurveyError<R>),
+    KeyedCommits(K),
+}
+
+impl<R: std::fmt::Debug, K: std::fmt::Display> std::fmt::Display for KeyedSurveyError<R, K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Records(error) => write!(f, "walk collection records: {error:?}"),
+            Self::KeyedCommits(error) => write!(f, "read keyed claims: {error}"),
+        }
+    }
+}
+
+/// [`survey`], with the target's keyed claims counted as held content.
+///
+/// A keyed claim holds its pair when its signature verifies against the key
+/// and signature blobs the snapshot holds; one that does not verify asserts
+/// nothing and is counted with [`MigrationSurvey::target_invalid_signatures`].
+/// A claim whose key or signature blob is not resident is neither: it is
+/// undecided ([`MigrationSurvey::undecided`] when it is the signer's own,
+/// [`MigrationSurvey::target_unavailable`] otherwise).
+/// Holding is not admission, exactly as for the legacy target records.
+/// `signer` is the adopter's key handle: [`MigrationSurvey::net_new`] is then
+/// what it has not signed yet, and the only pairs a resumed carry may sign.
+/// Sources are read as [`survey`] reads them.
+pub fn survey_keyed<S>(
+    snapshot: &S,
+    sources: &[CollectionHandle],
+    target: CollectionHandle,
+    signer: Option<KeyedSigner>,
+) -> Result<MigrationSurvey, KeyedSurveyError<S::RecordsError, S::KeyedCommitsError>>
+where
+    S: CollectionRead + StoreSnapshot + BlobStoreGet + CapabilityProofRead + KeyedCommitRead,
+{
+    let mut survey = survey(snapshot, sources, target, None).map_err(KeyedSurveyError::Records)?;
+    survey.keyed_signer = signer;
+    read_keyed_target(snapshot, target, &mut survey).map_err(KeyedSurveyError::KeyedCommits)?;
+    Ok(survey)
+}
+
+/// Count the target's keyed claims into `survey`.
+fn read_keyed_target<S>(
+    snapshot: &S,
+    target: CollectionHandle,
+    survey: &mut MigrationSurvey,
+) -> Result<(), S::KeyedCommitsError>
+where
+    S: BlobStoreGet + KeyedCommitRead,
+{
+    for commit in snapshot.keyed_commits(target)? {
+        let pair = (commit.data(), commit.metadata());
+        let own = Some(commit.public_key()) == survey.keyed_signer;
+        match commit.verify(snapshot) {
+            Ok(()) => {
+                survey.target_content.insert(pair);
+                if own {
+                    survey.target_by_signer.insert(pair);
+                }
+            }
+            // Evidence that has not arrived. The claim may verify once it
+            // does, so the signer's own claim is undecided: signing the pair
+            // again would leave a second claim. Another signer's holds
+            // nothing yet and does not stand in this signer's way.
+            Err(
+                KeyedCommitVerificationError::KeyUnavailable
+                | KeyedCommitVerificationError::SignatureUnavailable,
+            ) => {
+                if own {
+                    survey.target_undecided_by_signer.insert(pair);
+                } else {
+                    survey.target_unavailable += 1;
+                }
+            }
+            // As for a legacy target record: a claim whose signature does
+            // not verify asserts nothing, so its content still counts as
+            // missing and a carry signs the record its key does sign.
+            Err(_) => survey.target_invalid += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Carry content into a keyed `target`, one keyed claim per pair, signed by
+/// `signer` through [`PileFile::commit_keyed_content`].
+///
+/// Pass [`MigrationSurvey::net_new`] of a [`survey_keyed`] under this signer's
+/// handle. Unlike [`carry`], passing more is not free: ML-DSA-44 is hedged, so
+/// a pair the signer already holds is signed again as a second record.
+/// Returns how many records were appended. Admission is the target's: check
+/// the signer with [`super::successor::decide_keyed_writer`] first, which
+/// decides it as keyed COMMIT admission decides its claims.
+pub fn carry_keyed(
+    pile: &mut PileFile,
+    target: CollectionHandle,
+    signer: &Signer,
+    pairs: &BTreeSet<CommitPair>,
+) -> Result<usize, SuccessorWriteError> {
+    for (data, metadata) in pairs {
+        pile.commit_keyed_content(target, signer, *data, *metadata)?;
+    }
+    Ok(pairs.len())
+}
+
 /// Which of these content pairs name blobs this store does not hold.
 ///
 /// A commit is a claim about content, and the claim is what moves; the payload
@@ -506,6 +695,9 @@ where
     }
     Ok(missing)
 }
+
+#[cfg(test)]
+mod keyed_tests;
 
 #[cfg(test)]
 mod tests {

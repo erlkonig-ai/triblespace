@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `signing_key_file::switch` (Unix) rehearses the cutover's key switch in one
+  directory: the retired Ed25519 key moves from `self.key` to
+  `self.ed25519.key` and the prepared ML-DSA-44 key from `self.key.next` to
+  `self.key`, through the five states of the design's table, by no-replace
+  links and unlinks of names whose inode another name, classed as the same
+  key, still holds. Names are classed by the key they hold against a frozen
+  manifest (a rehearsal format, refused unless its first line is
+  `triblespace-key-cutover-manifest-v1`). The direction comes only from the
+  last intent in the `self.key.cutover` journal, created like a key file and
+  synced before every step; every record carries the manifest digest, and a
+  journal that is unreadable, partial, foreign or malformed reads as unknown
+  and blocks every action. After `forward-only` a rollback intent is refused.
+  Every action holds the directory lock key conversions take.
+  `run` and `decide_forward_only` acknowledge only what is durable: before
+  acting on a journal or names they read, they sync that journal and the
+  parent directory, so a line or a name left visible by an earlier failed
+  sync is never relied on unsynced (a failed journal sync there reads as
+  unknown). An already-held `forward-only` is acknowledged only after those
+  syncs and with the files at state 5. An append that would grow the
+  journal past the 1 MiB its reader accepts is refused as `JournalFull`
+  before anything is written.
+
+- `signing_key_file` reads and writes a typed key file (format v1): one
+  canonical line naming the scheme, the 32-byte secret and the BLAKE3 handle
+  of the key's `SigningPublicKey` blob. `load_typed` returns only the scheme
+  the file names, checks the handle, and keeps the private-file checks; it
+  reports an untyped 64-hex file as `LegacyUntyped` and never guesses its
+  scheme. `init_typed` has the durability of `init`, and
+  `convert_ed25519_in_place` converts a kept Ed25519 key on Unix: it keeps the
+  original file as PATH.legacy, replaces PATH atomically so PATH holds the key
+  throughout, serializes conversions with a lock on the parent directory,
+  resumes an interrupted conversion, refuses states it cannot have left, and
+  reports an already typed key as a no-op. `load_existing`, `init` and their
+  callers are unchanged.
+
 - Frozen coverage indexes expose exact accepted keyed COMMITs and only the
   missing operands their admission decisions require. Pending proof counts
   stay separate from legacy backlog; detached arrivals and evidence loss

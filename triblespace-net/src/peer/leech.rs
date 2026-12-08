@@ -254,6 +254,35 @@ where
     }
 }
 
+/// Keyed ATTACH goes through the foreground peer to the local store.
+impl<S> KeyedAttachStore for Leech<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedProofStore
+        + KeyedCommitStore
+        + KeyedAttachStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
+{
+    type KeyedAttachError = <S as KeyedAttachStore>::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &triblespace_core::signing::Signer,
+        attached: triblespace_core::collection::CollectionHandle,
+        node: triblespace_core::collection::CollectionData,
+        attachment: triblespace_core::collection::CollectionData,
+    ) -> Result<triblespace_core::collection::KeyedAttach, Self::KeyedAttachError> {
+        self.peer.attach_keyed(signer, attached, node, attachment)
+    }
+}
+
 impl<S> KeyedProofStore for Leech<S>
 where
     S: BlobStore

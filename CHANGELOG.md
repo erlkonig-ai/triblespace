@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only. Repairing snapshots forward keyed replay evidence, and a keyed-only
   append wakes a reader of the collection's foundations.
 
+- Typed signing key files: Core reads and writes a format naming the
+  key's scheme and handle, and `trible pile signing-key` gains `init
+  --scheme`, `show` and `convert --scheme ed25519`. Existing key loading
+  is unchanged.
+
+- Keyed evidence passes through the custody wrapping `pile net sync` opens
+  (`Covered<Repairing<_>>`): `Repairing` forwards keyed COMMIT and AUTH
+  inserts, and its snapshots forward keyed reads and the keyed replay
+  evidence coverage admits from. Receive-only: the sync wire is unchanged
+  (/36) and no ordinary producer emits keyed records yet.
+
 - Frozen coverage indexes expose exact accepted keyed COMMITs and only the
   missing operands their admission decisions require. Pending proof counts
   stay separate from legacy backlog; detached arrivals and evidence loss
@@ -41,8 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sync. Pile and MemoryRepo snapshots report new keyed proofs as capability
   changes, including when all proof dependencies were already present.
 
-- An explicit Pile writer can store native keyed COMMIT and AUTH frames.
-  Reopened snapshots recover exact-collection claims and exact-resource
+- An explicit Pile writer can store native keyed COMMIT and AUTH frames; no
+  ordinary producer uses it yet. Reopened snapshots recover exact-collection claims and exact-resource
   evidence for ML-DSA-44 WRITE admission.
 
 - Successor collection descriptors can require independent ML-DSA-44 WRITE

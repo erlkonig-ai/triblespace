@@ -46,16 +46,23 @@ use crate::repo::{
     KeyedProofStore, PinSnapshot, PinSnapshotSource, SnapshotSource, SnapshotStep, StorageClose,
     StorageFlush, StoreChanges, StoreDependencies, StoreSnapshot, WantRead, WantRequest, WantStore,
 };
+use crate::signing::SigningPublicKey;
 
 use super::coverage::{Coverage, CoverageIndex, RecordAdmission, SourceResolution, StoreWriters};
 use super::held::{HeldBlobs, HeldIndex, HeldRead, HeldSource, HeldStore, HeldView, HeldWork};
 use super::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionStore,
-    CoverageRead, KeyedCommit,
+    CoverageRead, KeyedAttach, KeyedCommit,
 };
 
-/// Exact keyed claims and proof candidates for a collection in one observation.
-pub type KeyedReplayEvidence = (Vec<KeyedCommit>, Vec<KeyedCapabilityProof>);
+/// Exact keyed claims, proof candidates and keyed ATTACH records for a
+/// collection in one observation. A keyed ATTACH belongs to the collection
+/// it attaches.
+pub type KeyedReplayEvidence = (
+    Vec<KeyedCommit>,
+    Vec<KeyedCapabilityProof>,
+    Vec<KeyedAttach>,
+);
 
 /// What a snapshot exposes so the index can be fed by difference.
 pub trait RecordDelta: CollectionRead {
@@ -74,6 +81,22 @@ pub trait RecordDelta: CollectionRead {
     /// resources with proofs but no COMMIT yet and changes in blob residency.
     fn keyed_replay_collections(&self, _before: Option<&Self>) -> Vec<CollectionHandle> {
         Vec::new()
+    }
+
+    /// Keyed resources whose keyed records -- COMMIT, proof or ATTACH frames
+    /// -- differ from `before`'s, ignoring blob residency. `None` when the
+    /// backend cannot say exactly, or when `self` and `before` are not
+    /// observations of one append-only source: the coverage memo then
+    /// redecides every keyed resource [`Self::keyed_replay_collections`]
+    /// names and verifies every signature again.
+    ///
+    /// Unlike `keyed_replay_collections` this says nothing about blobs: the
+    /// caller wakes a resource on a blob only when one of its decisions named
+    /// that blob as missing. Only an occurrence-indexed backend implements it;
+    /// the pile does. A memory repo, a hybrid store and any wrapper that does
+    /// not forward it stay conservative.
+    fn keyed_record_collections(&self, _before: &Self) -> Option<Vec<CollectionHandle>> {
+        None
     }
 
     /// Scoped claims and proofs for successor WRITE decisions and held
@@ -100,6 +123,10 @@ pub struct Covered<S: SnapshotSource> {
     /// and every operation clones that index, so the key rides along
     /// without anyone passing it again. `None` believes no MERGE.
     host: Option<VerifyingKey>,
+    /// The typed key handle whose keyed ATTACH records this store's fold
+    /// believes after verifying them, constant for the store's life and
+    /// carried the same way as `host`. `None` believes no keyed ATTACH.
+    keyed_host: Option<Inline<Handle<SigningPublicKey>>>,
     /// The last snapshot handed out and the memo it settles into, so the
     /// next snapshot starts from what readers have already decided and pays
     /// only for what arrived since, and only for lineages someone reads.
@@ -119,6 +146,22 @@ struct Memo {
     index: CoverageIndex,
     settled: BTreeSet<CollectionHandle>,
     keyed_settled: PATCH<32, IdentitySchema>,
+    /// Fingerprints of keyed records whose signatures this memo's lineage
+    /// verified: keyed ATTACH records, and keyed COMMIT records whose key is
+    /// ML-DSA-44. A record names its key and signature blobs by content
+    /// hash, and its fingerprint is the hash of all its bytes, so one
+    /// fingerprint fixes the transcript, the key and the signature, and a
+    /// check that passed once passes for every later snapshot that can still
+    /// read them. Only losing a blob could change the answer, and on loss,
+    /// or a delta the store cannot state exactly, [`Covered`] empties this
+    /// set and every record is verified again, as before.
+    ///
+    /// Only passed checks enter. A missing or unreadable key or signature is
+    /// waited on instead, and an invalid signature is checked again whenever
+    /// its collection is redecided. Memory only: it is never written to a
+    /// store, never shared between openers or hosts, and starts empty with
+    /// every [`Covered`].
+    verified_keyed: PATCH<32, IdentitySchema>,
 }
 
 impl<S: SnapshotSource> Covered<S> {
@@ -133,9 +176,26 @@ impl<S: SnapshotSource> Covered<S> {
     /// key's. Maintenance with a signing key needs `host` to be that key's
     /// verifying key.
     pub fn with_host(inner: S, host: Option<VerifyingKey>) -> Self {
+        Self::with_identities(inner, host, None)
+    }
+
+    /// A store whose fold believes the keyed ATTACH records `keyed_host`
+    /// signed, each verified before it is first believed, and no other
+    /// key's. It believes no MERGE and no legacy ATTACH.
+    pub fn with_keyed_host(inner: S, keyed_host: Inline<Handle<SigningPublicKey>>) -> Self {
+        Self::with_identities(inner, None, Some(keyed_host))
+    }
+
+    /// The one constructor: the public ones each name a single host.
+    fn with_identities(
+        inner: S,
+        host: Option<VerifyingKey>,
+        keyed_host: Option<Inline<Handle<SigningPublicKey>>>,
+    ) -> Self {
         Self {
             inner,
             host,
+            keyed_host,
             last: None,
             held: std::sync::Arc::default(),
             locators: std::sync::Arc::default(),
@@ -145,6 +205,34 @@ impl<S: SnapshotSource> Covered<S> {
     /// The key whose MERGEs this store's fold believes, if any.
     pub fn host(&self) -> Option<VerifyingKey> {
         self.host
+    }
+
+    /// The typed key handle whose keyed ATTACH records this store's fold
+    /// believes, if any.
+    ///
+    /// A store believes one host's records: an Ed25519 host's MERGEs and
+    /// ATTACHes, or a typed key's keyed ATTACHes. No public constructor names
+    /// both at once:
+    ///
+    /// ```compile_fail
+    /// use triblespace_core::collection::covered::Covered;
+    /// use triblespace_core::repo::pile::PileFile;
+    /// fn both(file: PileFile) -> Covered<PileFile> {
+    ///     Covered::with_hosts(file, None, None)
+    /// }
+    /// ```
+    ///
+    /// The Ed25519 form stays as it was:
+    ///
+    /// ```
+    /// use triblespace_core::collection::covered::Covered;
+    /// use triblespace_core::repo::pile::PileFile;
+    /// fn legacy(file: PileFile) -> Covered<PileFile> {
+    ///     Covered::with_host(file, None)
+    /// }
+    /// ```
+    pub fn keyed_host(&self) -> Option<Inline<Handle<SigningPublicKey>>> {
+        self.keyed_host
     }
 
     pub fn into_inner(self) -> S {
@@ -174,6 +262,7 @@ where
         Self {
             inner: self.inner.clone(),
             host: self.host,
+            keyed_host: self.keyed_host,
             last: self.last.clone(),
             // A clone diverges from here on, keeping what was learned.
             held: std::sync::Arc::new((*self.held).clone()),
@@ -193,6 +282,7 @@ impl<S: SnapshotSource + std::fmt::Debug> std::fmt::Debug for Covered<S> {
         f.debug_struct("Covered")
             .field("inner", &self.inner)
             .field("host", &self.host)
+            .field("keyed_host", &self.keyed_host)
             .field("last", &self.last.is_some())
             .finish()
     }
@@ -228,7 +318,10 @@ where
     fn carry_forward(&mut self, now: &S::Snapshot) -> std::sync::Arc<std::sync::Mutex<Memo>> {
         let Some((fed, last)) = &self.last else {
             return std::sync::Arc::new(std::sync::Mutex::new(Memo {
-                index: CoverageIndex::with_host(self.host.map(|host| Inline::new(host.to_bytes()))),
+                index: CoverageIndex::with_hosts(
+                    self.host.map(|host| Inline::new(host.to_bytes())),
+                    self.keyed_host,
+                ),
                 ..Memo::default()
             }));
         };
@@ -243,10 +336,14 @@ where
             return std::sync::Arc::clone(last);
         }
         let mut memo = last.lock().expect("coverage memo is not poisoned").clone();
-        if !memo.keyed_settled.is_empty() {
-            for collection in now.keyed_replay_collections(Some(fed)) {
-                memo.keyed_settled.remove(&collection.raw);
-            }
+        // Not only the bits: a conservative carry clears both and keeps the
+        // decisions of resources `now` still holds, which a later change of
+        // origin must still decide again.
+        if !memo.keyed_settled.is_empty()
+            || !memo.verified_keyed.is_empty()
+            || memo.index.holds_keyed()
+        {
+            Self::unsettle_keyed(&mut memo, fed, now);
         }
         // A blob matters only as the descriptor some parked record is waiting
         // on; when nothing waits, the blob walk is skipped entirely.
@@ -272,6 +369,94 @@ where
             memo.index.wake_proofs();
         }
         std::sync::Arc::new(std::sync::Mutex::new(memo))
+    }
+
+    /// Un-settle the keyed resources whose decisions `now` may change.
+    ///
+    /// Exact when the store states its keyed record delta and lost no blob
+    /// `fed` held: a resource is redecided when its keyed records changed,
+    /// or when a blob one of its decisions waits on changed in `now` --
+    /// arrived, or gained another occurrence that may read where an earlier
+    /// one did not. A resident blob that stays resident cannot change a
+    /// decision: every read the decision made of it reads the same bytes.
+    ///
+    /// Otherwise conservative: every keyed resource the memo had settled is
+    /// redecided, and every signature is verified again. A store that cannot
+    /// state the delta cannot say which resources kept their records either:
+    /// across a change of record origin, a resource `fed` held may have no
+    /// keyed records in `now` at all, so no listing of `now` names it and no
+    /// read, scoped or eager, would decide it again. Every resource the
+    /// index holds a keyed decision for, settled or not, that `now` has no
+    /// keyed records for is decided here as empty: if the memo had accepted
+    /// a claim or believed an attachment for it, that loss is the one
+    /// [`CoveredSnapshot::forget`] exists for, and the memo starts over.
+    fn unsettle_keyed(memo: &mut Memo, fed: &S::Snapshot, now: &S::Snapshot) {
+        let changes = now.changes_since(fed);
+        let blobs_changed = changes.contains(StoreChanges::BLOBS);
+        // A blob `fed` listed and `now` lacks, or a difference that could not
+        // be read, is a loss: a decision may rest on it.
+        let lost = || {
+            fed.blobs_diff(now).any(|info| match info {
+                Ok(info) => !now.contains_blob(info.handle).unwrap_or(false),
+                Err(_) => true,
+            })
+        };
+        match now.keyed_record_collections(fed) {
+            Some(changed) if !(blobs_changed && lost()) => {
+                for collection in changed {
+                    memo.keyed_settled.remove(&collection.raw);
+                }
+                if !blobs_changed {
+                    return;
+                }
+                let awaited: Vec<(CollectionHandle, _)> =
+                    memo.index.awaited_keyed_evidence().collect();
+                for (collection, blob) in awaited {
+                    if memo.keyed_settled.get(&collection.raw).is_none() {
+                        continue;
+                    }
+                    let mut dependencies = StoreDependencies::default();
+                    dependencies.blobs.insert(blob);
+                    if now
+                        .changes_for(fed, &dependencies)
+                        .contains(StoreChanges::BLOBS)
+                    {
+                        memo.keyed_settled.remove(&collection.raw);
+                    }
+                }
+            }
+            _ => {
+                memo.verified_keyed = PATCH::new();
+                memo.keyed_settled = PATCH::new();
+                // Not the settled set: an exact delta un-settles a resource
+                // and leaves its decisions in the index for a later read, so
+                // the index's own keyed tables are what the memo carries.
+                let carried = memo.index.keyed_resources();
+                if carried.is_empty() {
+                    return;
+                }
+                // Scratch for this observation: the resources `now` has keyed
+                // records for, which a later read decides again.
+                let current: BTreeSet<CollectionHandle> =
+                    now.keyed_replay_collections(None).into_iter().collect();
+                for collection in carried.difference(&current) {
+                    if memo
+                        .index
+                        .accepted_keyed_commits_in(*collection)
+                        .next()
+                        .is_some()
+                        || !memo
+                            .index
+                            .accepted_keyed_attaches_in(*collection)
+                            .is_empty()
+                    {
+                        CoveredSnapshot::<S::Snapshot>::forget(memo);
+                        return;
+                    }
+                    memo.index.clear_keyed_in(*collection);
+                }
+            }
+        }
     }
 }
 
@@ -397,6 +582,22 @@ impl<S: SnapshotSource + crate::repo::KeyedCommitStore> crate::repo::KeyedCommit
     }
 }
 
+impl<S: SnapshotSource + crate::repo::KeyedAttachStore> crate::repo::KeyedAttachStore
+    for Covered<S>
+{
+    type KeyedAttachError = S::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        attached: CollectionHandle,
+        node: super::CollectionData,
+        attachment: super::CollectionData,
+    ) -> Result<KeyedAttach, Self::KeyedAttachError> {
+        self.inner.attach_keyed(signer, attached, node, attachment)
+    }
+}
+
 impl<S: SnapshotSource + WantStore> WantStore for Covered<S> {
     type WantError = S::WantError;
 
@@ -506,6 +707,7 @@ impl Covered<crate::repo::pile::PileFile> {
         let Self {
             inner,
             host: _,
+            keyed_host: _,
             last,
             held,
             locators,
@@ -607,24 +809,80 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
             evidence.push((collection, self.inner.keyed_replay_evidence(collection)?));
         }
         let mut lost = false;
-        for (collection, (commits, proofs)) in evidence {
+        for (collection, (commits, proofs, attaches)) in evidence {
             let accepted: Vec<super::KeyedCommit> = memo
                 .index
                 .accepted_keyed_commits_in(collection)
                 .copied()
                 .collect();
+            let attached = memo.index.accepted_keyed_attaches_in(collection);
             memo.index.clear_keyed_in(collection);
+            // Only the keyed host's own records are verified at all. Each is
+            // verified against this snapshot's blobs before it is believed:
+            // a missing key or signature blob leaves its node residual until
+            // the blob arrives and the collection is settled again, and an
+            // invalid signature is never believed.
+            //
+            // A record this lineage already verified is believed without
+            // checking again; see `Memo::verified_keyed`.
+            for attach in &attaches {
+                if !memo.index.trusts_keyed_attach(attach) {
+                    continue;
+                }
+                let fingerprint = attach.fingerprint().raw();
+                if memo.verified_keyed.get(&fingerprint).is_none() {
+                    use super::KeyedCommitVerificationError as Unverified;
+                    match attach.verify(&self.inner) {
+                        Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
+                        Err(Unverified::KeyUnavailable) => {
+                            memo.index
+                                .await_keyed_attach(collection, attach.public_key().raw);
+                            continue;
+                        }
+                        Err(Unverified::SignatureUnavailable) => {
+                            memo.index
+                                .await_keyed_attach(collection, attach.signature().raw);
+                            continue;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                memo.index.believe_keyed_attach(attach);
+            }
+            lost |= memo.index.lost_keyed_attach(collection, &attached);
             if commits.is_empty() {
                 lost |= !accepted.is_empty();
+                // A collection with keyed ATTACH records stays settled until
+                // its keyed evidence changes, so a repeated read verifies
+                // nothing again. One without any keyed record is read afresh,
+                // as before.
+                if !attaches.is_empty() {
+                    memo.keyed_settled.insert(&Entry::new(&collection.raw));
+                }
                 continue;
             }
             let source = writers.source(collection);
             for commit in commits {
-                use super::successor::{decide_write, AdmissionDependency};
+                use super::successor::{decide_signed_write, write_signature, AdmissionDependency};
                 use crate::capability::QuorumOutcome;
                 let decision = match source {
+                    // The signature is checked once per lineage; authority
+                    // is decided again every time, against current proofs.
                     SourceResolution::Root => {
-                        decide_write(&self.inner, collection, &commit, &proofs)
+                        let fingerprint = commit.fingerprint().raw();
+                        let signed = if memo.verified_keyed.get(&fingerprint).is_some() {
+                            Ok(())
+                        } else {
+                            write_signature(&self.inner, &commit).map(|()| {
+                                memo.verified_keyed.insert(&Entry::new(&fingerprint));
+                            })
+                        };
+                        match signed {
+                            Ok(()) => {
+                                decide_signed_write(&self.inner, collection, &commit, &proofs)
+                            }
+                            Err(decision) => decision,
+                        }
                     }
                     SourceResolution::Missing(handle) => {
                         QuorumOutcome::Undefined(vec![AdmissionDependency::Descriptor(handle)])
@@ -645,7 +903,7 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// snapshots keep their own memos and results.
     fn forget(memo: &mut Memo) {
         *memo = Memo {
-            index: CoverageIndex::with_host(memo.index.host()),
+            index: CoverageIndex::with_hosts(memo.index.host(), memo.index.keyed_host()),
             ..Memo::default()
         };
     }
@@ -775,6 +1033,10 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
     fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
         self.inner
             .keyed_replay_collections(before.map(|before| &before.inner))
+    }
+
+    fn keyed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+        self.inner.keyed_record_collections(&before.inner)
     }
 
     fn keyed_replay_evidence(

@@ -2017,6 +2017,55 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         }
     }
 
+    /// [`Self::ensure_attached`] for a store opened as a typed key: every
+    /// missing attachment of the parent's current frontier gets a keyed
+    /// ATTACH signed by `signer`, with its key and signature blobs. The
+    /// store must believe that key's keyed ATTACHes
+    /// ([`CollectionRealizationError::KeyedHostMismatch`] otherwise). That
+    /// check comes first: a refused pass has fetched, mapped and written
+    /// nothing, also when there would have been nothing to attach. No MERGE
+    /// is published and the parent is not carried: a keyed carry is not part
+    /// of this operation.
+    fn ensure_attached_keyed<'a, T>(
+        &'a mut self,
+        attached: Collection<T>,
+        signer: &'a crate::signing::Signer,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        T: CollectionAttachment,
+        Self: Store + AsyncBlobStoreAcquire + crate::repo::KeyedAttachStore + Send,
+        Handle<T>: InlineEncoding,
+    {
+        self.ensure_attached_keyed_with::<CanonicalAttachment<T>>(attached, signer)
+    }
+
+    /// [`Self::ensure_attached_keyed`] through one explicit mapping.
+    fn ensure_attached_keyed_with<'a, M>(
+        &'a mut self,
+        attached: Collection<M::Target>,
+        signer: &'a crate::signing::Signer,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        M: AttachMapping,
+        Self: Store + AsyncBlobStoreAcquire + crate::repo::KeyedAttachStore + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
+            super::maintenance::refuse_unbelieved_keyed_signer(self, signer)?;
+            super::exact_derived::acquire_attached_lineage(self, attached).await?;
+            super::exact_derived::attach_keyed_acquiring_with::<Self, M>(
+                self,
+                attached,
+                signer,
+                super::AttachmentLimit::Full,
+            )
+            .await?;
+            self.snapshot().map_err(|error| {
+                CollectionRealizationError::storage("freeze post-attach snapshot", error)
+            })
+        }
+    }
+
     /// The existing durable attachment operation with an explicit work limit.
     /// No new merge is published. Oversized merged inputs descend to finer
     /// nodes; the first successful leaf may exceed a source-byte limit, so a

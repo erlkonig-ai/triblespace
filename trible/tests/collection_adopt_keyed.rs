@@ -1,0 +1,521 @@
+//! Keyed adoption through the command line (W11 of the key design).
+//!
+//! A legacy source is carried into a keyed successor with a typed key file.
+//! The first carry is interrupted after a proper subset; the pile is closed and
+//! reopened, the ordinary `adopt --apply` resumes, and a second apply must sign
+//! nothing. ML-DSA-44 is hedged, so a resume that re-signs a pair leaves a
+//! second record of it, and one that decides by `missing` skips a pair another
+//! signer already holds. Each fixture is a scratch pile in a temporary
+//! directory with throwaway keys; the subprocess has the colony's ambient
+//! environment stripped.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use ed25519_dalek::SigningKey;
+use tempfile::TempDir;
+use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::blob::{Blob, IntoBlob};
+use triblespace_core::capability::capability_action;
+use triblespace_core::capability::policy::AdmissionPolicy;
+use triblespace_core::collection::migration::{carry_keyed, CommitPair, KeyedSigner};
+use triblespace_core::collection::successor::quorum_binding;
+use triblespace_core::collection::{
+    descriptor, private_policy, write_capability, CollectionHandle, CollectionStoreExt,
+    KeyedCommit, ACTION_WRITE,
+};
+use triblespace_core::id::Id;
+use triblespace_core::inline::Inline;
+use triblespace_core::macros::entity;
+use triblespace_core::metadata;
+use triblespace_core::repo::pile::Pile;
+use triblespace_core::repo::{BlobStorePut, SnapshotSource};
+use triblespace_core::signing::{
+    SigningPublicKey, SigningSignature, SCHEME_ED25519, SCHEME_ML_DSA_44,
+};
+use triblespace_core::trible::Fragment;
+
+fn trible() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trible"));
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name == "PILE" || name == "PERSONA" || name.starts_with("TRIBLESPACE_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn row(tag: u8) -> Fragment {
+    entity! { metadata::tag: Id::new([tag; 16]).unwrap() }
+}
+
+fn row_with_metadata(tag: u8, meta: u8) -> Fragment {
+    let mut fragment = row(tag);
+    let extra = entity! { metadata::tag: Id::new([meta; 16]).unwrap() };
+    *fragment.metafacts_mut() += extra.facts().clone();
+    fragment
+}
+
+fn pair_of(fragment: &Fragment) -> CommitPair {
+    let data: Blob<SimpleArchive> = fragment.facts().clone().to_blob();
+    let metadata: Blob<SimpleArchive> = fragment.metafacts().clone().to_blob();
+    (Inline::new(data.get_handle().raw), metadata.get_handle())
+}
+
+fn handle_text(handle: CollectionHandle) -> String {
+    format!("blake3:{}", hex::encode(handle.raw))
+}
+
+/// The value printed after a report row's label.
+fn figure(output: &str, label: &str) -> String {
+    let line = output
+        .lines()
+        .find(|line| line.trim_start().starts_with(label))
+        .unwrap_or_else(|| panic!("no {label:?} row in:\n{output}"));
+    line.split_once(':').unwrap().1.trim().to_owned()
+}
+
+/// How the keyed successor admits the adopter.
+#[derive(Clone, Copy, PartialEq)]
+enum Successor {
+    /// The adopter is one of two WRITE roots at threshold 1.
+    Root,
+    /// Only the other signer is a root, and it grants nobody.
+    NotRoot,
+    /// Only the other signer is a root, and it grants the adopter WRITE
+    /// through a keyed proof.
+    Granted,
+    /// The only binding is OPEN WRITE: it admits an authenticated peer, and
+    /// no keyed claim.
+    OpenOnly,
+}
+
+/// A legacy "wiki" with six admitted pairs (E1 and E2 share their data), and
+/// its keyed successor, whose admission of the adopter `Successor` chooses.
+/// Another signer already adopted pair A. The adopter's key is a typed file.
+struct Fixture {
+    _dir: TempDir,
+    path: PathBuf,
+    adopter_key: PathBuf,
+    source: CollectionHandle,
+    target: CollectionHandle,
+    adopter: KeyedSigner,
+    other: KeyedSigner,
+    pairs: Vec<CommitPair>,
+}
+
+impl Fixture {
+    fn new(adopter_is_root: bool) -> Self {
+        Self::with(
+            if adopter_is_root {
+                Successor::Root
+            } else {
+                Successor::NotRoot
+            },
+            true,
+        )
+    }
+
+    /// `adopter_key_resident` puts the adopter's key blob before adoption,
+    /// as C6.1 does; without it admission cannot read the key, unless the
+    /// adopter is a root, whose key blob the binding carries.
+    fn with(successor: Successor, adopter_key_resident: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyed-adopt.pile");
+        std::fs::File::create(&path).unwrap();
+        let adopter_key = dir.path().join("adopter.key");
+        let adopter =
+            triblespace_core::signing_key_file::init_typed(&adopter_key, SCHEME_ML_DSA_44).unwrap();
+        let legacy = SigningKey::from_bytes(&[9; 32]);
+        // The other signer's key is a typed file, so the Granted case can
+        // issue its grant through the command line.
+        let other_key = dir.path().join("other.key");
+        let other =
+            triblespace_core::signing_key_file::init_typed(&other_key, SCHEME_ML_DSA_44).unwrap();
+
+        let rows = [
+            row(0xA0),
+            row(0xB0),
+            row(0xC0),
+            row(0xD0),
+            row_with_metadata(0xE0, 0xE1),
+            row_with_metadata(0xE0, 0xE2),
+        ];
+        let pairs: Vec<CommitPair> = rows.iter().map(pair_of).collect();
+
+        let mut pile = Pile::open(&path).unwrap();
+        let source = pile
+            .collection("wiki", private_policy(legacy.verifying_key()))
+            .unwrap();
+        for fragment in rows {
+            pile.commit(source, &legacy, fragment).unwrap();
+        }
+        let mut roots = vec![other.public_key()];
+        if successor == Successor::Root {
+            roots.push(adopter.public_key());
+        }
+        let binding = if successor == Successor::OpenOnly {
+            let mut open = AdmissionPolicy::Open.binding(write_capability());
+            open.put::<SimpleArchive, _>(
+                entity! { capability_action: ACTION_WRITE }.facts().clone(),
+            );
+            open
+        } else {
+            quorum_binding(entity! { capability_action: ACTION_WRITE }, roots, 1).unwrap()
+        };
+        let target = pile
+            .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+                "wiki", binding,
+            ))
+            .unwrap();
+        // C6.1 puts the new key blobs before adoption.
+        if adopter_key_resident {
+            pile.put::<SigningPublicKey, _>(adopter.public_key())
+                .unwrap();
+        }
+        pile.put::<SigningPublicKey, _>(other.public_key()).unwrap();
+        carry_keyed(
+            &mut pile,
+            target.handle(),
+            &other,
+            &BTreeSet::from([pairs[0]]),
+        )
+        .unwrap();
+        pile.close().unwrap();
+        if successor == Successor::Granted {
+            // The root issues the adopter's WRITE grant with the ordinary
+            // command, on the closed pile; adoption reopens it.
+            let output = trible()
+                .args(["pile", "collection", "grant-write"])
+                .arg(&path)
+                .arg(handle_text(target.handle()))
+                .arg(hex::encode(adopter.public_key().get_handle().raw))
+                .arg("--key")
+                .arg(&other_key)
+                .output()
+                .unwrap();
+            let output_text = text(&output);
+            assert!(output.status.success(), "{output_text}");
+            assert!(output_text.contains("(stored)"), "{output_text}");
+            assert!(
+                output_text.contains("recipient admitted for WRITE: yes"),
+                "{output_text}"
+            );
+        }
+
+        Self {
+            _dir: dir,
+            path,
+            adopter_key,
+            source: source.handle(),
+            target: target.handle(),
+            adopter: adopter.public_key().get_handle(),
+            other: other.public_key().get_handle(),
+            pairs,
+        }
+    }
+
+    /// The interrupted run: the adopter carried `pairs` and stopped.
+    fn interrupted(&self, pairs: &[CommitPair]) {
+        let signer = triblespace_core::signing_key_file::load_typed(&self.adopter_key).unwrap();
+        let mut pile = Pile::open(&self.path).unwrap();
+        carry_keyed(
+            &mut pile,
+            self.target,
+            &signer,
+            &pairs.iter().copied().collect(),
+        )
+        .unwrap();
+        pile.close().unwrap();
+    }
+
+    fn adopt(&self, extra: &[&str]) -> Output {
+        let mut command = trible();
+        command
+            .args(["pile", "collection", "adopt"])
+            .arg(&self.path)
+            .args(["--into", &handle_text(self.target)])
+            .args(["--from", &handle_text(self.source)])
+            .arg("--key")
+            .arg(&self.adopter_key)
+            .args(extra);
+        command.output().unwrap()
+    }
+
+    fn adopted(&self) -> Output {
+        trible()
+            .args(["pile", "collection", "adopted"])
+            .arg(&self.path)
+            .arg(handle_text(self.target))
+            .args(["--from", &handle_text(self.source)])
+            .output()
+            .unwrap()
+    }
+
+    /// Verified keyed claims in the target, per `(pair, signer)`.
+    fn claims(&self) -> BTreeMap<(CommitPair, KeyedSigner), usize> {
+        let mut pile = Pile::open(&self.path).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let mut claims = BTreeMap::new();
+        for commit in snapshot.keyed_commits(self.target).unwrap() {
+            if commit.verify(&snapshot).is_ok() {
+                *claims
+                    .entry(((commit.data(), commit.metadata()), commit.public_key()))
+                    .or_default() += 1;
+            }
+        }
+        drop(snapshot);
+        pile.close().unwrap();
+        claims
+    }
+}
+
+impl Fixture {
+    /// Keyed claims per `(pair, key handle)`, whether or not they verify: a
+    /// claim whose signature has not arrived is still a claim.
+    fn raw_claims(&self) -> BTreeMap<(CommitPair, KeyedSigner), usize> {
+        let mut pile = Pile::open(&self.path).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let mut claims = BTreeMap::new();
+        for commit in snapshot.keyed_commits(self.target).unwrap() {
+            *claims
+                .entry(((commit.data(), commit.metadata()), commit.public_key()))
+                .or_default() += 1;
+        }
+        drop(snapshot);
+        pile.close().unwrap();
+        claims
+    }
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+/// W11 through the ordinary CLI: one valid keyed claim per admitted source
+/// pair under the adopter, and zero new claims on the last apply.
+#[test]
+fn a_resumed_keyed_adopt_signs_each_pair_once_and_a_second_apply_nothing() {
+    let fixture = Fixture::new(true);
+    let p = &fixture.pairs;
+    // B and E1: a proper subset, and one of two pairs sharing their data.
+    fixture.interrupted(&[p[1], p[4]]);
+
+    // The dry run prices the resume and writes nothing.
+    let before = file_len(&fixture.path);
+    let dry = fixture.adopt(&[]);
+    let dry_text = text(&dry);
+    assert!(dry.status.success(), "{dry_text}");
+    assert!(dry_text.contains("(keyed)"), "{dry_text}");
+    assert!(
+        dry_text.contains("admitted as a writer on the target: yes"),
+        "{dry_text}"
+    );
+    assert_eq!(
+        figure(&dry_text, "content the target does not yet hold"),
+        "3"
+    );
+    assert_eq!(
+        figure(&dry_text, "records this key would append (NET NEW)"),
+        "4",
+        "A (held by another signer), C, D and E2: {dry_text}"
+    );
+    assert!(dry_text.contains("dry run: nothing appended"), "{dry_text}");
+    assert_eq!(file_len(&fixture.path), before);
+
+    let resumed = fixture.adopt(&["--apply"]);
+    let resumed_text = text(&resumed);
+    assert!(resumed.status.success(), "{resumed_text}");
+    // The identity check first: per content pair under the adopter's handle,
+    // so a re-signed pair (two) and a skipped one (none) each name themselves.
+    let settled = fixture.claims();
+    for (name, pair) in ["A", "B", "C", "D", "E1", "E2"].iter().zip(p) {
+        assert_eq!(
+            settled.get(&(*pair, fixture.adopter)).copied(),
+            Some(1),
+            "exactly one adopter claim for pair {name}: {settled:?}"
+        );
+    }
+    assert_eq!(settled.get(&(p[0], fixture.other)).copied(), Some(1));
+    assert_eq!(settled.len(), 7);
+    assert!(
+        resumed_text.contains("appended 4 record(s)"),
+        "{resumed_text}"
+    );
+
+    let again = fixture.adopt(&["--apply"]);
+    let again_text = text(&again);
+    assert!(again.status.success(), "{again_text}");
+    assert_eq!(
+        figure(&again_text, "records this key would append (NET NEW)"),
+        "0"
+    );
+    assert!(again_text.contains("appended 0 record(s)"), "{again_text}");
+    assert_eq!(fixture.claims(), settled, "the last apply signed nothing");
+
+    let adopted = fixture.adopted();
+    let adopted_text = text(&adopted);
+    assert!(adopted.status.success(), "{adopted_text}");
+    assert!(adopted_text.contains("complete: all 6"), "{adopted_text}");
+}
+
+/// The pre-append authority check: an adopter the successor does not admit
+/// for WRITE is refused before any claim is signed.
+#[test]
+fn a_keyed_adopter_without_write_is_refused_before_signing() {
+    let fixture = Fixture::new(false);
+    let before = fixture.claims();
+    let output = fixture.adopt(&["--apply"]);
+    let output_text = text(&output);
+    assert!(!output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("admitted as a writer on the target: NO"),
+        "{output_text}"
+    );
+    assert!(
+        output_text.contains("not an admitted writer"),
+        "{output_text}"
+    );
+    assert_eq!(fixture.claims(), before, "nothing signed");
+}
+
+/// Fix 1: an OPEN WRITE binding admits an authenticated peer, never a keyed
+/// claim. An adopter that passed on it would sign claims ordinary readers
+/// reject, so it is refused before any claim is signed.
+#[test]
+fn an_open_only_successor_refuses_the_keyed_adopter_before_signing() {
+    let fixture = Fixture::with(Successor::OpenOnly, true);
+    let before = fixture.raw_claims();
+    let output = fixture.adopt(&["--apply"]);
+    let output_text = text(&output);
+    assert!(!output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("admitted as a writer on the target: NO"),
+        "{output_text}"
+    );
+    assert_eq!(fixture.raw_claims(), before, "nothing signed");
+}
+
+/// Fix 1, the other side: a writer granted WRITE by a root through a keyed
+/// proof is admitted and adopts.
+#[test]
+fn a_granted_keyed_adopter_is_admitted_and_adopts() {
+    let fixture = Fixture::with(Successor::Granted, true);
+    let output = fixture.adopt(&["--apply"]);
+    let output_text = text(&output);
+    assert!(output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("admitted as a writer on the target: yes"),
+        "{output_text}"
+    );
+    let settled = fixture.claims();
+    for pair in &fixture.pairs {
+        assert_eq!(settled.get(&(*pair, fixture.adopter)).copied(), Some(1));
+    }
+}
+
+/// Fix 2 through the CLI: the adopter's own claim for B is in the target and
+/// its signature has not arrived. The apply signs the rest, not B, names B as
+/// undecided and does not call the migration complete. Once the signature
+/// arrives, a second apply signs nothing and completes.
+#[test]
+fn an_own_claim_awaiting_its_signature_is_not_signed_again_by_the_cli() {
+    let fixture = Fixture::new(true);
+    let p = &fixture.pairs;
+    let signer = triblespace_core::signing_key_file::load_typed(&fixture.adopter_key).unwrap();
+    let (own, _, signature) = KeyedCommit::sign(&signer, fixture.target, p[1].0, p[1].1).unwrap();
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    pile.insert_keyed_commit(&own).unwrap();
+    pile.close().unwrap();
+
+    let first = fixture.adopt(&["--apply"]);
+    let first_text = text(&first);
+    assert_eq!(
+        fixture.raw_claims().get(&(p[1], fixture.adopter)).copied(),
+        Some(1),
+        "B is not signed a second time: {first_text}"
+    );
+    assert!(!first.status.success(), "{first_text}");
+    assert!(first_text.contains("appended 5 record(s)"), "{first_text}");
+    assert!(first_text.contains("undecided"), "{first_text}");
+
+    let mut pile = Pile::open(&fixture.path).unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    pile.close().unwrap();
+    let second = fixture.adopt(&["--apply"]);
+    let second_text = text(&second);
+    assert!(second.status.success(), "{second_text}");
+    assert!(
+        second_text.contains("appended 0 record(s)"),
+        "{second_text}"
+    );
+    let settled = fixture.claims();
+    for pair in p {
+        assert_eq!(settled.get(&(*pair, fixture.adopter)).copied(), Some(1));
+    }
+}
+
+/// The flag overrides a decided refusal only. Admission that cannot be decided
+/// (here an adopter whose key blob is not resident; a root's key blob travels
+/// with the binding) stops even with it.
+#[test]
+fn the_flag_does_not_override_an_unknown_admission() {
+    let fixture = Fixture::with(Successor::NotRoot, false);
+    let before = fixture.raw_claims();
+    let output = fixture.adopt(&["--apply", "--allow-inadmissible-signer"]);
+    let output_text = text(&output);
+    assert!(
+        output_text.contains("admitted as a writer on the target: unknown"),
+        "{output_text}"
+    );
+    assert!(!output.status.success(), "{output_text}");
+    assert_eq!(fixture.raw_claims(), before, "nothing signed");
+}
+
+/// A decided refusal may be overridden for staging, and the receipt says
+/// plainly that the claims are signed outside current admission.
+#[test]
+fn the_flag_overrides_a_decided_refusal_and_says_so() {
+    let fixture = Fixture::new(false);
+    let output = fixture.adopt(&["--apply", "--allow-inadmissible-signer"]);
+    let output_text = text(&output);
+    assert!(output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("signing resident claims outside current admission"),
+        "{output_text}"
+    );
+}
+
+/// Keyed admission accepts ML-DSA-44 only, so a typed Ed25519 key is refused
+/// before anything else, and no grant is promised to change that.
+#[test]
+fn a_typed_ed25519_key_is_refused_up_front() {
+    let fixture = Fixture::new(true);
+    let ed25519_key = fixture.path.with_file_name("ed25519.key");
+    triblespace_core::signing_key_file::init_typed(&ed25519_key, SCHEME_ED25519).unwrap();
+    let before = fixture.raw_claims();
+    let output = trible()
+        .args(["pile", "collection", "adopt"])
+        .arg(&fixture.path)
+        .args(["--into", &handle_text(fixture.target)])
+        .args(["--from", &handle_text(fixture.source)])
+        .arg("--key")
+        .arg(&ed25519_key)
+        .arg("--apply")
+        .output()
+        .unwrap();
+    let output_text = text(&output);
+    assert!(!output.status.success(), "{output_text}");
+    assert!(output_text.contains("ML-DSA-44"), "{output_text}");
+    assert_eq!(fixture.raw_claims(), before, "nothing signed");
+}

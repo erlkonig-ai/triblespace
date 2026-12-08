@@ -11,14 +11,21 @@ use crate::capability::keyed::{
     KeyedCapabilityProof, KeyedProofError, KEYED_CAPABILITY_PROOF_MAGIC,
 };
 use crate::capability::CapabilityResource;
-use crate::collection::records::{KEYED_COMMIT_BYTES_LEN, KIND_COLLECTION_KEYED_COMMIT};
-use crate::collection::{Collection, CollectionHandle, KeyedCommit, PreparedCollectionCommit};
+use crate::collection::records::{
+    KEYED_ATTACH_BYTES_LEN, KEYED_COMMIT_BYTES_LEN, KIND_COLLECTION_KEYED_ATTACH,
+    KIND_COLLECTION_KEYED_COMMIT,
+};
+use crate::collection::{
+    Collection, CollectionData, CollectionHandle, KeyedAttach, KeyedCommit,
+    PreparedCollectionCommit,
+};
 use crate::inline::Inline;
 use crate::patch::{Entry, PATCH};
 use crate::repo::{BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource, StoreChanges};
 use crate::signing::{Signer, SigningFailed, SigningPublicKey, SigningSignature};
 use crate::trible::Fragment;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 crate::key_segmentation!(Segments, 65, [1, 32, 32]);
 crate::key_schema!(FrameSchema, Segments, 65, [0, 1, 2]);
@@ -31,6 +38,8 @@ pub(super) type KeyedFrameIndex = PATCH<65, FrameSchema, (usize, usize)>;
 pub(super) enum KeyedFrameKind {
     Commit,
     Proof,
+    /// A keyed ATTACH, indexed by its attached collection.
+    Attach,
 }
 
 impl KeyedFrameKind {
@@ -59,6 +68,7 @@ pub(super) fn index_keyed_frame(
     let kind = match kind {
         super::OpaqueKind::Described(KIND_COLLECTION_KEYED_COMMIT) => KeyedFrameKind::Commit,
         super::OpaqueKind::Described(KEYED_CAPABILITY_PROOF_MAGIC) => KeyedFrameKind::Proof,
+        super::OpaqueKind::Described(KIND_COLLECTION_KEYED_ATTACH) => KeyedFrameKind::Attach,
         _ => return,
     };
     let resource = frame[FRAME_BODY_OFFSET..FRAME_BODY_OFFSET + 32]
@@ -85,7 +95,7 @@ impl std::fmt::Display for SuccessorWriteError {
         match self {
             Self::Blob(error) => write!(f, "store keyed record dependency: {error}"),
             Self::Read(error) => write!(f, "read keyed proof dependencies: {error}"),
-            Self::Sign(error) => write!(f, "sign keyed COMMIT: {error}"),
+            Self::Sign(error) => write!(f, "sign keyed record: {error}"),
             Self::Proof(error) => write!(f, "verify keyed AUTH: {error}"),
             Self::Frame(error) => write!(f, "append keyed record: {error}"),
         }
@@ -120,9 +130,28 @@ impl PileFile {
         let (data, metadata) = PreparedCollectionCommit::from_fragment(fragment)
             .store_dependencies(self)
             .map_err(SuccessorWriteError::Blob)?;
-        let (commit, key, signature) =
-            KeyedCommit::sign(signer, collection.handle(), data, metadata)
-                .map_err(SuccessorWriteError::Sign)?;
+        self.commit_keyed_content(collection.handle(), signer, data, metadata)
+    }
+
+    /// Append a native keyed COMMIT asserting content already named by its
+    /// handles, as a carry re-signs it: nothing is decoded or minted, and the
+    /// data and metadata blobs need not be resident. The author key and
+    /// signature precede the record, as in [`Self::commit_keyed`], which signs
+    /// through this.
+    ///
+    /// ML-DSA-44 is hedged: signing the same content twice appends two
+    /// distinct records. A caller that may repeat itself decides what to sign
+    /// from what the signer already holds, as
+    /// [`crate::collection::migration::MigrationSurvey::net_new`] does.
+    pub fn commit_keyed_content(
+        &mut self,
+        collection: CollectionHandle,
+        signer: &Signer,
+        data: CollectionData,
+        metadata: Inline<crate::inline::encodings::hash::Handle<SimpleArchive>>,
+    ) -> Result<KeyedCommit, SuccessorWriteError> {
+        let (commit, key, signature) = KeyedCommit::sign(signer, collection, data, metadata)
+            .map_err(SuccessorWriteError::Sign)?;
         self.put::<SigningPublicKey, _>(key)
             .map_err(SuccessorWriteError::Blob)?;
         self.put::<SigningSignature, _>(signature)
@@ -150,6 +179,39 @@ impl PileFile {
     /// claim is a set no-op.
     pub fn insert_keyed_commit(&mut self, commit: &KeyedCommit) -> Result<(), SuccessorWriteError> {
         self.append_successor_body(&commit.to_bytes())
+    }
+
+    /// Sign and append a keyed ATTACH: `signer`'s statement that
+    /// `attachment` indexes `node` of `attached`'s parent. The key and
+    /// signature blobs precede the record. The attachment's own bytes are the
+    /// caller's to store first. ML-DSA-44 is hedged, so signing the same
+    /// statement twice appends two records; maintenance attaches only nodes
+    /// with no usable attachment.
+    pub fn attach_keyed(
+        &mut self,
+        signer: &Signer,
+        attached: CollectionHandle,
+        node: CollectionData,
+        attachment: CollectionData,
+    ) -> Result<KeyedAttach, SuccessorWriteError> {
+        let (record, key, signature) = KeyedAttach::sign(signer, attached, node, attachment)
+            .map_err(SuccessorWriteError::Sign)?;
+        // A host signs every ATTACH with one key: append its blob once.
+        if !self.blobs.has_prefix(&key.get_handle().raw) {
+            self.put::<SigningPublicKey, _>(key)
+                .map_err(SuccessorWriteError::Blob)?;
+        }
+        self.put::<SigningSignature, _>(signature)
+            .map_err(SuccessorWriteError::Blob)?;
+        self.append_successor_body(&record.to_bytes())?;
+        Ok(record)
+    }
+
+    /// Retain a keyed ATTACH exactly as received. Its signature is not
+    /// checked here; a reader opened as its host verifies it before believing
+    /// it. An exact repeated record is a set no-op.
+    pub fn insert_keyed_attach(&mut self, record: &KeyedAttach) -> Result<(), SuccessorWriteError> {
+        self.append_successor_body(&record.to_bytes())
     }
 
     fn append_successor_body(&mut self, body: &[u8]) -> Result<(), SuccessorWriteError> {
@@ -210,6 +272,18 @@ impl PileFileSnapshot {
         collections
     }
 
+    /// Every attached collection a keyed ATTACH frame names, in handle
+    /// order, whoever signed it. Naming is not trust: no frame is read and
+    /// nothing is verified.
+    pub(crate) fn keyed_attach_collections(&self) -> Vec<CollectionHandle> {
+        let mut collections = Vec::new();
+        self.keyed_frames
+            .infixes(&[KeyedFrameKind::Attach as u8], |resource: &[u8; 32]| {
+                collections.push(Inline::new(*resource));
+            });
+        collections
+    }
+
     /// Read distinct keyed COMMIT claims for this exact collection in
     /// fingerprint order. Membership still requires a positive WRITE decision.
     /// Replay indexes the frame locations by collection.
@@ -235,6 +309,34 @@ impl PileFileSnapshot {
             Ok(())
         })?;
         Ok(commits.into_values().collect())
+    }
+
+    /// Read distinct keyed ATTACH records for this exact attached collection
+    /// in fingerprint order. Holding one attaches nothing: a reader opened as
+    /// its host believes it after verifying it. Replay indexes the frame
+    /// locations by attached collection.
+    pub fn keyed_attaches(
+        &self,
+        attached: CollectionHandle,
+    ) -> Result<Vec<KeyedAttach>, ReadError> {
+        let mut records = BTreeMap::new(); // This read only, keyed by exact fingerprint.
+        self.visit_keyed_bodies(KeyedFrameKind::Attach, &attached.raw, |offset, body| {
+            let corrupt = || ReadError::CorruptPile {
+                valid_length: offset,
+            };
+            if !has_minimal_span(body, KEYED_ATTACH_BYTES_LEN) {
+                return Err(corrupt());
+            }
+            let (record, padding) = body.split_at(KEYED_ATTACH_BYTES_LEN);
+            if padding.iter().any(|byte| *byte != 0) {
+                return Err(corrupt());
+            }
+            let record = KeyedAttach::from_bytes_trusted(record.try_into().expect("fixed size"))
+                .map_err(|_| corrupt())?;
+            records.insert(record.fingerprint().raw(), record);
+            Ok(())
+        })?;
+        Ok(records.into_values().collect())
     }
 
     fn visit_keyed_bodies(
@@ -287,8 +389,20 @@ impl PileFileSnapshot {
         {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
+        // A keyed ATTACH is believed once its key and signature blobs read,
+        // so its resource watches blob arrivals as a claim's does.
+        let attach = KeyedFrameKind::Attach.prefix(&collection.raw);
+        if !self
+            .keyed_frames
+            .shares_prefix(&before.keyed_frames, &attach)
+        {
+            changes = changes.union(StoreChanges::COLLECTION_RECORDS);
+        }
         let proof = KeyedFrameKind::Proof.prefix(&collection.raw);
-        if self.keyed_frames.has_prefix(&commit) || self.keyed_frames.has_prefix(&proof) {
+        if self.keyed_frames.has_prefix(&commit)
+            || self.keyed_frames.has_prefix(&proof)
+            || self.keyed_frames.has_prefix(&attach)
+        {
             if !self.blobs.shares_root(&before.blobs) {
                 changes = changes.union(StoreChanges::BLOBS);
             }
@@ -304,6 +418,52 @@ impl PileFileSnapshot {
 }
 
 impl PileFileSnapshot {
+    /// Resources whose keyed COMMIT, proof or ATTACH frames differ from
+    /// `before`'s, blob residency aside. `None` across independent
+    /// observations, whose frame indexes share no structure to compare.
+    pub(super) fn keyed_record_collections(
+        &self,
+        before: &Self,
+    ) -> Option<Vec<CollectionHandle>> {
+        if !Arc::ptr_eq(&self.record_origin, &before.record_origin) {
+            return None;
+        }
+        let mut collections = Vec::new();
+        if self.keyed_frames.shares_root(&before.keyed_frames) {
+            return Some(collections);
+        }
+        // Scratch for this observation: a resource changed in either.
+        let mut resources = BTreeSet::new();
+        for frames in [&self.keyed_frames, &before.keyed_frames] {
+            for kind in [
+                KeyedFrameKind::Commit,
+                KeyedFrameKind::Proof,
+                KeyedFrameKind::Attach,
+            ] {
+                frames.infixes(&[kind as u8], |resource: &[u8; 32]| {
+                    resources.insert(*resource);
+                });
+            }
+        }
+        for resource in resources {
+            let changed = [
+                KeyedFrameKind::Commit,
+                KeyedFrameKind::Proof,
+                KeyedFrameKind::Attach,
+            ]
+            .into_iter()
+            .any(|kind| {
+                !self
+                    .keyed_frames
+                    .shares_prefix(&before.keyed_frames, &kind.prefix(&resource))
+            });
+            if changed {
+                collections.push(Inline::new(resource));
+            }
+        }
+        Some(collections)
+    }
+
     pub(super) fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
         let mut collections = Vec::new();
         if before.is_some_and(|before| {
@@ -314,7 +474,11 @@ impl PileFileSnapshot {
         }
         // Scratch for this observation: proofs may precede every COMMIT.
         let mut resources = BTreeSet::new();
-        for kind in [KeyedFrameKind::Commit, KeyedFrameKind::Proof] {
+        for kind in [
+            KeyedFrameKind::Commit,
+            KeyedFrameKind::Proof,
+            KeyedFrameKind::Attach,
+        ] {
             self.keyed_frames
                 .infixes(&[kind as u8], |resource: &[u8; 32]| {
                     resources.insert(*resource);
@@ -334,10 +498,11 @@ impl PileFileSnapshot {
     pub(super) fn keyed_replay_evidence(
         &self,
         collection: CollectionHandle,
-    ) -> Result<(Vec<KeyedCommit>, Vec<KeyedCapabilityProof>), ReadError> {
+    ) -> Result<crate::collection::covered::KeyedReplayEvidence, ReadError> {
         let commits = self.keyed_commits(collection)?;
         let proofs = self.keyed_proofs(collection.into())?;
-        Ok((commits, proofs))
+        let attaches = self.keyed_attaches(collection)?;
+        Ok((commits, proofs, attaches))
     }
 }
 
@@ -355,6 +520,20 @@ impl KeyedProofStore for PileFile {
         proof: &KeyedCapabilityProof,
     ) -> Result<(), Self::KeyedInsertError> {
         PileFile::insert_keyed_proof(self, proof)
+    }
+}
+
+impl crate::repo::KeyedAttachStore for PileFile {
+    type KeyedAttachError = SuccessorWriteError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &Signer,
+        attached: CollectionHandle,
+        node: CollectionData,
+        attachment: CollectionData,
+    ) -> Result<KeyedAttach, Self::KeyedAttachError> {
+        PileFile::attach_keyed(self, signer, attached, node, attachment)
     }
 }
 
@@ -385,5 +564,7 @@ impl KeyedProofRead for PileFileSnapshot {
     }
 }
 
+#[cfg(test)]
+mod attach_tests;
 #[cfg(test)]
 mod tests;

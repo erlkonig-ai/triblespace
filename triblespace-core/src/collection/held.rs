@@ -621,7 +621,9 @@ fn proof_seeds<T: HeldSource>(
         }
     }
     for &collection in collections {
-        let (commits, proofs) = snapshot.keyed_replay_evidence(collection).map_err(|_| ())?;
+        // A keyed ATTACH is a host's local index, like a legacy ATTACH: its
+        // records seed nothing.
+        let (commits, proofs, _) = snapshot.keyed_replay_evidence(collection).map_err(|_| ())?;
         // A claim's dependencies belong to raw inventory before admission,
         // just like legacy COMMITs. No blob is read while observing the store.
         for commit in commits {

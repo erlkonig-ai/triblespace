@@ -276,7 +276,10 @@ valid intermediate subjects, or returns `Open` when no finite list suffices.
 
 A successor collection can bind WRITE to an ML-DSA-44 quorum. Register its
 typed descriptor with `register_collection`, then use `Pile::commit_keyed`
-to append an author's claim. Store detached proof keys and signatures with
+to append an author's claim. No ordinary producer (no `trible` command or
+sync path) emits keyed records yet; a received claim is retained through
+`insert_keyed_commit` on the Pile, `MemoryRepo` and the Core and custody
+store wrappers. Store detached proof keys and signatures with
 ordinary blob writes before calling `Pile::insert_keyed_proof`. The Pile
 validates proof signatures before appending the AUTH frame. The descriptor
 supplies the policy and the definition it binds to WRITE.

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `Repairing` and its snapshots forward keyed COMMIT and AUTH inserts, keyed
+  reads and `RecordDelta`'s keyed replay methods, so `Covered<Repairing<_>>`
+  admits the keyed claims a plain `Covered<PileFile>` admits. Before, the
+  replay methods' empty defaults hid every keyed claim from coverage through
+  the custody store. The sync wire is unchanged: nothing here sends or
+  receives keyed records over the network.
+
 - Shallow hydration fetches a record's blobs only once the store's coverage
   believes that exact record. Before, every signature-valid COMMIT and DERIVE
   in a selected collection named its references, so a source could make a

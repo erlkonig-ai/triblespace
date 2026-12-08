@@ -221,10 +221,15 @@ impl<S: CapabilityProofStore> CapabilityProofStore for Repairing<S> {
     }
 }
 
-impl<S: triblespace_core::repo::KeyedProofStore> triblespace_core::repo::KeyedProofStore for Repairing<S> {
+impl<S: triblespace_core::repo::KeyedProofStore> triblespace_core::repo::KeyedProofStore
+    for Repairing<S>
+{
     type KeyedInsertError = S::KeyedInsertError;
 
-    fn insert_keyed_proof(&mut self, proof: &triblespace_core::capability::keyed::KeyedCapabilityProof) -> Result<(), Self::KeyedInsertError> {
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &triblespace_core::capability::keyed::KeyedCapabilityProof,
+    ) -> Result<(), Self::KeyedInsertError> {
         self.0.insert_keyed_proof(proof)
     }
 }
@@ -341,13 +346,15 @@ impl<T: RecordDelta> RecordDelta for RepairingSnapshot<T> {
         &self,
         before: Option<&Self>,
     ) -> Vec<triblespace_core::collection::CollectionHandle> {
-        self.0.keyed_replay_collections(before.map(|before| &before.0))
+        self.0
+            .keyed_replay_collections(before.map(|before| &before.0))
     }
 
     fn keyed_replay_evidence(
         &self,
         collection: triblespace_core::collection::CollectionHandle,
-    ) -> Result<triblespace_core::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
+    ) -> Result<triblespace_core::collection::covered::KeyedReplayEvidence, Self::RecordsError>
+    {
         self.0.keyed_replay_evidence(collection)
     }
 }
@@ -492,13 +499,18 @@ impl<T: CapabilityProofRead> CapabilityProofRead for RepairingSnapshot<T> {
     }
 }
 
-impl<T: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedProofRead for RepairingSnapshot<T> {
+impl<T: triblespace_core::repo::KeyedProofRead> triblespace_core::repo::KeyedProofRead
+    for RepairingSnapshot<T>
+{
     type KeyedProofsError = T::KeyedProofsError;
 
     fn keyed_proofs(
         &self,
         resource: triblespace_core::capability::CapabilityResource,
-    ) -> Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::KeyedProofsError> {
+    ) -> Result<
+        Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>,
+        Self::KeyedProofsError,
+    > {
         self.0.keyed_proofs(resource)
     }
 }

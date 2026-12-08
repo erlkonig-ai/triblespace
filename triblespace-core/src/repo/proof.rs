@@ -170,6 +170,37 @@ pub trait KeyedCommitStore {
     ) -> Result<(), Self::KeyedCommitInsertError>;
 }
 
+/// A store that signs and retains its host's keyed ATTACH records.
+///
+/// The key and signature blobs precede the record. The record is local: no
+/// sync path carries it, and only a reader opened as the signer's key handle
+/// believes it, after verifying it.
+pub trait KeyedAttachStore {
+    type KeyedAttachError: Error + Send + Sync + 'static;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        attached: crate::collection::CollectionHandle,
+        node: crate::collection::CollectionData,
+        attachment: crate::collection::CollectionData,
+    ) -> Result<crate::collection::KeyedAttach, Self::KeyedAttachError>;
+}
+
+impl<S: KeyedAttachStore + ?Sized> KeyedAttachStore for &mut S {
+    type KeyedAttachError = S::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        attached: crate::collection::CollectionHandle,
+        node: crate::collection::CollectionData,
+        attachment: crate::collection::CollectionData,
+    ) -> Result<crate::collection::KeyedAttach, Self::KeyedAttachError> {
+        (**self).attach_keyed(signer, attached, node, attachment)
+    }
+}
+
 impl<S: KeyedCommitStore + ?Sized> KeyedCommitStore for &mut S {
     type KeyedCommitInsertError = S::KeyedCommitInsertError;
 
@@ -313,8 +344,8 @@ mod tests {
         drop((before, after, repeated, later, observed));
 
         let snapshot = store.snapshot().unwrap();
-        let (claims, proofs) = snapshot.keyed_replay_evidence(collection).unwrap();
-        assert_eq!((claims, proofs.len()), (vec![commit], 0));
+        let (claims, proofs, attaches) = snapshot.keyed_replay_evidence(collection).unwrap();
+        assert_eq!((claims, proofs.len(), attaches.len()), (vec![commit], 0, 0));
         let mut changed = snapshot.keyed_replay_collections(None);
         changed.sort();
         changed.dedup();
