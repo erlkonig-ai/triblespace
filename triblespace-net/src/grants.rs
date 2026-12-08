@@ -1439,6 +1439,14 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         let me = snapshot.authority_handle();
         index
             .resources()
+            // The entry's fact about R's immutable descriptor, first: it costs
+            // one lookup, and a node granted many non-collection resources
+            // passes the per-resource queries below for none of them.
+            .filter(|resource| {
+                index
+                    .grants(*resource)
+                    .is_some_and(|grants| grants.collection)
+            })
             .filter(|resource| {
                 index.participates_here(*resource, me, snapshot.local())
                     && snapshot.selected(*resource).is_none()
@@ -1454,11 +1462,6 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
                             || (matches!(grant, Grant::Keyed(_)) && grant.names(self.local))
                     })
                 })
-            })
-            .filter(|resource| {
-                index
-                    .grants(*resource)
-                    .is_some_and(|grants| grants.collection)
             })
             .collect()
     }
