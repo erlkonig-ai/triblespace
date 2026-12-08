@@ -1,0 +1,20 @@
+# LANE-LOCAL (goal a5fcb3bb): one ML-DSA-44 key file, loaded by triblespace-core,
+# names the same endpoint in the post-quantum iroh fork. Its own workspace, not a
+# member: triblespace-net cannot build against the fork before the coordinated /38
+# cutover (its crates.io iroh-mdns-address-lookup takes EndpointId == PublicKey,
+# and peer.rs is written against upstream iroh). This test moves into
+# triblespace-net when net migrates to the fork at that cutover.
+# The iroh-base path is this lane's worktree of erlkonig-ai/iroh
+# (lane/pq-signer-identity-20261208, from 457dfce8).
+[package]
+name = "signer-fork-identity"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+triblespace-core = { path = "../../triblespace-core" }
+iroh-base = { path = "../../../iroh/iroh-base", features = ["ml-dsa"] }
+tempfile = "3"
