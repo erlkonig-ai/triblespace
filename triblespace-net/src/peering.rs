@@ -610,11 +610,18 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             let Some(after) = after else {
                 continue;
             };
+            // The keyed proofs the observation pinned are evidence too: one
+            // landing later can admit an open or refused peer.
             let evidence = |collection: &CollectionSnapshot| {
                 let repair = collection.repair();
                 (
                     repair.authorization_evidence().summary(),
                     repair.records().summaries(),
+                    collection
+                        .keyed_proofs()
+                        .iter()
+                        .map(|proof| proof.id().raw)
+                        .collect::<Vec<_>>(),
                 )
             };
             let changed = before
