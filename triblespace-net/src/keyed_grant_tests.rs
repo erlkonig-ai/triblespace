@@ -317,7 +317,7 @@ fn admission_reads_the_pinned_keyed_evidence_of_exactly_this_collection() {
     let admits = |f: &mut Fixture, peer: PeerId| {
         let snapshot = f.snapshot();
         let collection = snapshot.collection(f.c).expect("C is active");
-        crate::peering::admits(&collection, snapshot.store(), peer, false)
+        crate::peering::admits(&collection, snapshot.store(), peer, false, &[])
     };
     // Cold: no evidence.
     assert_eq!(admits(&mut f, s_id), QuorumOutcome::Unmet);
@@ -342,7 +342,7 @@ fn admission_reads_the_pinned_keyed_evidence_of_exactly_this_collection() {
     let snapshot = f.snapshot();
     let collection = snapshot.collection(f.c).unwrap();
     assert_ne!(
-        crate::peering::admits(&collection, snapshot.store(), s_id, true),
+        crate::peering::admits(&collection, snapshot.store(), s_id, true, &[]),
         QuorumOutcome::Met
     );
 }
