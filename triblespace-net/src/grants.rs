@@ -305,8 +305,9 @@ pub(crate) enum Verdict {
 ///
 /// Grow-only and built incrementally: each stored proof is judged once, and
 /// a waiting proof again only when a handle it waits for becomes resident.
-/// Indexed and junk verdicts are final; a resident blob that does not read
-/// as an archive judges as one with no facts. Residency is checked in the
+/// Indexed and junk verdicts are final; a resident blob that reads but does
+/// not decode as an archive judges as one with no facts, while one whose
+/// bytes do not read at all leaves the proof waiting on it. Residency is checked in the
 /// store's index, so an unrelated arrival reads no blob. A resource's entry is shared, by
 /// `Arc`, with the previous index unless one of its grants landed. Nothing is
 /// filtered by local selection; participation decides what is offered.
@@ -443,14 +444,33 @@ impl GrantIndex {
             self.wait(id, proof, vec![resource.raw]);
             return;
         };
-        let definitions: Vec<TribleSet> = proof
-            .definitions()
-            .into_iter()
-            .map(|handle| read_facts(snapshot, handle))
-            .collect();
+        // A definition, key or signature indexed here whose bytes did not
+        // read decides nothing either: the proof waits on it alike.
+        let mut definitions = Vec::new();
+        let mut unread = Vec::new();
+        for handle in proof.definitions() {
+            match read_facts(snapshot, handle) {
+                Some(facts) => definitions.push(facts),
+                None => unread.push(handle),
+            }
+        }
+        if !unread.is_empty() {
+            unread.sort_unstable();
+            unread.dedup();
+            self.wait(id, proof, unread);
+            return;
+        }
         let verdict = match &proof {
             Grant::V5(v5) => judge(snapshot, resource, &descriptor, &definitions, v5),
-            Grant::Keyed(keyed) => judge_keyed(snapshot, resource, &descriptor, &definitions, keyed),
+            Grant::Keyed(keyed) => {
+                match judge_keyed(snapshot, resource, &descriptor, &definitions, keyed) {
+                    Ok(verdict) => verdict,
+                    Err(unread) => {
+                        self.wait(id, proof, vec![unread]);
+                        return;
+                    }
+                }
+            }
         };
         if verdict == Verdict::Indexed(resource) {
             let mut grants = match self.resources.get(&resource.raw) {
@@ -657,11 +677,15 @@ fn read_descriptor<R: BlobStoreGet>(snapshot: &R, resource: RawHash) -> Option<(
     Some((facts, collection))
 }
 
-/// The facts of one resident blob; none when it does not read as an archive.
-fn read_facts<R: BlobStoreGet>(snapshot: &R, handle: RawHash) -> TribleSet {
-    snapshot
-        .get::<TribleSet, SimpleArchive>(Inline::new(handle))
-        .unwrap_or_default()
+/// The facts of one resident blob, none when its bytes read but do not
+/// decode as an archive: that is final. `None` when the store indexes the
+/// blob but its bytes do not read (a copy that does not validate): that is
+/// no fact about the blob, and its caller reads it again later.
+fn read_facts<R: BlobStoreGet>(snapshot: &R, handle: RawHash) -> Option<TribleSet> {
+    let blob = snapshot
+        .get::<Blob<SimpleArchive>, SimpleArchive>(Inline::new(handle))
+        .ok()?;
+    Some(blob.try_from_blob().unwrap_or_default())
 }
 
 /// The verdict on a proof whose descriptor and definitions are all resident.
@@ -702,25 +726,33 @@ fn judge<R: BlobStoreGet>(
 /// hardening as [`judge`]. Attenuation and the
 /// exact action stay admission's (`decide_authenticated_peer`), which
 /// verifies the supporting prefix of every proof it is given.
+///
+/// A key or signature that is resident but does not read decides nothing:
+/// it is returned, for the proof to wait on, and read again when the store's
+/// blobs next change. One that reads but does not verify or decode is final.
 fn judge_keyed<R: BlobStoreGet>(
     snapshot: &R,
     resource: CollectionHandle,
     descriptor: &TribleSet,
     definitions: &[TribleSet],
     proof: &KeyedCapabilityProof,
-) -> Verdict {
+) -> Result<Verdict, RawHash> {
+    use triblespace_core::capability::keyed::KeyedProofError;
     if proof.resource().into_bytes() != resource.raw
         || !ml_dsa_44_grant_roots(descriptor).contains(&proof.root())
     {
-        return Verdict::Junk(Junk::Root);
+        return Ok(Verdict::Junk(Junk::Root));
     }
-    if proof.verify_signatures(snapshot).is_err() {
-        return Verdict::Junk(Junk::Signature);
+    match proof.verify_signatures(snapshot) {
+        Ok(()) => {}
+        Err(KeyedProofError::UnavailableKey(key)) => return Err(key.raw),
+        Err(KeyedProofError::UnavailableSignature(signature)) => return Err(signature.raw),
+        Err(_) => return Ok(Verdict::Junk(Junk::Signature)),
     }
     if !hardened(definitions) {
-        return Verdict::Junk(Junk::NoActionStep);
+        return Ok(Verdict::Junk(Junk::NoActionStep));
     }
-    Verdict::Indexed(resource)
+    Ok(Verdict::Indexed(resource))
 }
 
 /// Participation hardening over a chain's definitions: every step names an
