@@ -494,8 +494,8 @@ impl FkmpUpwardVocab {
             for (attr, role_id) in find!(
                 (attr: Id, role_id: Id),
                 and!(
-                    facts.pattern(pos, self.pos_attr.to_inline(), attr),
-                    facts.pattern(pos, self.pos_role.to_inline(), role_id)
+                    facts.pattern(pos.to_inline(), self.pos_attr.to_inline(), attr),
+                    facts.pattern(pos.to_inline(), self.pos_role.to_inline(), role_id)
                 )
             ) {
                 let role = if role_id == self.role_subject {
