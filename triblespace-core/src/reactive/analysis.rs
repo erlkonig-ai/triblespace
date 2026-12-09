@@ -12,20 +12,47 @@
 //! - **Weak-acyclicity termination check (Fagin-Kolaitis-Miller-Popa):**
 //!   builds the `(attribute, Subject | Object)` position dependency graph with
 //!   `Copy` vs `Construct` edges (propagating through nested `core` entities and
-//!   recognising literal-bounded cores as finite). If no strongly connected
-//!   component contains a `Construct` edge, the program is provably terminating
-//!   on every finite input fact set (`TerminationVerdict::WeaklyAcyclic`);
-//!   otherwise, every cyclic `Construct` component is surfaced explicitly as
-//!   `TerminationVerdict::PotentialAvalanche`.
-//! - **Backward slicing:** traces any target output attribute back to the exact
-//!   set of contributing rules and required external inputs.
+//!   recognising literal-bounded cores as finite). Because a live
+//!   [`super::Environment`] re-decodes selected revisions from `self.facts` on
+//!   each new batch, any selected rule that writes a `reactive::schema`
+//!   rule-vocabulary attribute is conservatively classified as
+//!   [`TerminationVerdict::DynamicProgram`]. Otherwise, if no strongly
+//!   connected component contains a `Construct` edge, the program is classified
+//!   as [`TerminationVerdict::WeaklyAcyclic`]: under a fixed decoded program
+//!   (no external mutation of selected rule definitions), a finite input fact
+//!   set, and successful evaluation (no runtime `Error` / blob read error),
+//!   execution is guaranteed to quiesce. Any cyclic `Construct` component is
+//!   surfaced explicitly as [`TerminationVerdict::PotentialAvalanche`].
+//! - **Backward slicing:** syntactic attribute-level may-dependence
+//!   over-approximation from any target attribute back to every selected rule
+//!   and external input attribute that can reach it along producer-to-consumer
+//!   attribute edges (potential contributors, not semantic necessity).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::id::Id;
 use crate::trible::TribleSet;
 
-use super::{DecodedRule, Error};
+use super::{schema, DecodedRule, Error};
+
+/// Every `reactive::schema` attribute read by [`DecodedRule::decode`]. A rule
+/// writing any of these can mutate selected program definitions in a live
+/// [`super::Environment`].
+fn program_vocabulary_attributes() -> [Id; 11] {
+    [
+        schema::operation.id(),
+        schema::matches.id(),
+        schema::emits.id(),
+        schema::core.id(),
+        schema::subject.id(),
+        schema::predicate.id(),
+        schema::object.id(),
+        schema::literal.id(),
+        schema::constraints.id(),
+        schema::container.id(),
+        schema::needle.id(),
+    ]
+}
 
 /// Position of a value inside a trible `(Subject, attribute, Object)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,13 +98,27 @@ pub struct ConstructCycle {
 /// Static termination classification for a selected set of Avalanche rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminationVerdict {
-    /// No cycle in the position dependency graph contains a `Construct` edge.
-    /// Every execution over a finite input fact set is guaranteed to quiesce.
+    /// No selected rule writes `reactive::schema` rule-vocabulary attributes and
+    /// no cycle in the position dependency graph contains a `Construct` edge.
+    ///
+    /// **Preconditions:** guarantees quiescence for a fixed decoded program (no
+    /// external `Environment::extend` mutating selected rule definitions between
+    /// batches), a finite input fact set, and successful evaluation (no runtime
+    /// `Error` or blob-reader error).
     WeaklyAcyclic {
         /// Maximum number of `Construct` edges along any path in the position graph.
         max_construct_rank: usize,
         /// Number of cyclic strongly connected components containing only `Copy` edges.
         cyclic_copy_sccs: usize,
+    },
+    /// At least one selected rule writes a `reactive::schema` rule-vocabulary
+    /// attribute, so a live [`super::Environment`] may re-decode a different
+    /// program on a subsequent batch. Static weak-acyclicity cannot certify a
+    /// self-modifying program.
+    DynamicProgram {
+        /// Selected rules that emit one or more `reactive::schema` attributes,
+        /// mapped to the rule-vocabulary attributes each writes.
+        program_writing_rules: BTreeMap<Id, BTreeSet<Id>>,
     },
     /// At least one strongly connected component contains a `Construct` edge, so
     /// repeated firing may synthesize unbounded fresh BLAKE3 entity IDs.
@@ -94,13 +135,23 @@ pub struct Stratum {
     pub cyclic: bool,
 }
 
-/// Backward dependency slice from a single target attribute.
+/// Syntactic attribute-level backward may-dependence slice from a single target
+/// attribute.
+///
+/// This is a sound over-approximation at attribute granularity: for disjunctive
+/// producers (`A -> T` and `B -> T`) or literal-disjoint rules, all syntactically
+/// reaching rules and external input attributes are included even when a subset
+/// would suffice semantically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackwardSlice {
     pub target: Id,
+    /// Selected rules that can syntactically reach `target` via attribute edges.
     pub rules: BTreeSet<Id>,
+    /// Attributes encountered along backward attribute edges from `target`.
     pub attributes: BTreeSet<Id>,
-    pub required_external_inputs: BTreeSet<Id>,
+    /// External input attributes that can syntactically reach `target` (may-dependence,
+    /// not semantic necessity).
+    pub external_inputs: BTreeSet<Id>,
 }
 
 /// Complete static reconstruction of an Avalanche program.
@@ -119,13 +170,20 @@ pub struct ProgramAnalysis {
 }
 
 impl ProgramAnalysis {
-    /// Returns `true` when the program is statically proven weakly acyclic.
+    /// Returns `true` when the program is statically proven weakly acyclic
+    /// (fixed non-self-modifying decoded program, no cyclic `Construct` SCC).
+    /// See [`TerminationVerdict::WeaklyAcyclic`] for exact preconditions.
     pub fn is_weakly_acyclic(&self) -> bool {
         matches!(self.termination, TerminationVerdict::WeaklyAcyclic { .. })
     }
 
-    /// Reconstruct the minimal set of selected rules and external input attributes
-    /// that can contribute to `target`.
+    /// Compute the syntactic attribute-level backward may-dependence slice for
+    /// `target`: every selected rule, attribute, and external input attribute
+    /// that can reach `target` along producer-to-consumer attribute edges.
+    ///
+    /// Because joins, disjunctions, and literal constraints are not evaluated
+    /// semantically, returned rules and external inputs are potential
+    /// contributors (may-dependence), not necessary conditions.
     pub fn backward_slice(&self, target: Id) -> BackwardSlice {
         let mut visited_attrs = BTreeSet::new();
         let mut slice_rules = BTreeSet::new();
@@ -147,7 +205,7 @@ impl ProgramAnalysis {
             }
         }
 
-        let required_external_inputs = visited_attrs
+        let external_inputs = visited_attrs
             .intersection(&self.external_inputs)
             .copied()
             .collect();
@@ -156,7 +214,7 @@ impl ProgramAnalysis {
             target,
             rules: slice_rules,
             attributes: visited_attrs,
-            required_external_inputs,
+            external_inputs,
         }
     }
 }
@@ -351,7 +409,20 @@ pub fn analyze(
         }
     }
 
-    let termination = if !construct_cycles.is_empty() {
+    let vocab: BTreeSet<Id> = program_vocabulary_attributes().into_iter().collect();
+    let mut program_writing_rules: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for (&rule, outputs) in &rule_outputs {
+        let written: BTreeSet<Id> = outputs.intersection(&vocab).copied().collect();
+        if !written.is_empty() {
+            program_writing_rules.insert(rule, written);
+        }
+    }
+
+    let termination = if !program_writing_rules.is_empty() {
+        TerminationVerdict::DynamicProgram {
+            program_writing_rules,
+        }
+    } else if !construct_cycles.is_empty() {
         TerminationVerdict::PotentialAvalanche { construct_cycles }
     } else {
         // Compute longest Construct-weighted path across the SCC DAG (topological order).
