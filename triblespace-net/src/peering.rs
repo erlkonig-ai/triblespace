@@ -1079,6 +1079,13 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                         &peering.presented,
                         peering.solicits,
                     );
+                    // What the accepted peering waits for is fetched at
+                    // once, as a refused request's is, the presenter first:
+                    // a credential presented with the request may need
+                    // blobs no other route brings, and no revisit need
+                    // follow to ask for them.
+                    let wanted = wanted(link.peer(), &peering.awaiting, &peering.presented);
+                    self.wanted.extend(wanted);
                 }
             }
             decision => {
