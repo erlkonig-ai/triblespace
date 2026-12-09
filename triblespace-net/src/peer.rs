@@ -47,6 +47,11 @@ pub use snapshot::{PeerGetError, PeerSnapshot};
 mod leech;
 pub use leech::Leech;
 
+#[cfg(unix)]
+mod owner;
+#[cfg(unix)]
+pub use owner::ExactAcquirer;
+
 mod repair;
 pub use repair::{Repairing, RepairingSnapshot};
 
@@ -157,6 +162,11 @@ enum HostState {
     /// ever starts. A blob that is not here is missing, at once; explicit
     /// network operations are refused.
     LocalOnly,
+    /// No host of its own, by construction ([`Peer::delegating`]): a blob
+    /// that is not here is asked of the pile's owner over its local socket.
+    /// Explicit network operations are refused.
+    #[cfg(unix)]
+    Delegating(Arc<owner::Delegation>),
     Closed,
 }
 
@@ -183,6 +193,12 @@ impl<R> SharedHost<R> {
             HostState::Closed => {
                 return Err(PeerOpenError::HostStartup(anyhow::anyhow!(
                     "peer is closed"
+                )));
+            }
+            #[cfg(unix)]
+            HostState::Delegating(_) => {
+                return Err(PeerOpenError::HostStartup(anyhow::anyhow!(
+                    "peer asks its pile's owner to acquire and starts no host of its own"
                 )));
             }
             HostState::Dormant(_) => {}
@@ -622,6 +638,50 @@ where
         let id = EndpointId::from_raw(rand::random());
         let (sender, receiver, _wiring) = host::wire(id, authority);
         Self::assemble(store, sender, receiver, None, HostState::LocalOnly)
+    }
+
+    /// A peer with no host of its own that asks the owner of `pile`, over
+    /// the owner socket at `socket`, to acquire what is not here
+    /// ([`crate::owner`]). It holds no network identity and mints no
+    /// endpoint.
+    ///
+    /// Resident reads, snapshots, local writes, flush, and close behave as
+    /// on a [`local`](Self::local) peer. A missing blob is requested from
+    /// the owner: once the owner reports it readable, it is read from the
+    /// store like any resident blob. A completed lookup with no provider is
+    /// `Ok(None)`; an owner that cannot be reached, or that fails, is an
+    /// error. [`explain_miss`](AsyncBlobStoreAcquire::explain_miss) says
+    /// which, and names the peers a completed lookup contacted.
+    #[cfg(unix)]
+    pub(crate) fn delegating(store: S, pile: &std::path::Path, socket: &std::path::Path) -> Self {
+        let authority = SigningKey::from_bytes(&rand::random()).verifying_key();
+        let id = EndpointId::from_raw(rand::random());
+        let (sender, receiver, _wiring) = host::wire(id, authority);
+        let delegation = Arc::new(owner::Delegation::new(pile, socket));
+        Self::assemble(store, sender, receiver, None, HostState::Delegating(delegation))
+    }
+
+    /// Why the latest acquisition of `handle` brought nothing, when this
+    /// peer delegates to an owner.
+    fn delegated_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
+        #[cfg(unix)]
+        if let HostState::Delegating(delegation) = &self.host.lock().expect("host mutex").state {
+            return delegation.reason(handle.raw);
+        }
+        let _ = handle;
+        None
+    }
+
+    /// A cloneable acquirer for this peer's pile, which an owner serves to
+    /// other processes of its user ([`crate::owner::OwnerAcquisition`]).
+    /// It holds no right beyond exact acquisition into this store.
+    #[cfg(unix)]
+    pub fn exact_acquirer(&self) -> ExactAcquirer<S> {
+        ExactAcquirer {
+            store: self.store.clone(),
+            latest: self.serving.latest.clone(),
+            host: Arc::downgrade(&self.host),
+        }
     }
 
     /// Attach a store to a caller-owned host, most commonly the deterministic
@@ -1321,6 +1381,10 @@ where
     /// [`local`](Peer::local).
     fn acquires_remotely(&self) -> bool {
         !self.is_local()
+    }
+
+    fn explain_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
+        self.delegated_miss(handle)
     }
 }
 

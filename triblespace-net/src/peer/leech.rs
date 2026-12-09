@@ -17,7 +17,9 @@ use super::*;
 /// nor a local L-to-H mapping is exposed as a public inventory.
 ///
 /// A [`local`](Self::local) leech has no network at all: a blob that is not
-/// here is missing at once, and nothing ever starts a host.
+/// here is missing at once, and nothing ever starts a host. A
+/// [`delegating`](Self::delegating) leech has no network of its own either:
+/// it asks the pile's owner to acquire what is not here.
 ///
 /// Construction is deliberately dormant or local, with no conversion from an arbitrary
 /// running peer and no mutable access to its serving controls. A zero publication
@@ -74,6 +76,24 @@ where
     pub fn local(store: S) -> Self {
         Self {
             peer: Peer::local(store),
+        }
+    }
+
+    /// A leech with no host of its own that asks the owner of the pile at
+    /// `pile`, over the owner's socket ([`crate::owner::socket_path`]), to
+    /// acquire what is not here. It holds no network identity and mints no
+    /// endpoint; see [`crate::owner`].
+    #[cfg(unix)]
+    pub fn delegating(store: S, pile: &std::path::Path) -> std::io::Result<Self> {
+        let socket = crate::owner::socket_path(pile)?;
+        Ok(Self::delegating_at(store, pile, &socket))
+    }
+
+    /// [`delegating`](Self::delegating) to the owner listening at `socket`.
+    #[cfg(unix)]
+    pub fn delegating_at(store: S, pile: &std::path::Path, socket: &std::path::Path) -> Self {
+        Self {
+            peer: Peer::delegating(store, pile, socket),
         }
     }
 
@@ -180,6 +200,10 @@ where
     /// [`local`](Leech::local).
     fn acquires_remotely(&self) -> bool {
         !self.peer.is_local()
+    }
+
+    fn explain_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
+        self.peer.delegated_miss(handle)
     }
 }
 

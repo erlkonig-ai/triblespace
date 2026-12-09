@@ -117,6 +117,18 @@ pub trait AsyncBlobStoreAcquire {
     fn acquires_remotely(&self) -> bool {
         false
     }
+
+    /// What this store knows about why its latest acquisition of `handle`
+    /// brought no bytes, beyond what that result said: for a store that asks
+    /// another process to acquire on its behalf, whether that process was
+    /// reachable at all and which holders its completed lookup contacted.
+    ///
+    /// `None` -- the default -- means the result is the whole story. A
+    /// wrapper answers as the store it wraps.
+    fn explain_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
+        let _ = handle;
+        None
+    }
 }
 
 impl<S> AsyncBlobStoreAcquire for &mut S
@@ -134,6 +146,10 @@ where
 
     fn acquires_remotely(&self) -> bool {
         (**self).acquires_remotely()
+    }
+
+    fn explain_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
+        (**self).explain_miss(handle)
     }
 }
 
@@ -227,6 +243,10 @@ where
 
     fn acquires_remotely(&self) -> bool {
         self.blobs.acquires_remotely()
+    }
+
+    fn explain_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
+        self.blobs.explain_miss(handle)
     }
 }
 

@@ -726,6 +726,55 @@ pub(crate) trait NetCapability: Send + Sync {
         &self,
         hash: RawHash,
     ) -> futures::future::BoxFuture<'static, Option<Blob<UnknownBlob>>>;
+
+    /// [`fetch_blob`](Self::fetch_blob), saying why nothing came back. A
+    /// capability that cannot tell a completed lookup from a failed one
+    /// reports every empty answer as a failure, never as "no provider".
+    fn fetch_blob_settled(&self, hash: RawHash) -> futures::future::BoxFuture<'static, ExactFetch> {
+        let fetch = self.fetch_blob(hash);
+        Box::pin(async move {
+            match fetch.await {
+                Some(verified) => ExactFetch::Fetched(verified),
+                None => ExactFetch::Failed(
+                    "this network capability does not report why a fetch found nothing".into(),
+                ),
+            }
+        })
+    }
+}
+
+/// How one exact-handle fetch settled.
+pub enum ExactFetch {
+    /// Bytes verified against the requested handle.
+    Fetched(Blob<UnknownBlob>),
+    /// The lookup completed: every request it made was answered, and no
+    /// peer it reached supplied the bytes. `contacted` lists those peers --
+    /// the replicas that answered the provider lookup and the providers
+    /// asked for the bytes -- in ascending order, without this node.
+    NoProvider { contacted: Vec<PeerId> },
+    /// Availability was not established: the host could not start, a
+    /// lookup request failed or went unanswered, a provider failed, or the
+    /// deadline passed.
+    Failed(String),
+}
+
+impl std::fmt::Debug for ExactFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fetched(blob) => f
+                .debug_tuple("Fetched")
+                .field(&hex::encode(blob.get_handle().raw))
+                .finish(),
+            Self::NoProvider { contacted } => f
+                .debug_struct("NoProvider")
+                .field(
+                    "contacted",
+                    &contacted.iter().map(hex::encode).collect::<Vec<_>>(),
+                )
+                .finish(),
+            Self::Failed(cause) => f.debug_tuple("Failed").field(cause).finish(),
+        }
+    }
 }
 
 type RoutingCandidates = Arc<Mutex<RoutingTable>>;
@@ -788,6 +837,31 @@ where
                     debug!(%error, "exact blob fetch failed before availability could be established");
                     None
                 }
+            }
+        })
+    }
+
+    fn fetch_blob_settled(&self, hash: RawHash) -> futures::future::BoxFuture<'static, ExactFetch> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let mut contacted = BTreeSet::new();
+            let result = client
+                .fetch_blob_traced(
+                    hash,
+                    None,
+                    crate::protocol::MAX_EXACT_BLOB_BYTES,
+                    &mut contacted,
+                )
+                .await;
+            match result {
+                Ok(Some(verified)) => ExactFetch::Fetched(verified),
+                Ok(None) => {
+                    contacted.remove(&client.my_id);
+                    ExactFetch::NoProvider {
+                        contacted: contacted.into_iter().collect(),
+                    }
+                }
+                Err(error) => ExactFetch::Failed(format!("{error:#}")),
             }
         })
     }
@@ -962,6 +1036,40 @@ impl<R> NetSender<R> {
                 );
                 None
             }
+        }
+    }
+}
+
+impl<R> NetSender<R> {
+    /// [`fetch_blob`](Self::fetch_blob), saying how it settled. A host that
+    /// does not become ready, a deadline that passes, or an answer for a
+    /// different handle is a failure, never "no provider".
+    pub async fn fetch_blob_settled(
+        &self,
+        hash: RawHash,
+        budget: std::time::Duration,
+    ) -> ExactFetch {
+        let fetch = async {
+            let capability = match self.ready_capability().await {
+                Ok(capability) => capability,
+                Err(error) => return ExactFetch::Failed(format!("{error:#}")),
+            };
+            match capability.fetch_blob_settled(hash).await {
+                ExactFetch::Fetched(verified) if verified.get_handle().raw != hash => {
+                    ExactFetch::Failed(format!(
+                        "the network answered {} with a payload for {}",
+                        hex::encode(&hash[..4]),
+                        hex::encode(&verified.get_handle().raw[..4]),
+                    ))
+                }
+                settled => settled,
+            }
+        };
+        match tokio::time::timeout(budget, fetch).await {
+            Ok(settled) => settled,
+            Err(_) => ExactFetch::Failed(format!(
+                "the exact fetch exhausted its {budget:?} deadline"
+            )),
         }
     }
 }
@@ -1943,10 +2051,25 @@ where
         lookup_limit: Option<std::time::Duration>,
         max_bytes: u64,
     ) -> anyhow::Result<Option<Blob<UnknownBlob>>> {
+        self.fetch_blob_traced(hash, lookup_limit, max_bytes, &mut BTreeSet::new())
+            .await
+    }
+
+    /// [`fetch_blob_with_limit`](Self::fetch_blob_with_limit), recording in
+    /// `contacted` every peer that answered: each replica whose lookup reply
+    /// this lookup accepted, and each provider asked for the bytes that
+    /// answered without failing.
+    async fn fetch_blob_traced(
+        &self,
+        hash: RawHash,
+        lookup_limit: Option<std::time::Duration>,
+        max_bytes: u64,
+        contacted: &mut BTreeSet<PeerId>,
+    ) -> anyhow::Result<Option<Blob<UnknownBlob>>> {
         enum Progress {
             Routing(PeerId, anyhow::Result<FoundValue>),
             RoutingExpired,
-            Blob(anyhow::Result<Option<Blob<UnknownBlob>>>),
+            Blob(PeerId, anyhow::Result<Option<Blob<UnknownBlob>>>),
         }
 
         let key = blob_locator(hash);
@@ -1961,7 +2084,7 @@ where
         let mut local_decided = false;
         let mut candidates = ProgressiveBlobProviders::new(hash, self.my_id, self.salt);
         let mut bodies: FuturesUnordered<
-            futures::future::BoxFuture<'_, anyhow::Result<Option<Blob<UnknownBlob>>>>,
+            futures::future::BoxFuture<'_, (PeerId, anyhow::Result<Option<Blob<UnknownBlob>>>)>,
         > = FuturesUnordered::new();
         let mut provider_failure = None;
         loop {
@@ -2002,12 +2125,13 @@ where
                     && let Some(peer) = candidates.next()
                 {
                     bodies.push(Box::pin(async move {
-                        if max_bytes == crate::protocol::MAX_EXACT_BLOB_BYTES {
+                        let body = if max_bytes == crate::protocol::MAX_EXACT_BLOB_BYTES {
                             self.fetch_from_provider(hash, peer).await
                         } else {
                             self.fetch_from_provider_with_limit(hash, peer, max_bytes)
                                 .await
-                        }
+                        };
+                        (peer, body)
                     }));
                     continue;
                 }
@@ -2036,7 +2160,8 @@ where
                     Progress::Routing(peer, reply)
                 }
                 body = bodies.next(), if !bodies.is_empty() => {
-                    Progress::Blob(body.expect("nonempty provider requests"))
+                    let (peer, body) = body.expect("nonempty provider requests");
+                    Progress::Blob(peer, body)
                 }
                 () = async {
                     match lookup.deadline {
@@ -2053,12 +2178,18 @@ where
                             self.connections.is_connected(peer)
                         })
                     {
+                        contacted.insert(peer);
                         candidates.observe(hints);
                     }
                 }
-                Progress::Blob(Ok(Some(bytes))) => return Ok(Some(bytes)),
-                Progress::Blob(Ok(None)) => {}
-                Progress::Blob(Err(error)) => {
+                Progress::Blob(peer, Ok(Some(bytes))) => {
+                    contacted.insert(peer);
+                    return Ok(Some(bytes));
+                }
+                Progress::Blob(peer, Ok(None)) => {
+                    contacted.insert(peer);
+                }
+                Progress::Blob(_, Err(error)) => {
                     provider_failure.get_or_insert(error);
                 }
             }

@@ -210,20 +210,34 @@ where
             return Ok(Some(reader));
         }
         drop(reader);
+        #[cfg(unix)]
+        let mut delegated = None;
         let sender = {
             let host = self
                 .host
                 .upgrade()
                 .ok_or_else(|| PeerAcquireError("peer is closed".into()))?;
             let mut host = host.lock().expect("host mutex");
-            // Nothing beyond the store to ask: the blob is missing.
-            if matches!(host.state, HostState::LocalOnly) {
-                return Ok(None);
+            match &host.state {
+                // Nothing beyond the store to ask: the blob is missing.
+                HostState::LocalOnly => return Ok(None),
+                #[cfg(unix)]
+                HostState::Delegating(delegation) => {
+                    delegated = Some(delegation.clone());
+                    None
+                }
+                _ => {
+                    host.start()
+                        .map_err(|error| PeerAcquireError(error.to_string()))?;
+                    Some(host.sender.clone())
+                }
             }
-            host.start()
-                .map_err(|error| PeerAcquireError(error.to_string()))?;
-            host.sender.clone()
         };
+        #[cfg(unix)]
+        if let Some(delegation) = delegated {
+            return self.acquire_from_owner(&delegation, handle).await;
+        }
+        let sender = sender.expect("a host that is neither local nor delegating");
         // No store/host lock is held across network I/O. Writers and other
         // snapshot readers remain free to make progress (or close the peer).
         let Some(verified) = sender
@@ -239,6 +253,59 @@ where
         // Read back under the same guard; the snapshot is published like any
         // other producer's.
         self.latest.land(store, verified).map(Some)
+    }
+
+    /// Ask the pile's owner to acquire `handle` into the store, then read it
+    /// from the store like any resident blob. A completed lookup that found
+    /// no provider is `Ok(None)`; an owner that is unavailable or fails is an
+    /// error. Either way the reason is kept for `explain_miss`.
+    #[cfg(unix)]
+    async fn acquire_from_owner(
+        &self,
+        delegation: &super::owner::Delegation,
+        handle: Inline<Handle<UnknownBlob>>,
+    ) -> Result<Option<S::Snapshot>, PeerAcquireError> {
+        use crate::owner::{OwnerAcquired, OWNER_REQUEST_DEADLINE, describe_no_provider, request_at};
+        if true {
+            let _ = (delegation, handle);
+            // Red stub: a delegating peer answers a miss as a local one does.
+            return Ok(None);
+        }
+        let answer = request_at(
+            &delegation.pile,
+            &delegation.socket,
+            handle.raw,
+            OWNER_REQUEST_DEADLINE,
+        )
+        .await;
+        let failed = |reason: String| {
+            delegation.remember(handle.raw, reason.clone());
+            Err(PeerAcquireError(reason))
+        };
+        match answer {
+            OwnerAcquired::Readable => {
+                let reader = self.observe()?;
+                let resident = reader.metadata(handle).map_err(|error| {
+                    PeerAcquireError(format!("cannot check blob residency: {error}"))
+                })?;
+                if resident.is_some() {
+                    delegation.forget(handle.raw);
+                    Ok(Some(reader))
+                } else {
+                    failed(
+                        "acquisition failed: the owner reported the blob readable, \
+                         but this pile does not hold it"
+                            .into(),
+                    )
+                }
+            }
+            OwnerAcquired::NoProvider { contacted } => {
+                delegation.remember(handle.raw, describe_no_provider(&contacted));
+                Ok(None)
+            }
+            OwnerAcquired::Unavailable(why) => failed(format!("owner unavailable: {why}")),
+            OwnerAcquired::Failed(why) => failed(format!("acquisition failed: the owner reported: {why}")),
+        }
     }
 }
 

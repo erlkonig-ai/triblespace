@@ -172,6 +172,13 @@ impl<S: AsyncBlobStoreAcquire> AsyncBlobStoreAcquire for ObservedStore<S> {
     fn acquires_remotely(&self) -> bool {
         self.inner.acquires_remotely()
     }
+
+    fn explain_miss(
+        &self,
+        handle: crate::inline::Inline<crate::inline::encodings::hash::Handle<crate::blob::encodings::UnknownBlob>>,
+    ) -> Option<String> {
+        self.inner.explain_miss(handle)
+    }
 }
 
 impl<R: StoreSnapshot> StoreSnapshot for ObservedStore<R> {
