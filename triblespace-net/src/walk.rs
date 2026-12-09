@@ -3218,6 +3218,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// A replacement connection that has not peered yet opens no data walk
+    /// while the peer is peered for C on another connection: the walk would
+    /// neither take that connection's directions nor fall back to stored
+    /// evidence the two sides may judge differently. The peered connection
+    /// walks, the replacement walks once it peers, and with no connection
+    /// peered at all the stored evidence decides.
+    #[test]
+    fn a_data_walk_waits_for_its_own_connections_peering() {
+        let mut node = Node::new(216);
+        let collection = node.hold("replacement waits", open());
+        node.commit(collection, 1);
+        node.observe();
+        let peer = Node::new(217).id();
+        let starts = |node: &Node, connection| {
+            node.walks
+                .start(connection, peer, collection, WalkKind::Commit)
+                .is_some()
+        };
+        assert!(
+            starts(&node, 2),
+            "control: no peering anywhere, the open stored evidence decides"
+        );
+        push_peering(&node, 1, collection, peer, (true, true, true), &[]);
+        assert!(starts(&node, 1), "the peered connection walks");
+        assert!(
+            !starts(&node, 2),
+            "the replacement waits for its own peering"
+        );
+        push_peering(&node, 2, collection, peer, (true, true, true), &[]);
+        assert!(starts(&node, 2), "once it peers, it walks");
+    }
+
     /// A grant walk takes part, keeps and charges by its own connection's
     /// peering: a peering for R that sends R to the peer on connection 1
     /// makes it take part there, a peering on connection 2 that sends
