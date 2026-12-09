@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use triblespace_core::blob::encodings::UnknownBlob;
-use triblespace_core::repo::BlobStorePut;
 use triblespace_core::repo::pile::Pile;
+use triblespace_core::repo::BlobStorePut;
 use triblespace_net::owner::{OwnerAcquisition, OwnerAnswer};
 
 fn trible(args: &[&str]) -> Output {
@@ -67,7 +67,10 @@ fn acquire(scratch: &Scratch, handle: &str) -> (Option<i32>, String) {
     (output.status.code(), both)
 }
 
-fn owner(scratch: &Scratch, answer: impl Fn(&Path) -> OwnerAnswer + Send + Sync + 'static) -> OwnerAcquisition {
+fn owner(
+    scratch: &Scratch,
+    answer: impl Fn(&Path) -> OwnerAnswer + Send + Sync + 'static,
+) -> OwnerAcquisition {
     let pile = scratch.pile.clone();
     OwnerAcquisition::serve_at(
         &scratch.pile,
@@ -136,14 +139,19 @@ fn bytes_the_owner_lands_are_read_verified_and_the_prior_snapshot_is_unchanged()
     assert!(output.contains("outcome: readable"), "{output}");
     assert!(output.contains("resident-before: no"), "{output}");
     assert!(output.contains("verified: yes"), "{output}");
-    assert!(output.contains("prior-snapshot-holds-after: no"), "{output}");
+    assert!(
+        output.contains("prior-snapshot-holds-after: no"),
+        "{output}"
+    );
     assert!(output.contains("records-unchanged: yes"), "{output}");
 }
 
 #[test]
 fn an_owner_failure_is_not_a_completed_lookup() {
     let scratch = scratch();
-    let _owner = owner(&scratch, |_| OwnerAnswer::Failed("routing window closed".into()));
+    let _owner = owner(&scratch, |_| {
+        OwnerAnswer::Failed("routing window closed".into())
+    });
     let (handle, _) = handle_of(b"a lookup that did not finish");
     let (code, output) = acquire(&scratch, &handle);
     assert_eq!(code, Some(1), "{output}");

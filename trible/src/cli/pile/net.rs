@@ -252,6 +252,30 @@ pub enum Command {
         #[arg(long, value_name = "HANDLE")]
         health_collection: Option<String>,
     },
+    /// Read one exact blob, asking the pile's owner to acquire it if it is
+    /// not here.
+    ///
+    /// This process holds no network identity and binds nothing. A blob that
+    /// is not resident is asked of the process that owns the pile's network
+    /// identity, over its local socket for this pile; the owner lands the
+    /// verified bytes in the pile. Prints how the request settled:
+    /// `readable` (exit 0), `no-provider` with the peers the owner's
+    /// completed lookup contacted (exit 3), `owner-unavailable` when no owner
+    /// answers -- nothing was looked up (exit 4) -- or `failed` (exit 1).
+    /// The snapshot taken before the request is never advanced by it.
+    #[cfg(unix)]
+    Acquire {
+        /// Path to the pile file.
+        pile: PathBuf,
+        /// Handle of the blob (`blake3:HEX`).
+        handle: String,
+        /// The owner's socket, instead of the pile's own owner socket.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Write the blob's bytes to this file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Sync the collections this pile selects with peers.
     ///
     /// The selection is the register in the pile's own configuration
@@ -309,6 +333,13 @@ pub enum Command {
 pub fn run(command: Command) -> Result<()> {
     match command {
         Command::Identity { key } => run_identity(key),
+        #[cfg(unix)]
+        Command::Acquire {
+            pile,
+            handle,
+            socket,
+            output,
+        } => run_acquire(pile, handle, socket, output),
         Command::Health {
             pile,
             key,
@@ -587,6 +618,101 @@ fn describe_node_key(path: &Path, key: &LoadedKey) -> String {
         ),
         LoadedKey::Legacy(_) => format!("untyped legacy Ed25519 {}", path.display()),
     }
+}
+
+/// `trible pile net acquire`; see [`Command::Acquire`].
+#[cfg(unix)]
+fn run_acquire(
+    pile_path: PathBuf,
+    handle: String,
+    socket: Option<PathBuf>,
+    output: Option<PathBuf>,
+) -> Result<()> {
+    use triblespace_core::blob::encodings::UnknownBlob;
+    use triblespace_core::blob::Bytes;
+    use triblespace_core::collection::CollectionRead;
+    use triblespace_core::inline::encodings::hash::Handle;
+    use triblespace_core::inline::Inline;
+    use triblespace_core::repo::async_store::AsyncBlobStoreAcquire;
+    use triblespace_core::repo::{BlobStoreList, StorageClose};
+    use triblespace_net::peer::{Leech, PeerGetError};
+
+    let hash = crate::cli::util::parse_blob_handle(&handle)?;
+    let handle: Inline<Handle<UnknownBlob>> = hash.into();
+    let socket = match socket {
+        Some(socket) => socket,
+        None => triblespace_net::owner::socket_path(&pile_path)?,
+    };
+    let mut store = Leech::delegating_at(Pile::open(&pile_path)?, &pile_path, &socket);
+    let before = store
+        .snapshot()
+        .map_err(|error| anyhow!("pile snapshot: {error}"))?;
+    let resident_before = before.contains_blob(handle)?;
+    let records_before = before.records()?.count();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let read = runtime.block_on(before.get::<Bytes, UnknownBlob>(handle));
+    println!("handle: blake3:{}", hex::encode_upper(handle.raw));
+    println!("owner-socket: {}", socket.display());
+    let yes = |held: bool| if held { "yes" } else { "no" };
+    println!("resident-before: {}", yes(resident_before));
+    let code = match read {
+        Ok(bytes) => {
+            let verified = *blake3::hash(bytes.as_ref()).as_bytes() == handle.raw;
+            let after = store
+                .snapshot()
+                .map_err(|error| anyhow!("pile snapshot: {error}"))?;
+            let prior_holds = (*before).contains_blob(handle)?;
+            let records_after = before.records()?.count();
+            println!("outcome: readable");
+            println!("bytes: {}", bytes.len());
+            println!("verified: {}", yes(verified));
+            println!("prior-snapshot-holds-after: {}", yes(prior_holds));
+            println!(
+                "current-snapshot-holds: {}",
+                yes(after.contains_blob(handle)?)
+            );
+            println!(
+                "records-unchanged: {}",
+                yes(records_before == records_after)
+            );
+            if let Some(output) = &output {
+                std::fs::write(output, bytes.as_ref())?;
+            }
+            i32::from(!verified)
+        }
+        Err(PeerGetError::Missing(_)) => {
+            let reason = store
+                .explain_miss(handle)
+                .unwrap_or_else(|| "no provider".to_owned());
+            println!("outcome: no-provider");
+            println!("reason: {reason}");
+            3
+        }
+        Err(error) => {
+            let reason = store
+                .explain_miss(handle)
+                .unwrap_or_else(|| format!("acquisition failed: {error}"));
+            if reason.starts_with("owner unavailable") {
+                println!("outcome: owner-unavailable");
+                println!("reason: {reason}");
+                4
+            } else {
+                println!("outcome: failed");
+                println!("reason: {reason}");
+                1
+            }
+        }
+    };
+    drop(before);
+    store
+        .close()
+        .map_err(|error| anyhow!("close pile: {error:?}"))?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn run_identity(key: Option<PathBuf>) -> Result<()> {
