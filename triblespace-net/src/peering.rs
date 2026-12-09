@@ -79,9 +79,7 @@
 //! The peering task also runs each collection's push schedule
 //! ([`crate::schedule`]), which pushes to the neighbours its peerings make.
 
-use std::collections::{BTreeSet, HashMap};
-#[cfg(test)]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,9 +88,11 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use rand::seq::SliceRandom as _;
-use triblespace_core::capability::{CapabilityHandle, CapabilityProof, QuorumOutcome};
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
+use triblespace_core::capability::{CapabilityResource, QuorumOutcome};
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::collection::{CollectionHandle, successor};
+use triblespace_core::inline::Inline;
 use triblespace_core::repo::BlobStoreGet;
 use triblespace_core::trible::TribleSet;
 
@@ -100,7 +100,7 @@ use crate::channel::NetEventBatch;
 use crate::clock::Mono;
 use crate::collection_activation::MAX_PROOFS_PER_EXCHANGE;
 use crate::connection::{ConnectionTable, Link, ReconEvent, Service};
-use crate::grants::{Effects, Fetch, Grants, Sink, sources};
+use crate::grants::{Effects, Fetch, Grant, Grants, Sink, sources};
 use crate::health::{Health, PeeringHealth};
 use crate::host::{CollectionSnapshot, StoreSnapshot};
 use crate::protocol::RawHash;
@@ -149,13 +149,17 @@ struct Peering {
     /// The peer has yet to answer this side's last request, standing or not.
     owed: bool,
     /// The peer's request this side refused: the peer's flags, and the
-    /// definitions whose arrival could admit it, or `Ok` if only room was
-    /// lacking.
-    refused: Option<(Flags, Result<(), Vec<CapabilityHandle>>)>,
+    /// blobs (definitions, keys, signatures) whose arrival could admit it,
+    /// or `Ok` if only room was lacking.
+    refused: Option<(Flags, Result<(), Vec<RawHash>>)>,
     /// When the peer last refused this side's request.
     refused_by_them: Option<Mono>,
-    /// The peer's credentials for the collection that this side validated.
-    presented: Vec<CapabilityProof>,
+    /// The keyed proofs the peer presented for exactly this collection,
+    /// each ending at the peer, at most [`MAX_PROOFS_PER_EXCHANGE`]. Held
+    /// for this connection only: never stored, listed or gossiped. They
+    /// count toward the peer's admission beside the stored evidence
+    /// ([`admits`]), and verify there or not at all.
+    presented: Vec<KeyedCapabilityProof>,
     /// This side's selector chose the peer as a source of C on this
     /// connection, and has not withdrawn: it asked it, or upgraded the peer's
     /// own peering with PEER_FLAGS. Its own intent to receive C from the
@@ -165,10 +169,10 @@ struct Peering {
     /// peer's frames nor the peer being named in this side's records for C
     /// set it: naming makes the peer eligible to be chosen, nothing more.
     solicits: bool,
-    /// Definitions whose arrival could change this side's flags on the
-    /// peering: READ's for its send flag, and WRITE's for its receive flag
-    /// where it does not solicit. Observing one arrive revisits the peering.
-    awaiting: Vec<CapabilityHandle>,
+    /// Blobs whose arrival could change this side's flags on the peering:
+    /// READ's for its send flag, and WRITE's for its receive flag where it
+    /// does not solicit. Observing one arrive revisits the peering.
+    awaiting: Vec<RawHash>,
 }
 
 impl Peering {
@@ -249,23 +253,35 @@ pub(crate) struct Peerings<R> {
 
 /// Whether the authenticated `peer` may READ (or WRITE) C: triblespace-core's
 /// decision on C's exact collection and action ([`crate::peer_keys::admits`]),
-/// with blobs read from `reader`. `peer` is a key handle. v5 credentials it
-/// presents name Ed25519 keys, never a handle, and add nothing. The keyed
-/// proofs are those the collection's observation pinned
-/// ([`CollectionSnapshot::keyed_proofs`]): stored here, whether loaded
-/// locally or acquired by grant gossip, never taken from the request.
+/// with blobs read from `reader`. `peer` is a key handle. The keyed proofs
+/// are those the collection's observation pinned
+/// ([`CollectionSnapshot::keyed_proofs`]), stored here whether loaded
+/// locally or acquired by grant gossip, and the ones `peer` itself
+/// `presented` on its peering for C ([`Peering::presented`]). Both go to the
+/// one core decision, which counts a proof only for its exact resource and
+/// subject: a presented proof is evidence like a stored one, and nothing
+/// else. An undecided outcome names the blobs whose arrival could change it.
 pub(crate) fn admits(
     collection: &CollectionSnapshot,
     reader: &impl BlobStoreGet,
     peer: PeerId,
     write: bool,
-) -> QuorumOutcome {
+    presented: &[KeyedCapabilityProof],
+) -> QuorumOutcome<RawHash> {
+    let stored = collection.keyed_proofs();
+    let mut proofs = stored.to_vec();
+    proofs.extend(
+        presented
+            .iter()
+            .filter(|proof| !stored.contains(proof))
+            .cloned(),
+    );
     crate::peer_keys::admits(
         reader,
         collection.repair().collection(),
         peer,
         write,
-        collection.keyed_proofs(),
+        &proofs,
     )
 }
 
@@ -277,29 +293,39 @@ fn flags(
     reader: &impl BlobStoreGet,
     full: bool,
     peer: PeerId,
+    presented: &[KeyedCapabilityProof],
     solicits: bool,
 ) -> Flags {
+    let admitted = |write| {
+        matches!(
+            admits(collection, reader, peer, write, presented),
+            QuorumOutcome::Met
+        )
+    };
     Flags {
-        send: matches!(admits(collection, reader, peer, false), QuorumOutcome::Met),
+        send: admitted(false),
         full,
-        receive: solicits || matches!(admits(collection, reader, peer, true), QuorumOutcome::Met),
+        receive: solicits || admitted(true),
     }
 }
 
-/// The definitions, absent from `reader`, whose arrival could change this
-/// side's [`flags`] towards `peer`.
+/// The blobs, absent from `reader`, whose arrival could change this side's
+/// [`flags`] towards `peer`.
 fn awaiting(
     collection: &CollectionSnapshot,
     reader: &impl BlobStoreGet,
     peer: PeerId,
+    presented: &[KeyedCapabilityProof],
     solicits: bool,
-) -> Vec<CapabilityHandle> {
+) -> Vec<RawHash> {
     let mut handles = Vec::new();
     for write in [false, true] {
         if write && solicits {
             continue;
         }
-        if let QuorumOutcome::Undefined(undefined) = admits(collection, reader, peer, write) {
+        if let QuorumOutcome::Undefined(undefined) =
+            admits(collection, reader, peer, write, presented)
+        {
             handles.extend(undefined);
         }
     }
@@ -322,26 +348,29 @@ fn flows(mine: Flags, theirs: Flags) -> bool {
 }
 
 /// This side's answer to a request from `peer` with `theirs`: its own flags
-/// if it admits the peering, else the definitions whose arrival could.
+/// if it admits the peering, else the blobs whose arrival could.
 fn decide(
     collection: Option<&CollectionSnapshot>,
     reader: &impl BlobStoreGet,
     full: bool,
     peer: PeerId,
+    presented: &[KeyedCapabilityProof],
     theirs: Flags,
     solicits: bool,
-) -> Result<Flags, Vec<CapabilityHandle>> {
+) -> Result<Flags, Vec<RawHash>> {
     let Some(collection) = collection else {
         return Err(Vec::new());
     };
     let mut undefined = Vec::new();
-    let mut outcomes = vec![admits(collection, reader, peer, false)];
+    let mut outcomes = vec![admits(collection, reader, peer, false, presented)];
     if theirs.send {
-        outcomes.push(admits(collection, reader, peer, true));
+        outcomes.push(admits(collection, reader, peer, true, presented));
     }
     for outcome in outcomes {
         match outcome {
-            QuorumOutcome::Met => return Ok(flags(collection, reader, full, peer, solicits)),
+            QuorumOutcome::Met => {
+                return Ok(flags(collection, reader, full, peer, presented, solicits));
+            }
             QuorumOutcome::Unmet => {}
             QuorumOutcome::Undefined(handles) => undefined.extend(handles),
         }
@@ -349,19 +378,31 @@ fn decide(
     Err(undefined)
 }
 
-/// The fetch of the definitions a request from `peer` waits for, if any.
+/// The fetch of the blobs a request from `peer` waits for, if any: the
+/// definitions, keys and signatures its evidence needs, asked first of the
+/// peer, which held them to present its proofs, then of the proofs' root and
+/// delegates. Each blob lands by its handle or not at all, and its arrival
+/// revisits the refused request ([`Peerings::observe`]).
 fn wanted(
     peer: PeerId,
-    undefined: &[CapabilityHandle],
-    presented: &[CapabilityProof],
+    undefined: &[RawHash],
+    presented: &[KeyedCapabilityProof],
 ) -> Option<Fetch> {
-    let definitions = undefined
-        .iter()
-        .map(|handle| handle.raw)
-        .collect::<BTreeSet<_>>();
-    (!definitions.is_empty()).then(|| Fetch {
-        blobs: definitions.into_iter().collect(),
-        sources: sources(peer, presented),
+    let blobs = undefined.iter().copied().collect::<BTreeSet<_>>();
+    (!blobs.is_empty()).then(|| {
+        // The presenter first; v5 proofs, retired as credentials, add none.
+        let mut sources = sources(peer, &[]);
+        for proof in presented {
+            for participant in Grant::Keyed(proof.clone()).participants() {
+                if !sources.contains(&participant) {
+                    sources.push(participant);
+                }
+            }
+        }
+        Fetch {
+            blobs: blobs.into_iter().collect(),
+            sources,
+        }
     })
 }
 
@@ -442,7 +483,10 @@ pub(crate) fn candidate_order(
     let mut ranked = keys
         .iter()
         .map(|key| {
-            let reads = matches!(admits(collection, reader, *key, false), QuorumOutcome::Met);
+            let reads = matches!(
+                admits(collection, reader, *key, false, &[]),
+                QuorumOutcome::Met
+            );
             ((if reads { 1 } else { 2 }, rank(key)), *key)
         })
         .chain(
@@ -459,45 +503,6 @@ pub(crate) fn candidate_order(
     ranked.into_iter().map(|(_, key)| key).collect()
 }
 
-/// Every prefix of C's evidence proofs that names `local`, truncated there,
-/// by proof id: the signed chain that key holds, without later delegates.
-/// Resource, root and the kept signatures are the proof's own bytes, so a
-/// prefix of valid evidence is valid evidence too.
-///
-/// v5 credentials name an Ed25519 key. A node is a key handle on `/38`, so it
-/// presents none ([`Peerings::credentials`]); this stays for the tests of the
-/// retired v5 credential exchange.
-#[cfg(test)]
-fn naming(
-    evidence: &crate::collection_activation::CollectionAuthorizationEvidencePatch,
-    local: VerifyingKey,
-) -> BTreeMap<RawHash, CapabilityProof> {
-    let mut naming = BTreeMap::new();
-    for proof in evidence.proofs() {
-        for prefix in proof.prefixes() {
-            if prefix.subject() == local {
-                let prefix = prefix.to_proof();
-                naming.entry(prefix.id().raw).or_insert(prefix);
-            }
-        }
-    }
-    naming
-}
-
-/// This side's credentials for C: every prefix of C's evidence proofs that
-/// names `local`, truncated there, in proof-id order, at most
-/// [`MAX_PROOFS_PER_EXCHANGE`]. Test-only, as [`naming`].
-#[cfg(test)]
-pub(crate) fn credentials(
-    evidence: &crate::collection_activation::CollectionAuthorizationEvidencePatch,
-    local: VerifyingKey,
-) -> Vec<CapabilityProof> {
-    naming(evidence, local)
-        .into_values()
-        .take(MAX_PROOFS_PER_EXCHANGE)
-        .collect()
-}
-
 impl<R: BlobStoreGet + Clone> Peerings<R> {
     pub(crate) fn new(local: PeerId) -> Self {
         Self {
@@ -512,8 +517,8 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         }
     }
 
-    /// The definitions refused requests wait for since the last call, each
-    /// to be fetched from the asker, then from its credentials' root and
+    /// The blobs refused requests wait for since the last call, each to be
+    /// fetched from the asker, then from its credentials' root and
     /// delegated keys.
     pub(crate) fn take_wanted(&mut self) -> Vec<Fetch> {
         std::mem::take(&mut self.wanted)
@@ -659,14 +664,14 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                             && peering
                                 .awaiting
                                 .iter()
-                                .any(|handle| snapshot.get_blob(&handle.raw).is_some()))
+                                .any(|handle| snapshot.get_blob(handle).is_some()))
                         || peering.refused.as_ref().is_some_and(|(_, refusal)| {
                             refusal
                                 .as_ref()
                                 .err()
                                 .into_iter()
                                 .flatten()
-                                .any(|handle| snapshot.get_blob(&handle.raw).is_some())
+                                .any(|handle| snapshot.get_blob(handle).is_some())
                         })
                 })
                 .map(|(id, _)| *id)
@@ -796,8 +801,13 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                         let writes = || {
                             self.snapshot.as_ref().is_some_and(|snapshot| {
                                 snapshot.collection(collection).is_some_and(|local| {
-                                    let admitted =
-                                        admits(&local, snapshot.store(), link.peer(), true);
+                                    let admitted = admits(
+                                        &local,
+                                        snapshot.store(),
+                                        link.peer(),
+                                        true,
+                                        &peering.presented,
+                                    );
                                     matches!(admitted, QuorumOutcome::Met)
                                 })
                             })
@@ -964,32 +974,29 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         }
     }
 
-    /// Keep the credentials that are evidence for C and name the peer.
+    /// Keep the presented keyed proofs that are over exactly C and end at
+    /// the authenticated peer, at most [`MAX_PROOFS_PER_EXCHANGE`] per
+    /// peering. Nothing is verified here: the proofs are only ever counted
+    /// by the core decision, which verifies each for the request it decides
+    /// ([`admits`]). A proof delegating on past the peer is not the peer's
+    /// credential, and is dropped.
     fn present(
         &mut self,
         collection: CollectionHandle,
         link: &Link,
-        credentials: Vec<CapabilityProof>,
+        credentials: Vec<KeyedCapabilityProof>,
     ) {
-        let Some(local) = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.collection(collection))
-        else {
-            return;
-        };
-        let evidence = local.repair().authorization_evidence();
-        let peer = link.peer();
+        let resource = CapabilityResource::from(collection);
+        let peer = Inline::new(link.peer());
         let peering = self.peering(collection, link.id());
         for proof in credentials {
             if peering.presented.len() >= MAX_PROOFS_PER_EXCHANGE {
                 break;
             }
-            let valid = proof
-                .prefixes()
-                .any(|prefix| crate::peer_keys::ed25519_handle(&prefix.subject()) == peer)
-                && evidence.validate_proof(&proof).is_ok();
-            if valid && !peering.presented.contains(&proof) {
+            if proof.resource() == resource
+                && proof.subject() == peer
+                && !peering.presented.contains(&proof)
+            {
                 peering.presented.push(proof);
             }
         }
@@ -1013,14 +1020,33 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         // Only this side's own choice of the peer makes it receive from a
         // peer that may not WRITE: the peer's request or invitation creates
         // none, and an invitation answers a choice that stands.
-        let decision = decide(
+        let decision = match decide(
             local.as_deref(),
             snapshot.store(),
             full,
             link.peer(),
+            &peering.presented,
             theirs,
             peering.solicits,
-        );
+        ) {
+            // An invitation answers this side's own request, which stands:
+            // the peer admitted this side after refusing it. This side takes
+            // what it asked for, and sends only where it admits the peer.
+            Err(_) if invitation && peering.solicits => local
+                .as_deref()
+                .map(|local| {
+                    flags(
+                        local,
+                        snapshot.store(),
+                        full,
+                        link.peer(),
+                        &peering.presented,
+                        true,
+                    )
+                })
+                .ok_or_else(Vec::new),
+            decision => decision,
+        };
         // It crosses the UNPEER that withdrew this side's request, which would
         // end the peering at the peer.
         let withdrawn = peering.owed && matches!(peering.side, Side::Idle);
@@ -1044,8 +1070,13 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     peering.refused_by_them = None;
                 }
                 if let Some(local) = &local {
-                    peering.awaiting =
-                        awaiting(local, snapshot.store(), link.peer(), peering.solicits);
+                    peering.awaiting = awaiting(
+                        local,
+                        snapshot.store(),
+                        link.peer(),
+                        &peering.presented,
+                        peering.solicits,
+                    );
                 }
             }
             decision => {
@@ -1104,9 +1135,16 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     snapshot.store(),
                     full,
                     link.peer(),
+                    &peering.presented,
                     peering.solicits,
                 );
-                peering.awaiting = awaiting(local, snapshot.store(), link.peer(), peering.solicits);
+                peering.awaiting = awaiting(
+                    local,
+                    snapshot.store(),
+                    link.peer(),
+                    &peering.presented,
+                    peering.solicits,
+                );
                 if current != mine {
                     mine = current;
                     link.send(Frame::PeerFlags {
@@ -1134,6 +1172,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     snapshot.store(),
                     full,
                     link.peer(),
+                    &peering.presented,
                     theirs,
                     peering.solicits,
                 ) {
@@ -1197,8 +1236,27 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                 theirs,
             } if !invitation && !peering.solicits => {
                 peering.solicits = true;
-                let current = flags(&local, snapshot.store(), full, link.peer(), true);
-                peering.awaiting = awaiting(&local, snapshot.store(), link.peer(), true);
+                // Now this side's choice: it presents its credentials there.
+                if !credentials.is_empty() {
+                    for frame in credential_frames(collection, &credentials) {
+                        link.send(frame);
+                    }
+                }
+                let current = flags(
+                    &local,
+                    snapshot.store(),
+                    full,
+                    link.peer(),
+                    &peering.presented,
+                    true,
+                );
+                peering.awaiting = awaiting(
+                    &local,
+                    snapshot.store(),
+                    link.peer(),
+                    &peering.presented,
+                    true,
+                );
                 if current != mine {
                     link.send(Frame::PeerFlags {
                         collection,
@@ -1229,10 +1287,25 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             snapshot.store(),
             full,
             link.peer(),
+            &peering.presented,
             peering.solicits,
         );
-        peering.awaiting = awaiting(&local, snapshot.store(), link.peer(), peering.solicits);
-        for frame in request_frames(collection, mine, invitation, &credentials) {
+        peering.awaiting = awaiting(
+            &local,
+            snapshot.store(),
+            link.peer(),
+            &peering.presented,
+            peering.solicits,
+        );
+        // A prefix shows the chain above this node: it goes only to a peer
+        // this side chose to request C from. An invitation serving the
+        // peer's own request presents nothing.
+        let credentials = if peering.solicits {
+            &credentials[..]
+        } else {
+            &[]
+        };
+        for frame in request_frames(collection, mine, invitation, credentials) {
             link.send(frame);
         }
         peering.side = Side::Asked {
@@ -1246,12 +1319,24 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         self.changed = true;
     }
 
-    /// This side's credentials for C: none. v5 proofs name Ed25519 keys and
-    /// this node is a key handle, so no v5 proof names it, and the decision
-    /// reads no presented proof. v6 credentials need the stored and exchanged
-    /// keyed proof forest.
-    fn credentials(&self, _collection: &CollectionSnapshot) -> Vec<CapabilityProof> {
-        Vec::new()
+    /// This side's credentials for C: every keyed proof C's observation
+    /// pinned that names this node, cut where it first does
+    /// ([`KeyedCapabilityProof::prefix_to`]), in proof-id order, at most
+    /// [`MAX_PROOFS_PER_EXCHANGE`]. The signed chain that reaches this node
+    /// and nothing past it: no onward delegation, no other grant. Pinned
+    /// means its definitions, keys and signatures are resident here, so a
+    /// receiver missing any can fetch them from this node.
+    fn credentials(&self, collection: &CollectionSnapshot) -> Vec<KeyedCapabilityProof> {
+        let local = Inline::new(self.local);
+        collection
+            .keyed_proofs()
+            .iter()
+            .filter_map(|proof| proof.prefix_to(local))
+            .map(|prefix| (prefix.id().raw, prefix))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .take(MAX_PROOFS_PER_EXCHANGE)
+            .collect()
     }
 
     /// A digest of [`Self::credentials`], to notice a change.
@@ -1263,8 +1348,10 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         *hasher.finalize().as_bytes()
     }
 
-    /// Send this side's credentials for C to C's neighbours and to keys that
-    /// refused its request.
+    /// Send this side's credentials for C to the peers it chose to request C
+    /// from ([`Peering::solicits`]), refused or not: a prefix shows the chain
+    /// above this node, and a peer that only asked this side, or was only
+    /// found as a provider, is shown none.
     fn send_credentials(&mut self, collection: CollectionHandle, local: &CollectionSnapshot) {
         let Some(mesh) = self.meshes.get(&collection.raw) else {
             return;
@@ -1272,7 +1359,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         let targets = mesh
             .peerings
             .iter()
-            .filter(|(_, peering)| !matches!(peering.side, Side::Idle) || peering.refused_by_them.is_some())
+            .filter(|(_, peering)| peering.solicits)
             .filter_map(|(id, _)| self.links.get(id))
             .collect::<Vec<_>>();
         if targets.is_empty() {
@@ -1457,7 +1544,14 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             return false;
         };
         let current = match &local {
-            Some((snapshot, local)) => flags(local, snapshot.store(), full, link.peer(), false),
+            Some((snapshot, local)) => flags(
+                local,
+                snapshot.store(),
+                full,
+                link.peer(),
+                &peering.presented,
+                false,
+            ),
             None => Flags {
                 receive: false,
                 ..mine
@@ -1469,7 +1563,13 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         }
         peering.solicits = false;
         if let Some((snapshot, local)) = &local {
-            peering.awaiting = awaiting(local, snapshot.store(), link.peer(), false);
+            peering.awaiting = awaiting(
+                local,
+                snapshot.store(),
+                link.peer(),
+                &peering.presented,
+                false,
+            );
         }
         if current != mine {
             link.send(Frame::PeerFlags {
@@ -1805,7 +1905,10 @@ mod tests {
     use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
     use triblespace_core::blob::{Blob, IntoBlob};
     use triblespace_core::capability::policy::resource_policy;
-    use triblespace_core::capability::{CapabilityResource, capability_action};
+    use triblespace_core::capability::{
+        CapabilityHandle, CapabilityProof, CapabilityResource, capability_action,
+        capability_delegate_action,
+    };
     use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
     use triblespace_core::collection::{
         ACTION_READ, AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
@@ -2058,6 +2161,37 @@ mod tests {
             self.observe();
         }
 
+        /// Land what this node's refused requests wait for, as fetching it
+        /// from `presenter` would: each wanted blob must be one of `grant`'s,
+        /// and is asked of `presenter` first. Observes, and returns the
+        /// blobs landed.
+        fn land_wanted(&mut self, grant: &KeyedGrant, presenter: PeerId) -> Vec<RawHash> {
+            use triblespace_core::signing::{SigningPublicKey, SigningSignature};
+            let mut landed = Vec::new();
+            for fetch in self.peerings.take_wanted() {
+                assert_eq!(fetch.sources.first(), Some(&presenter), "{fetch:?}");
+                for blob in fetch.blobs {
+                    let store = &mut self.pile.store;
+                    if let Some(key) = grant.keys.iter().find(|key| key.get_handle().raw == blob) {
+                        store.put::<SigningPublicKey, _>(key.clone()).unwrap();
+                    } else if grant.signature.get_handle().raw == blob {
+                        store
+                            .put::<SigningSignature, _>(grant.signature.clone())
+                            .unwrap();
+                    } else if grant.definition.get_handle().raw == blob {
+                        store
+                            .put::<SimpleArchive, _>(grant.definition.clone())
+                            .unwrap();
+                    } else {
+                        panic!("wanted a blob the presented grant does not reference");
+                    }
+                    landed.push(blob);
+                }
+            }
+            self.observe();
+            landed
+        }
+
         fn observe(&mut self) {
             let snapshot = self.pile.snapshot();
             self.peerings.observe(snapshot);
@@ -2124,7 +2258,8 @@ mod tests {
     }
 
     use crate::recon::{
-        FRAME_PEER_ACCEPT, FRAME_PEER_FLAGS, FRAME_PEER_REFUSE, FRAME_PEER_REQUEST, FRAME_UNPEER,
+        FRAME_CREDENTIAL, FRAME_PEER_ACCEPT, FRAME_PEER_FLAGS, FRAME_PEER_REFUSE,
+        FRAME_PEER_REQUEST, FRAME_UNPEER,
     };
 
     /// The owner selects C and asks a reader that holds C without selecting
@@ -2559,9 +2694,16 @@ mod tests {
 
     /// A request refused for want of credentials is followed by an
     /// invitation once the asker's credential reaches the refuser. Under
-    /// `/38` the asker presents none (v5 credentials name Ed25519 keys and
-    /// are retired): its keyed grant reaches the refuser as grant gossip
-    /// lands it, and the refuser invites it back.
+    /// `/38` the asker presents its keyed grant itself: once it learns the
+    /// grant it sends it, cut at itself, to the key that refused it, which
+    /// fetches the signature and keys the proof needs from the asker and
+    /// invites it back. The refuser never stores the grant: it counts in
+    /// memory, for this peering only.
+    ///
+    /// Before keyed presentation the reader sent nothing here and the
+    /// owner was seeded with the grant by hand, standing in for gossip: a
+    /// node with its own READ had no way to show it. Now the credential
+    /// frame is the route, and the owner's store stays without the grant.
     #[test]
     fn an_invitation_follows_a_later_credential() {
         let mut owner = Node::new(5);
@@ -2578,16 +2720,41 @@ mod tests {
             kinds(&carried),
             [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_REFUSE)]
         );
+        assert!(
+            owner.peerings.take_wanted().is_empty(),
+            "nothing presented yet"
+        );
 
-        // Only the reader learns its grant: it tells the refuser nothing.
+        // Only the reader learns its grant, and presents it to the refuser.
         let read = keyed(&owner.key, &reader.key, false, collection);
         reader.learn_keyed(&read);
         let carried = carry(&mut reader, &mut owner, &mut wire);
-        assert_eq!(kinds(&carried), []);
+        assert_eq!(kinds(&carried), [("left", FRAME_CREDENTIAL)]);
+        assert_eq!(
+            carried[0].1,
+            Frame::Credential {
+                collection,
+                credentials: vec![read.proof.clone()],
+            }
+        );
 
-        // The grant reaches the refuser.
-        owner.learn_keyed(&read);
-        let carried = carry(&mut reader, &mut owner, &mut wire);
+        // The refuser lacks the grant's signature (and may lack keys): it
+        // fetches them from the reader, and each arrival retries the
+        // refused request.
+        let mut landed = Vec::new();
+        let mut carried = Vec::new();
+        for _ in 0..4 {
+            let more = owner.land_wanted(&read, reader.id());
+            carried.extend(carry(&mut reader, &mut owner, &mut wire));
+            if more.is_empty() {
+                break;
+            }
+            landed.extend(more);
+        }
+        assert!(
+            landed.contains(&read.signature.get_handle().raw),
+            "{landed:?}"
+        );
         assert_eq!(
             kinds(&carried),
             [("right", FRAME_PEER_REQUEST), ("left", FRAME_PEER_ACCEPT)]
@@ -2614,6 +2781,118 @@ mod tests {
                 "an invitation counts as inbound on both sides"
             );
         }
+        let stored = owner.pile.snapshot();
+        assert!(
+            stored
+                .collection(collection)
+                .unwrap()
+                .keyed_proofs()
+                .is_empty(),
+            "presented, never stored"
+        );
+    }
+
+    /// The decisive case for presentation: an authenticated reader holding
+    /// its own keyed READ asks a server that stores no grant for it and has
+    /// no other route to one (no gossip runs here). The request carries the
+    /// reader's proof and nothing else; the server fetches what the proof
+    /// needs from the reader and invites it. A peer presenting only WRITE
+    /// is refused for READ: the decision is core's, on the exact action.
+    #[test]
+    fn a_presented_read_credential_admits_where_no_grant_is_stored() {
+        let mut server = Node::new(110);
+        let mut reader = Node::new(111);
+        let mut writer = Node::new(112);
+        // C's root is no node here: the server is neither root nor grantee,
+        // holds none of the grant's blobs beyond C's descriptor, and the
+        // reader admits it to nothing.
+        let root = key(113);
+        let bindings = root_bindings(&[&root], &[&root]);
+        let collection = server.hold_bound(bindings.clone());
+        assert_eq!(reader.hold_bound(bindings.clone()), collection);
+        assert_eq!(writer.hold_bound(bindings), collection);
+        let read = keyed(&root, &reader.key, false, collection);
+        reader.learn_keyed(&read);
+        let write = keyed(&root, &writer.key, true, collection);
+        writer.learn_keyed(&write);
+        for node in [&mut server, &mut reader, &mut writer] {
+            node.select(collection, true);
+        }
+        // Each finds the server as a provider of C; C's root is dialled.
+        reader.peerings.providers(collection, vec![server.id()]);
+        writer.peerings.providers(collection, vec![server.id()]);
+        let mut to_reader = connect(&mut reader, &mut server, 1);
+        assert_eq!(
+            reader.peerings.fill(crate::clock::mono_now()),
+            [pq_id(&root)]
+        );
+        let carried = carry(&mut reader, &mut server, &mut to_reader);
+        assert_eq!(
+            kinds(&carried),
+            [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_REFUSE)]
+        );
+        let Frame::PeerRequest { credentials, .. } = &carried[0].1 else {
+            unreachable!()
+        };
+        assert_eq!(
+            credentials,
+            &[read.proof.clone()],
+            "its own grant, nothing else"
+        );
+
+        let mut landed = Vec::new();
+        let mut carried = Vec::new();
+        for _ in 0..4 {
+            let more = server.land_wanted(&read, reader.id());
+            carried.extend(carry(&mut reader, &mut server, &mut to_reader));
+            if more.is_empty() {
+                break;
+            }
+            landed.extend(more);
+        }
+        assert!(
+            landed.contains(&read.signature.get_handle().raw),
+            "{landed:?}"
+        );
+        assert_eq!(
+            kinds(&carried),
+            [("right", FRAME_PEER_REQUEST), ("left", FRAME_PEER_ACCEPT)]
+        );
+        let serving = peering(&server, reader.id()).unwrap();
+        assert!(
+            serving.peered && serving.sends && !serving.receives,
+            "{serving:?}"
+        );
+        // The reader takes the invitation as the answer to its own request:
+        // it receives, and sends the server nothing it does not admit.
+        let served = peering(&reader, server.id()).unwrap();
+        assert!(
+            served.peered && served.receives && !served.sends,
+            "{served:?}"
+        );
+        let stored = server.pile.snapshot();
+        assert!(
+            stored
+                .collection(collection)
+                .unwrap()
+                .keyed_proofs()
+                .is_empty(),
+            "presented, never stored"
+        );
+
+        // A WRITE grant presented for a read is no READ: the writer is
+        // admitted only to push, and the server never sends it C.
+        let mut to_writer = connect(&mut writer, &mut server, 2);
+        writer.peerings.fill(crate::clock::mono_now());
+        carry(&mut writer, &mut server, &mut to_writer);
+        for _ in 0..4 {
+            if server.land_wanted(&write, writer.id()).is_empty() {
+                break;
+            }
+            carry(&mut writer, &mut server, &mut to_writer);
+        }
+        let pushing = peering(&server, writer.id()).unwrap();
+        assert!(!pushing.sends, "{pushing:?}");
     }
 
     /// Proofs the acceptor learns later, from another peer, change what it
@@ -2958,53 +3237,188 @@ mod tests {
         }
     }
 
-    /// Credentials are computed on demand from C's evidence: every prefix
-    /// naming this node, truncated there, in proof-id order. They are the
-    /// exact bytes the base subject index handed out for the same store
-    /// (digest recorded from base f2a2b5a1 output).
+    /// The proofs a frame from this side presents.
+    fn presented_in(carried: &[(&'static str, Frame)], side: &str) -> Vec<KeyedCapabilityProof> {
+        carried
+            .iter()
+            .filter(|(from, _)| *from == side)
+            .flat_map(|(_, frame)| match frame {
+                Frame::PeerRequest { credentials, .. } | Frame::Credential { credentials, .. } => {
+                    credentials.clone()
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// A prefix shows the chain above its holder, so a node presents it only
+    /// to a peer it chose to request C from. A peer that asked it (one that
+    /// found it as a provider of C) gets none when the node's credentials
+    /// change, nor does one it invites back; the peer it then asks does.
     #[test]
-    fn credentials_are_the_prefixes_naming_this_node_byte_for_byte() {
-        let mut node = Node::new(100);
-        let [root, a, b, c] = [101, 102, 103, 104].map(key);
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(root.verifying_key()),
-            AdmissionPolicy::direct(root.verifying_key()),
-        );
-        let collection = node.hold(policy);
-        let (delegable, _) = delegable_read_and_empty(&mut node);
-        let direct = grant(&root, &a, read_capability(), collection);
-        let through_b = grant(&root, &b, delegable, collection)
-            .delegate(&b, read_capability(), a.verifying_key())
-            .unwrap();
-        let past_a = grant(&root, &a, delegable, collection)
-            .delegate(&a, read_capability(), c.verifying_key())
-            .unwrap();
-        let unrelated = grant(&root, &c, read_capability(), collection);
-        for proof in [direct, through_b, past_a, unrelated] {
-            node.learn(proof);
+    fn credentials_go_only_to_a_peer_this_side_requested_c_from() {
+        let mut server = Node::new(120);
+        let mut holder = Node::new(121);
+        let mut asker = Node::new(122);
+        let mut invited = Node::new(123);
+        let bindings = root_bindings(&[&server.key], &[&server.key]);
+        let collection = server.hold_bound(bindings.clone());
+        for node in [&mut holder, &mut asker, &mut invited] {
+            assert_eq!(node.hold_bound(bindings.clone()), collection);
         }
-        let snapshot = node.peerings.snapshot.clone().unwrap();
-        let local = snapshot.collection(collection).unwrap();
-        let evidence = local.repair().authorization_evidence();
-        let credentials = credentials(evidence, a.verifying_key());
-        let mut hasher = blake3::Hasher::new();
-        for proof in &credentials {
-            hasher.update(&proof.id().raw);
-            hasher.update(proof.as_bytes());
+        // The holder admits the asker, whose grant it stores; not yet the
+        // one it will invite.
+        let to_asker = keyed(&server.key, &asker.key, false, collection);
+        holder.learn_keyed(&to_asker);
+        asker.learn_keyed(&to_asker);
+        for node in [&mut server, &mut holder, &mut asker, &mut invited] {
+            node.select(collection, true);
         }
-        assert_eq!(credentials.len(), 3, "the direct grant, through B and the prefix of A's own grant");
-        assert!(credentials.windows(2).all(|pair| pair[0].id().raw < pair[1].id().raw));
-        for proof in &credentials {
-            let last = proof.prefixes().last().unwrap().subject();
-            assert_eq!(last, a.verifying_key(), "truncated at A");
-        }
-        // blake3 over (id, bytes) of the base subject index's output for this
-        // store, `proofs_naming(a).take(MAX_PROOFS_PER_EXCHANGE)` at f2a2b5a1
-        // with this file's fixture, recorded before that index was removed.
+        // Both find the holder as a provider and ask it.
+        asker.peerings.providers(collection, vec![holder.id()]);
+        invited.peerings.providers(collection, vec![holder.id()]);
+        let mut from_asker = connect(&mut asker, &mut holder, 1);
+        let mut from_invited = connect(&mut invited, &mut holder, 2);
+        asker.peerings.fill(crate::clock::mono_now());
+        invited.peerings.fill(crate::clock::mono_now());
+        let carried = carry(&mut asker, &mut holder, &mut from_asker);
         assert_eq!(
-            hex::encode(hasher.finalize().as_bytes()),
-            "5d35088bff8ec4fba4a1c995e436b178a8c4e2bde92bd20f731001596e0344cd"
+            kinds(&carried),
+            [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_ACCEPT)]
         );
+        let carried = carry(&mut invited, &mut holder, &mut from_invited);
+        assert_eq!(
+            kinds(&carried),
+            [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_REFUSE)]
+        );
+
+        // The holder learns its own READ, and the invited peer's: it invites
+        // that peer back, and its credentials change. Neither peer is one it
+        // chose: neither is shown the holder's chain.
+        let own = keyed(&server.key, &holder.key, false, collection);
+        let to_invited = keyed(&server.key, &invited.key, false, collection);
+        holder.learn_keyed(&own);
+        holder.learn_keyed(&to_invited);
+        let carried = carry(&mut asker, &mut holder, &mut from_asker);
+        assert!(
+            presented_in(&carried, "right").is_empty(),
+            "{:?}",
+            kinds(&carried)
+        );
+        let carried = carry(&mut invited, &mut holder, &mut from_invited);
+        assert!(
+            carried.iter().any(|(side, frame)| *side == "right"
+                && matches!(
+                    frame,
+                    Frame::PeerRequest {
+                        invitation: true,
+                        ..
+                    }
+                )),
+            "{:?}",
+            kinds(&carried)
+        );
+        assert!(
+            presented_in(&carried, "right").is_empty(),
+            "the invitation shows nothing"
+        );
+
+        // The peer the holder asks is shown its chain, cut at the holder.
+        let mut to_server = connect(&mut holder, &mut server, 3);
+        holder
+            .peerings
+            .ask(collection, &to_server.to_right.clone(), false);
+        let carried = carry(&mut holder, &mut server, &mut to_server);
+        assert_eq!(presented_in(&carried, "left"), [own.proof]);
+    }
+
+    /// Credentials are computed on demand from the keyed proofs C's
+    /// observation pinned: each naming this node, cut where it does, in
+    /// proof-id order. A chain delegating on past this node goes out as its
+    /// prefix, and a grant naming only another key does not go out. A
+    /// receiver keeps only proofs over exactly C that end at the peer.
+    #[test]
+    fn credentials_are_the_keyed_prefixes_ending_at_this_node() {
+        use triblespace_core::repo::KeyedProofStore;
+        use triblespace_core::signing::{Signer, SigningSignature};
+        let mut node = Node::new(100);
+        let mut peer = Node::new(105);
+        let [root, other] = [101, 104].map(key);
+        let bindings = root_bindings(&[&root], &[&root]);
+        let collection = node.hold_bound(bindings.clone());
+        assert_eq!(peer.hold_bound(bindings), collection);
+        let direct = keyed(&root, &node.key, false, collection);
+        let unrelated = keyed(&root, &other, false, collection);
+        // root -> node, which may delegate READ, -> other.
+        let delegable = entity! { capability_delegate_action: ACTION_READ }
+            .facts()
+            .clone()
+            .to_blob();
+        let pq = |key: &SigningKey| Signer::ml_dsa_44_from_seed(&key.to_bytes()).unwrap();
+        let (first, first_signature) = KeyedCapabilityProof::new(
+            CapabilityResource::from(collection),
+            &pq(&root),
+            delegable.get_handle(),
+            pq(&node.key).public_key().get_handle(),
+        )
+        .unwrap();
+        for grant in [&direct, &unrelated] {
+            node.learn_keyed(grant);
+        }
+        {
+            let store = &mut node.pile.store;
+            store.put::<SimpleArchive, _>(delegable.clone()).unwrap();
+            store.put::<SigningSignature, _>(first_signature).unwrap();
+        }
+        let (past, second_signature) = first
+            .delegate(
+                &node.pile.store.snapshot().unwrap(),
+                &pq(&node.key),
+                direct.definition.get_handle(),
+                pq(&other).public_key().get_handle(),
+            )
+            .unwrap();
+        {
+            let store = &mut node.pile.store;
+            store.put::<SigningSignature, _>(second_signature).unwrap();
+            store.insert_keyed_proof(&past).unwrap();
+        }
+        node.select(collection, true);
+        let snapshot = node.peerings.snapshot.clone().unwrap();
+        let local = snapshot.selected(collection).unwrap();
+        assert_eq!(local.keyed_proofs().len(), 3, "all three are pinned");
+
+        let credentials = node.peerings.credentials(&local);
+        let mut expected = vec![direct.proof.clone(), first.clone()];
+        expected.sort_by_key(|proof| proof.id().raw);
+        assert_eq!(
+            credentials, expected,
+            "the direct grant and the prefix ending here"
+        );
+        assert_eq!(past.prefix_to(Inline::new(node.id())), Some(first.clone()));
+        assert!(
+            credentials
+                .iter()
+                .all(|proof| proof.subject() == Inline::new(node.id())),
+            "no onward delegation, no other grant"
+        );
+
+        // The receiver drops what does not end at the presenter, or is
+        // over another resource.
+        let elsewhere = keyed(&root, &node.key, false, CollectionHandle::new([0x5A; 32]));
+        let wire = connect(&mut node, &mut peer, 1);
+        peer.peerings.present(
+            collection,
+            &wire.to_left,
+            vec![
+                past,
+                elsewhere.proof,
+                direct.proof.clone(),
+                direct.proof.clone(),
+            ],
+        );
+        let kept = &peer.peerings.meshes[&collection.raw].peerings[&1].presented;
+        assert_eq!(kept, &[direct.proof]);
     }
 
     /// One neighbour slot per collection is reserved for participants named
@@ -3126,8 +3540,14 @@ mod tests {
         assert_eq!(pq_id(&reader), reader_id);
         assert_eq!(pq_id(&writer), writer_id);
         assert_eq!(order(&snapshot), [reader_id, writer_id]);
-        assert!(matches!(admits(&local, snapshot.store(), writer_id, false), QuorumOutcome::Unmet));
-        assert!(matches!(admits(&local, snapshot.store(), writer_id, true), QuorumOutcome::Met));
+        assert!(matches!(
+            admits(&local, snapshot.store(), writer_id, false, &[]),
+            QuorumOutcome::Unmet
+        ));
+        assert!(matches!(
+            admits(&local, snapshot.store(), writer_id, true, &[]),
+            QuorumOutcome::Met
+        ));
     }
 
     /// An owner that selects C, which `grantees` may READ: each is an
@@ -3699,11 +4119,11 @@ mod tests {
         let (mut node, collection) = owner(100..103);
         let mut end = open(&mut node, 100, 100);
         let others = [open(&mut node, 101, 101), open(&mut node, 102, 102)];
+        let proof = keyed(&key(100), &key(101), false, collection).proof;
         let asked = asked_at(&mut node, collection, &mut end, &others, |node, link| {
             refuse(node, collection, link);
             unpeer(node, collection, link);
-            let proof = grant(&key(100), &key(101), read_capability(), collection);
-            let frames = credential_frames(collection, &[proof]);
+            let frames = credential_frames(collection, std::slice::from_ref(&proof));
             for frame in frames {
                 node.peerings.event(ReconEvent::Frame(link.clone(), frame));
             }

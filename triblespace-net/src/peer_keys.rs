@@ -23,8 +23,8 @@ use std::sync::{Mutex, OnceLock};
 
 use anybytes::Bytes;
 use triblespace_core::blob::{Blob, BlobEncoding, TryFromBlob};
+use triblespace_core::capability::QuorumOutcome;
 use triblespace_core::capability::keyed::KeyedCapabilityProof;
-use triblespace_core::capability::{CapabilityHandle, QuorumOutcome};
 use triblespace_core::collection::successor::{AdmissionDependency, decide_authenticated_peer};
 use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionHandle};
 use triblespace_core::inline::encodings::hash::Handle;
@@ -32,6 +32,7 @@ use triblespace_core::inline::{Inline, InlineEncoding};
 use triblespace_core::repo::BlobStoreGet;
 use triblespace_core::signing::{SCHEME_ED25519, SigningPublicKey};
 
+use crate::protocol::RawHash;
 use crate::transport::PeerId;
 
 /// Keys kept at most before a new key drops every key no connection pins.
@@ -119,19 +120,20 @@ pub(crate) fn ed25519_handle(key: &ed25519_dalek::VerifyingKey) -> PeerId {
 /// [`decide_authenticated_peer`] on that exact collection and action, with the
 /// peer's authenticated key read beside `reader`. Only `Met` admits.
 ///
-/// The portable v6 proof forest is not stored or exchanged yet, so no proof
-/// is supplied: an explicit Open policy for the action, or the peer being an
-/// ML-DSA-44 root of a quorum it alone satisfies, are what can admit it now.
-/// v5 Ed25519 proofs name keys, not handles, and add nothing. An undecided
-/// outcome names the capability definitions whose arrival could change it;
-/// other missing inputs (descriptor, key, signature) are not fetched for it.
+/// `keyed` is every keyed proof the caller counts: the ones its observation
+/// pinned, and on a peering the ones the peer presented for C
+/// ([`crate::peering::admits`]). Core filters them by exact resource and
+/// subject; this adds no decision of its own. v5 Ed25519 proofs name keys,
+/// not handles, and add nothing. An undecided outcome names the blobs whose
+/// arrival could change it, as raw handles: the descriptor, capability
+/// definitions, keys and signatures a proof needs.
 pub(crate) fn admits<R: BlobStoreGet>(
     reader: &R,
     collection: CollectionHandle,
     peer: PeerId,
     write: bool,
     keyed: &[KeyedCapabilityProof],
-) -> QuorumOutcome {
+) -> QuorumOutcome<RawHash> {
     let action = if write { ACTION_WRITE } else { ACTION_READ };
     let reader = WithKey {
         reader,
@@ -143,11 +145,13 @@ pub(crate) fn admits<R: BlobStoreGet>(
         QuorumOutcome::Undefined(missing) => QuorumOutcome::Undefined(
             missing
                 .into_iter()
-                .filter_map(|dependency| match dependency {
-                    AdmissionDependency::Definition(handle) => Some(handle),
-                    _ => None,
+                .map(|dependency| match dependency {
+                    AdmissionDependency::Descriptor(handle) => handle.raw,
+                    AdmissionDependency::Definition(handle) => handle.raw,
+                    AdmissionDependency::Key(handle) => handle.raw,
+                    AdmissionDependency::Signature(handle) => handle.raw,
                 })
-                .collect::<Vec<CapabilityHandle>>(),
+                .collect(),
         ),
     }
 }

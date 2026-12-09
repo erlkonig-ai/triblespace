@@ -661,7 +661,7 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         });
         flagged.unwrap_or_else(|| {
             matches!(
-                crate::peering::admits(pinned, reader, peer, false),
+                crate::peering::admits(pinned, reader, peer, false, &[]),
                 QuorumOutcome::Met
             )
         })
@@ -691,7 +691,7 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         });
         let writes = || {
             matches!(
-                crate::peering::admits(pinned, reader, peer, true),
+                crate::peering::admits(pinned, reader, peer, true, &[]),
                 QuorumOutcome::Met
             )
         };
