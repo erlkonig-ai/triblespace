@@ -435,6 +435,14 @@ impl<R: KeyedProofRead> KeyedProofRead for ObservedStore<R> {
             .capability_proofs = true;
         self.inner.keyed_proofs(resource)
     }
+
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+        self.tracker
+            .lock()
+            .expect("store dependency tracker is not poisoned")
+            .capability_proofs = true;
+        self.inner.keyed_proof_resources()
+    }
 }
 
 // Keyed claims are foundations of their collection: reading them is an

@@ -304,6 +304,17 @@ impl KeyedProofRead for MemoryStoreSnapshot {
             .cloned()
             .collect())
     }
+
+    /// The proofs are keyed by id, so this walks them all.
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+        // Scratch for this read; the PATCH remains the source.
+        let resources: BTreeSet<CapabilityResource> = self
+            .keyed_proofs
+            .iter_entries_ordered()
+            .map(|(_, proof)| proof.resource())
+            .collect();
+        Ok(resources.into_iter().collect())
+    }
 }
 
 impl crate::repo::KeyedCommitRead for MemoryStoreSnapshot {

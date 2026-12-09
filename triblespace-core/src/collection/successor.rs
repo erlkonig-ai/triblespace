@@ -304,6 +304,39 @@ pub fn ml_dsa_44_quorum_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
         .collect()
 }
 
+/// The root key handles a keyed grant over the resource `descriptor`
+/// describes may start at, for any resource kind.
+///
+/// A descriptor with any collection descriptor entity is read exactly as
+/// [`ml_dsa_44_quorum_roots`] reads it. Any other descriptor's own entity is
+/// the sole entity carrying [`resource_policy`], and its linked ML-DSA-44
+/// quorum bindings give the roots. Two carriers are ambiguous, even with
+/// identical policies, and give none, so an unrelated sibling entity's root
+/// never authorises the resource. Discovery only, as for
+/// [`ml_dsa_44_quorum_roots`]: a listed root conveys no authority.
+pub fn ml_dsa_44_grant_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
+    // Returned to the caller as a transient value; nothing is retained.
+    if exists!(
+        pattern!(descriptor, [{ _?entity @ metadata::tag: super::KIND_COLLECTION_DESCRIPTOR }])
+    ) {
+        return ml_dsa_44_quorum_roots(descriptor);
+    }
+    let mut carriers = find!(
+        resource: Id,
+        pattern!(descriptor, [{ ?resource @ resource_policy: _?binding }])
+    );
+    let Some(resource) = carriers.next() else {
+        return BTreeSet::new();
+    };
+    if carriers.any(|other| other != resource) {
+        return BTreeSet::new();
+    }
+    quorum_alternatives(descriptor, resource)
+        .filter_map(|(_, _, roots)| roots)
+        .flatten()
+        .collect()
+}
+
 /// One proof's share for `subject` from the proof's own root, as admission
 /// counts it: `None` when the proof does not name the exact resource and the
 /// subject, otherwise its decision on an ML-DSA-44-only prefix.
