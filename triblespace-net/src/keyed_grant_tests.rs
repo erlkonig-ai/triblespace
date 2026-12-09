@@ -709,3 +709,121 @@ fn an_unreadable_descriptor_is_read_again_when_a_readable_copy_arrives() {
         );
     }
 }
+
+/// A definition, key or signature the store indexes but cannot read decides
+/// nothing about a grant: the grant waits, and once a readable copy arrives
+/// it is what it is on a store that read it from the start. A blob that
+/// reads but does not decode is a different case: a definition that is no
+/// archive judges at once, finally, as one with no facts.
+#[test]
+fn an_unreadable_definition_key_or_signature_is_read_again_when_a_readable_copy_arrives() {
+    for which in ["definition", "key", "signature"] {
+        let mut f = Fixture::new();
+        let s = pq(0x67);
+        let share = Share::root(f.c, &f.roots[0], read_def(), &s);
+        share.put(&mut f.store, true);
+        f.store.insert_keyed_proof(&share.proof).unwrap();
+        let handle = match which {
+            "definition" => read_capability().raw,
+            "key" => s.public_key().get_handle().raw,
+            _ => share.signatures[0].get_handle().raw,
+        };
+        let before = f.store.snapshot().unwrap();
+        let unreadable = Unreadable {
+            inner: &before,
+            unreadable: vec![handle],
+        };
+        let first = GrantIndex::observe(&unreadable, &f.active, None, StoreChanges::ALL).unwrap();
+        assert!(
+            matches!(first.verdict(share.proof.id()), Some(Verdict::Waiting(_))),
+            "{which}: a grant whose {which} does not read waits: {:?}",
+            first.verdict(share.proof.id())
+        );
+        let after = f.store.snapshot().unwrap();
+        let second = GrantIndex::observe(&after, &f.active, Some(&first), StoreChanges::BLOBS).unwrap();
+        assert_eq!(
+            second.verdict(share.proof.id()),
+            Some(&Verdict::Indexed(f.c)),
+            "{which}: the grant is indexed once a readable copy arrived"
+        );
+    }
+
+    // Control: a definition that reads but is no archive is final at once.
+    let mut f = Fixture::new();
+    let s = pq(0x68);
+    let garbled: Blob<SimpleArchive> =
+        Blob::new(anybytes::Bytes::from_source(b"no archive".to_vec()));
+    let share = Share::root(f.c, &f.roots[0], garbled, &s);
+    share.put(&mut f.store, true);
+    f.store.insert_keyed_proof(&share.proof).unwrap();
+    let index =
+        GrantIndex::observe(&f.store.snapshot().unwrap(), &f.active, None, StoreChanges::ALL)
+            .unwrap();
+    assert_eq!(
+        index.verdict(share.proof.id()),
+        Some(&Verdict::Junk(Junk::NoActionStep)),
+        "control: a definition that reads but does not decode is final"
+    );
+}
+
+/// A stored keyed grant to this node that waits for its definition is
+/// fetched at the first observation, from whoever is connected then: here
+/// nobody. When
+/// the grant's root connects later, no listing need name R for the root to
+/// be asked: opening the connection fetches what the grant still needs,
+/// asking the root first. Control: a connection to a peer the grant does
+/// not name asks for nothing.
+#[test]
+fn a_waiting_grant_asks_its_root_when_the_root_connects_later() {
+    let mut f = Fixture::new();
+    // A definition this node does not hold.
+    let custom: Blob<SimpleArchive> =
+        entity! { capability_action: ACTION_READ, capability_delegate_action: ACTION_READ }
+            .facts()
+            .clone()
+            .to_blob();
+    let needed = custom.get_handle().raw;
+    let node = Signer::ml_dsa_44_from_seed(&f.node.to_bytes()).unwrap();
+    let share = Share::root(f.c, &f.roots[0], custom, &node);
+    for key in &share.keys {
+        f.store.put::<SigningPublicKey, _>(key.clone()).unwrap();
+    }
+    for signature in &share.signatures {
+        f.store.put::<SigningSignature, _>(signature.clone()).unwrap();
+    }
+    f.store.insert_keyed_proof(&share.proof).unwrap();
+    let root = Grant::Keyed(share.proof.clone()).participants()[0];
+    let mut grants: Grants<MemoryRepoSnapshot> =
+        Grants::new(crate::identity::seeded_id(&f.node));
+    let snapshot = f.snapshot();
+    assert!(
+        snapshot
+            .grants()
+            .waiting_grants()
+            .any(|(_, missing)| missing.contains(&needed)),
+        "the grant waits for its definition"
+    );
+    grants.observe(snapshot);
+
+    let asks = |effects: &Effects| {
+        effects
+            .fetch
+            .iter()
+            .any(|fetch| fetch.blobs.contains(&needed) && fetch.sources.first() == Some(&root))
+    };
+    let stranger = crate::identity::seeded_id(&SigningKey::from_bytes(&[0x7E; 32]));
+    let (link, _frames) = Link::detached(1, stranger);
+    let effects = grants.event(&ReconEvent::Opened(link));
+    assert!(
+        !effects.fetch.iter().any(|fetch| fetch.blobs.contains(&needed)),
+        "control: a peer the grant does not name is not asked: {:?}",
+        effects.fetch
+    );
+    let (link, _frames) = Link::detached(2, root);
+    let effects = grants.event(&ReconEvent::Opened(link));
+    assert!(
+        asks(&effects),
+        "the root, connected only now, is asked for the definition: {:?}",
+        effects.fetch
+    );
+}

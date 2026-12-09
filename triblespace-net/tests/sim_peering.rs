@@ -587,7 +587,7 @@ fn a_writer_that_cannot_read_delivers_and_receives_nothing() {
                 peerings.len() == 1 && peerings[0].peer == other && peerings[0].peered,
                 "{peerings:?}"
             );
-            peerings[0]
+            peerings[0].clone()
         };
         let at_owner = peering(&owner, writer_id);
         assert!(!at_owner.sends && at_owner.receives, "{at_owner:?}");

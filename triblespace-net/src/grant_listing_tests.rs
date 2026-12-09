@@ -871,6 +871,8 @@ fn health_reports_the_grant_index_root_and_the_peer_s_listing() {
         sample.peerings.push(PeeringHealth {
             collection: c,
             peer: id(&owner),
+            connection: 0,
+            presented: Default::default(),
             asked: true,
             peered: true,
             sends: true,

@@ -594,7 +594,7 @@ async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_no
         .peerings
         .iter()
         .filter(|p| p.collection == open && p.peer == core_handle(reader_id))
-        .copied()
+        .cloned()
         .collect::<Vec<_>>();
     assert!(
         with_reader

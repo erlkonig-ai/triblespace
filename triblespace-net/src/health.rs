@@ -212,11 +212,17 @@ pub struct CollectionHealth {
 
 /// One collection's peering with one key, on one connection, as this side
 /// sees it. A key on two connections at once, while a tie-break settles,
-/// can appear twice.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// appears once per connection, each row with its own directions and its
+/// own presentation.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeeringHealth {
     pub collection: CollectionHandle,
     pub peer: PeerId,
+    /// The local id of the connection the peering is on.
+    pub connection: u64,
+    /// The keyed proofs the peer presented for the collection on this
+    /// connection: a credential belongs to the connection it arrived on.
+    pub presented: std::sync::Arc<[triblespace_core::capability::keyed::KeyedCapabilityProof]>,
     /// This side asked for the peering: the peer is one of its asked-for
     /// neighbours for the collection, or about to be.
     pub asked: bool,
@@ -651,6 +657,8 @@ mod tests {
             health.peerings.push(PeeringHealth {
                 collection,
                 peer,
+                connection: 0,
+                presented: Default::default(),
                 asked: true,
                 peered: true,
                 sends: true,

@@ -88,6 +88,8 @@ fn peer_sending(node: &Node, collection: CollectionHandle, peer: PeerId, sends: 
         health.peerings.push(PeeringHealth {
             collection,
             peer,
+            connection: 0,
+            presented: Default::default(),
             asked: false,
             peered: true,
             sends,

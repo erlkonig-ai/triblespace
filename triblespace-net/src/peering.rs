@@ -860,6 +860,8 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                 peerings.push(PeeringHealth {
                     collection: CollectionHandle::new(*raw),
                     peer: link.peer(),
+                    connection: *id,
+                    presented: peering.presented.as_slice().into(),
                     asked: peering.asked(),
                     peered: peering.peered(),
                     sends,
@@ -2412,6 +2414,59 @@ mod tests {
         let carried = carry(&mut peer, &mut owner, &mut wire);
         assert_eq!(receive_flags(&carried), [("right", true, true)]);
         assert!(peering(&peer, owner.id()).unwrap().sends);
+    }
+
+    /// A credential presented with the request that the owner accepts can
+    /// need blobs too: the reader, admitted to read by C's roots, presents a
+    /// keyed WRITE whose signature the owner lacks. The owner accepts for
+    /// reading and fetches what the credential needs from the presenter at
+    /// once, as a refused request does, with no revisit to start it; the
+    /// arrival opens the other direction with one PEER_FLAGS.
+    #[test]
+    fn an_accepted_request_fetches_what_its_credential_needs() {
+        let mut owner = Node::new(47);
+        let mut reader = Node::new(48);
+        let bindings = root_bindings(&[&owner.key, &reader.key], &[&owner.key]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(reader.hold_bound(bindings), collection);
+        owner.select(collection, true);
+        reader.select(collection, true);
+        let write = keyed(&owner.key, &reader.key, true, collection);
+        reader.learn_keyed(&write);
+        let mut wire = connect(&mut reader, &mut owner, 1);
+        reader.peerings.fill(crate::clock::mono_now());
+        let carried = carry(&mut reader, &mut owner, &mut wire);
+        assert_eq!(
+            kinds(&carried),
+            [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_ACCEPT)]
+        );
+        let at_owner = peering(&owner, reader.id()).unwrap();
+        assert!(
+            at_owner.peered && at_owner.sends && !at_owner.receives,
+            "accepted for reading; the signature is not resident yet: {at_owner:?}"
+        );
+
+        // No revisit runs: what the accept left waiting is wanted already.
+        let landed = owner.land_wanted(&write, reader.id());
+        assert!(
+            landed.contains(&write.signature.get_handle().raw),
+            "the owner fetched the credential's signature: {landed:?}"
+        );
+        let mut carried = carry(&mut reader, &mut owner, &mut wire);
+        for _ in 0..4 {
+            if owner.land_wanted(&write, reader.id()).is_empty() {
+                break;
+            }
+            carried.extend(carry(&mut reader, &mut owner, &mut wire));
+        }
+        assert!(
+            carried.iter().any(|(side, frame)| *side == "right"
+                && matches!(frame, Frame::PeerFlags { flags, .. } if flags.receive)),
+            "{:?}",
+            kinds(&carried)
+        );
+        let at_owner = peering(&owner, reader.id()).unwrap();
+        assert!(at_owner.sends && at_owner.receives, "{at_owner:?}");
     }
 
     /// A credential presented on a standing peering can need blobs before

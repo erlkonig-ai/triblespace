@@ -740,6 +740,8 @@ mod tests {
         sample.peerings.push(PeeringHealth {
             collection,
             peer: remote_key,
+            connection: 0,
+            presented: Default::default(),
             asked: true,
             peered: true,
             sends: true,

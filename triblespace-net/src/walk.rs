@@ -317,8 +317,8 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             // directly, and the grant path has no prepared-cell integration
             // of the kind data RIBLT uses (the data cell cache). A reasoned
             // constant, not a configuration point.
-            let (pinned, peered) = self.grant_pin(peer, collection)?;
-            let sends = self.participates(peer, collection);
+            let (pinned, peered) = self.grant_pin(connection, peer, collection)?;
+            let sends = self.participates(connection, peer, collection);
             let exchange = if sends {
                 Exchange::start(collection, kind, pinned, None, true, true)
             } else {
@@ -331,8 +331,8 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         // Keyed claims walk like DERIVE records, held or not: a receive of
         // an empty keyed tree is the evidence that none is owed.
         let reader = self.snapshot.as_ref()?.store();
-        let sends = self.sends(peer, &pinned, reader);
-        let receives = self.receives(peer, &pinned, reader);
+        let sends = self.sends(connection, peer, &pinned, reader);
+        let receives = self.receives(connection, peer, &pinned, reader);
         if !sends && !receives {
             return None;
         }
@@ -375,8 +375,8 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             if algorithm != Algorithm::Prefix {
                 return None;
             }
-            let (pinned, peered) = self.grant_pin(peer, collection)?;
-            let sends = self.participates(peer, collection);
+            let (pinned, peered) = self.grant_pin(connection, peer, collection)?;
+            let sends = self.participates(connection, peer, collection);
             let exchange = match offer {
                 None => Exchange::start(collection, kind, pinned, None, sends, true),
                 Some(OfferRole::Send) => {
@@ -396,8 +396,8 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         self.selected.get(&collection.raw)?;
         let pinned = self.exchangeable(collection, kind)?;
         let reader = self.snapshot.as_ref()?.store();
-        let sends = self.sends(peer, &pinned, reader);
-        let receives = self.receives(peer, &pinned, reader);
+        let sends = self.sends(connection, peer, &pinned, reader);
+        let receives = self.receives(connection, peer, &pinned, reader);
         if !sends && !receives {
             return None;
         }
@@ -483,7 +483,7 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         };
         let current = match kind {
             WalkKind::Authorization => self
-                .grant_pin(peer, collection)
+                .grant_pin(connection, peer, collection)
                 .map(|(pinned, _)| pinned.tree(kind)),
             _ => self
                 .local(collection)
@@ -588,55 +588,73 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
 
     /// R's grants from the latest grant index, empty when R has no entry
     /// here, and whether the link to `peer` is peered for R.
-    fn grant_pin(&self, peer: PeerId, resource: CollectionHandle) -> Option<(Pinned, bool)> {
+    fn grant_pin(
+        &self,
+        connection: u64,
+        peer: PeerId,
+        resource: CollectionHandle,
+    ) -> Option<(Pinned, bool)> {
         let grants = self
             .snapshot
             .as_ref()?
             .grants()
             .grants(resource)
             .unwrap_or_default();
-        Some((Pinned::Grants(resource, grants), self.peered(peer, resource)))
+        Some((Pinned::Grants(resource, grants), self.peered(connection, peer, resource)))
     }
 
-    /// Whether an active peering with `peer` for R exists, and whether this
-    /// side sends R on it. Merely asking does not count.
-    fn peering(&self, peer: PeerId, resource: CollectionHandle) -> Option<bool> {
-        let mut sends = None;
+    /// The active peering for R with `peer` on `connection`, if any.
+    fn row(
+        &self,
+        connection: u64,
+        peer: PeerId,
+        resource: CollectionHandle,
+    ) -> Option<crate::health::PeeringHealth> {
+        let _ = connection;
+        let mut row = None;
         self.health.update(|health| {
-            sends = health
+            row = health
                 .peerings
                 .iter()
                 .find(|peering| {
                     peering.collection == resource && peering.peer == peer && peering.peered
                 })
-                .map(|peering| peering.sends);
+                .cloned();
         });
-        sends
+        row
     }
 
-    /// Whether an active peering with `peer` for R exists: what a walk over
-    /// R with it keeps widens to all of R's grants, whichever way R flows.
-    fn peered(&self, peer: PeerId, resource: CollectionHandle) -> bool {
-        self.peering(peer, resource).is_some()
+    /// Whether an active peering with `peer` for R exists on `connection`,
+    /// and whether this side sends R on it. Merely asking does not count.
+    fn peering(&self, connection: u64, peer: PeerId, resource: CollectionHandle) -> Option<bool> {
+        self.row(connection, peer, resource).map(|peering| peering.sends)
     }
 
-    /// Whether `peer` takes part in R as this side sees it: a root of R, a
-    /// key named on a delegation-valid grant over R, or peered for R with
-    /// this side sending R to it. A peer that may write R but not read it
-    /// takes no part, and is sent none of R's grants.
-    fn participates(&self, peer: PeerId, resource: CollectionHandle) -> bool {
-        self.peering(peer, resource) == Some(true)
+    /// Whether an active peering with `peer` for R exists on `connection`:
+    /// what a walk over R with it keeps widens to all of R's grants,
+    /// whichever way R flows.
+    fn peered(&self, connection: u64, peer: PeerId, resource: CollectionHandle) -> bool {
+        self.peering(connection, peer, resource).is_some()
+    }
+
+    /// Whether `peer` takes part in R as this side sees it on `connection`:
+    /// a root of R, a key named on a delegation-valid grant over R, or
+    /// peered for R on that connection with this side sending R to it. A
+    /// peer that may write R but not read it takes no part, and is sent none
+    /// of R's grants.
+    fn participates(&self, connection: u64, peer: PeerId, resource: CollectionHandle) -> bool {
+        self.peering(connection, peer, resource) == Some(true)
             || self
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.grants().participates(resource, peer))
     }
 
-    /// Whether this side takes part in R, as its pile's authority, or the
-    /// link to `peer` is peered for R: a grant walk over any other R that the
-    /// peer opens is charged to its budget of unknown resources.
-    fn knows(&self, peer: PeerId, resource: CollectionHandle) -> bool {
-        self.peered(peer, resource)
+    /// Whether this side takes part in R, as its pile's authority, or
+    /// `connection` to `peer` is peered for R: a grant walk over any other R
+    /// that the peer opens is charged to its budget of unknown resources.
+    fn knows(&self, connection: u64, peer: PeerId, resource: CollectionHandle) -> bool {
+        self.peered(connection, peer, resource)
             || self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot
                     .grants()
@@ -644,60 +662,56 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             })
     }
 
-    /// Whether this side sends C to `peer`: an active peering's directional
-    /// flag, otherwise READ admission under the pinned evidence, with
-    /// capability definitions read from `reader`.
-    fn sends(&self, peer: PeerId, pinned: &CollectionSnapshot, reader: &R) -> bool {
+    /// Whether this side sends C to `peer` on `connection`: that
+    /// connection's active peering's directional flag, otherwise READ
+    /// admission under the pinned evidence, with capability definitions read
+    /// from `reader`. A peering on another connection to the same peer
+    /// decides nothing here.
+    fn sends(
+        &self,
+        connection: u64,
+        peer: PeerId,
+        pinned: &CollectionSnapshot,
+        reader: &R,
+    ) -> bool {
         let collection = pinned.repair().collection();
-        let mut flagged = None;
-        self.health.update(|health| {
-            flagged = health
-                .peerings
-                .iter()
-                .find(|peering| {
-                    peering.collection == collection && peering.peer == peer && peering.peered
-                })
-                .map(|peering| peering.sends);
-        });
-        flagged.unwrap_or_else(|| {
-            matches!(
+        match self.row(connection, peer, collection) {
+            Some(peering) => peering.sends,
+            None => matches!(
                 crate::peering::admits(pinned, reader, peer, false, &[]),
                 QuorumOutcome::Met
-            )
-        })
+            ),
+        }
     }
 
-    /// Whether this side receives C from `peer`, the mirror of
-    /// [`Self::sends`]: an active peering's effective receive direction,
-    /// otherwise WRITE admission under the pinned evidence, with capability
-    /// definitions read from `reader`.
+    /// Whether this side receives C from `peer` on `connection`, the mirror
+    /// of [`Self::sends`]: that connection's active peering's effective
+    /// receive direction, otherwise WRITE admission under the pinned
+    /// evidence, with capability definitions read from `reader`.
     ///
     /// The peering's flags tell the peer what to send; they are not this
     /// side's protection. Where this side did not solicit C from `peer`, the
-    /// walk checks WRITE again against the evidence it pins, so a peering
-    /// whose flags went stale (a WRITE definition withdrawn, a revisit not
-    /// yet run) receives nothing unsolicited.
-    fn receives(&self, peer: PeerId, pinned: &CollectionSnapshot, reader: &R) -> bool {
+    /// walk checks WRITE again against the evidence it pins, with the proofs
+    /// the peer presented on this connection, the same scope the peering
+    /// decided on, so a peering whose flags went stale (a WRITE definition
+    /// withdrawn, a revisit not yet run) receives nothing unsolicited.
+    fn receives(
+        &self,
+        connection: u64,
+        peer: PeerId,
+        pinned: &CollectionSnapshot,
+        reader: &R,
+    ) -> bool {
         let collection = pinned.repair().collection();
-        let mut flagged = None;
-        self.health.update(|health| {
-            flagged = health
-                .peerings
-                .iter()
-                .find(|peering| {
-                    peering.collection == collection && peering.peer == peer && peering.peered
-                })
-                .map(|peering| (peering.receives, peering.solicited));
-        });
-        let writes = || {
+        let writes = |presented: &[triblespace_core::capability::keyed::KeyedCapabilityProof]| {
             matches!(
-                crate::peering::admits(pinned, reader, peer, true, &[]),
+                crate::peering::admits(pinned, reader, peer, true, presented),
                 QuorumOutcome::Met
             )
         };
-        match flagged {
-            Some((receives, solicited)) => receives && (solicited || writes()),
-            None => writes(),
+        match self.row(connection, peer, collection) {
+            Some(peering) => peering.receives && (peering.solicited || writes(&[])),
+            None => writes(&[]),
         }
     }
 }
@@ -1443,7 +1457,7 @@ where
             recv.stop(RESET_WALK_DUPLICATE);
             return;
         }
-        if kind == WalkKind::Authorization && !self.joins(peer, collection) {
+        if kind == WalkKind::Authorization && !self.joins(link.id(), peer, collection) {
             send.reset(RESET_WALK_REFUSED);
             recv.stop(RESET_WALK_REFUSED);
             return;
@@ -1469,7 +1483,7 @@ where
     /// to the peer's budget of [`MAX_UNKNOWN_RESOURCES_PER_LINK`] such
     /// resources, the same bound a listing of them meets. One that replaces a
     /// running walk takes its place.
-    fn joins(&mut self, peer: PeerId, resource: CollectionHandle) -> bool {
+    fn joins(&mut self, connection: u64, peer: PeerId, resource: CollectionHandle) -> bool {
         let joined = self
             .running
             .iter()
@@ -1483,7 +1497,7 @@ where
         if joined >= MAX_JOINED_GRANT_WALKS_PER_PEER {
             return false;
         }
-        if self.walks.knows(peer, resource) {
+        if self.walks.knows(connection, peer, resource) {
             return true;
         }
         let mut key = [0; 64];
@@ -2950,12 +2964,14 @@ pub(crate) mod tests {
         let pinned = node.pinned(collection);
         let snapshot = node.snapshot();
         let reader = snapshot.store();
-        assert!(node.walks.sends(peer, &pinned, reader));
-        assert!(node.walks.receives(peer, &pinned, reader));
+        assert!(node.walks.sends(0, peer, &pinned, reader));
+        assert!(node.walks.receives(0, peer, &pinned, reader));
         node.health.update(|health| {
             health.peerings.push(crate::health::PeeringHealth {
                 collection,
                 peer,
+                connection: 0,
+                presented: Default::default(),
                 asked: false,
                 peered: true,
                 sends: false,
@@ -2965,14 +2981,14 @@ pub(crate) mod tests {
                 refused_by_them: false,
             })
         });
-        assert!(!node.walks.sends(peer, &pinned, reader));
-        assert!(node.walks.receives(peer, &pinned, reader));
+        assert!(!node.walks.sends(0, peer, &pinned, reader));
+        assert!(node.walks.receives(0, peer, &pinned, reader));
         node.health.update(|health| {
             health.peerings[0].sends = true;
             health.peerings[0].receives = false;
         });
-        assert!(node.walks.sends(peer, &pinned, reader));
-        assert!(!node.walks.receives(peer, &pinned, reader));
+        assert!(node.walks.sends(0, peer, &pinned, reader));
+        assert!(!node.walks.receives(0, peer, &pinned, reader));
     }
 
     /// The receive flag is the receiver's word to the sender, not its
@@ -2991,11 +3007,13 @@ pub(crate) mod tests {
         let pinned = node.pinned(collection);
         let snapshot = node.snapshot();
         let reader = snapshot.store();
-        assert!(!node.walks.receives(peer, &pinned, reader));
+        assert!(!node.walks.receives(0, peer, &pinned, reader));
         node.health.update(|health| {
             health.peerings.push(crate::health::PeeringHealth {
                 collection,
                 peer,
+                connection: 0,
+                presented: Default::default(),
                 asked: false,
                 peered: true,
                 sends: false,
@@ -3005,11 +3023,209 @@ pub(crate) mod tests {
                 refused_by_them: false,
             })
         });
-        assert!(!node.walks.receives(peer, &pinned, reader));
+        assert!(!node.walks.receives(0, peer, &pinned, reader));
         node.health.update(|health| health.peerings[0].solicited = true);
-        assert!(node.walks.receives(peer, &pinned, reader));
+        assert!(node.walks.receives(0, peer, &pinned, reader));
         node.health.update(|health| health.peerings[0].receives = false);
-        assert!(!node.walks.receives(peer, &pinned, reader));
+        assert!(!node.walks.receives(0, peer, &pinned, reader));
+    }
+
+    /// A row of `node`'s health: an active peering for C with `peer` on
+    /// `connection`, with these directions and this presentation.
+    fn push_peering(
+        node: &Node,
+        connection: u64,
+        collection: CollectionHandle,
+        peer: PeerId,
+        (sends, receives, solicited): (bool, bool, bool),
+        presented: &[triblespace_core::capability::keyed::KeyedCapabilityProof],
+    ) {
+        node.health.update(|health| {
+            health.peerings.push(crate::health::PeeringHealth {
+                collection,
+                peer,
+                connection,
+                presented: presented.into(),
+                asked: false,
+                peered: true,
+                sends,
+                receives,
+                solicited,
+                refused_by_me: false,
+                refused_by_them: false,
+            })
+        });
+    }
+
+    /// A credential belongs to the connection it arrived on. The peer is on
+    /// two connections at once, as while a tie-break settles: on connection
+    /// 1 it presented a keyed WRITE, and its peering there admits it both
+    /// ways, unsolicited; on connection 2 it presented nothing, and this side
+    /// only solicits C from it. Each walk decides by its own connection's
+    /// peering, with that connection's presentation counted for the WRITE
+    /// it checks again, whichever row comes first. A connection with no
+    /// active peering falls back to the stored evidence, which admits the
+    /// peer to nothing.
+    #[test]
+    fn a_walk_decides_by_its_own_connections_peering_and_presentation() {
+        use triblespace_core::collection::successor::quorum_binding;
+        use triblespace_core::collection::{ACTION_READ, ACTION_WRITE};
+        use triblespace_core::prelude::entity;
+        use triblespace_core::blob::IntoBlob;
+        use triblespace_core::repo::BlobStorePut;
+        use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
+        use triblespace_core::capability::capability_action;
+        use walking::key;
+        let mut node = Node::new(211);
+        let peer_key = key(212);
+        let peer = Node::new(212).id();
+        let root = Signer::ml_dsa_44_from_seed(&node.key.to_bytes()).unwrap();
+        let subject = Signer::ml_dsa_44_from_seed(&peer_key.to_bytes()).unwrap();
+        let bindings = quorum_binding(
+            entity! { capability_action: ACTION_READ },
+            [root.public_key()],
+            1,
+        )
+        .unwrap()
+            + quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [root.public_key()],
+                1,
+            )
+            .unwrap();
+        let collection = node.hold_bound("one presentation per connection", bindings);
+        let definition: triblespace_core::blob::Blob<
+            triblespace_core::blob::encodings::simplearchive::SimpleArchive,
+        > = entity! { capability_action: ACTION_WRITE }.facts().clone().to_blob();
+        let (write, signature) = triblespace_core::capability::keyed::KeyedCapabilityProof::new(
+            triblespace_core::capability::CapabilityResource::from(collection),
+            &root,
+            definition.get_handle(),
+            subject.public_key().get_handle(),
+        )
+        .unwrap();
+        // The credential's blobs are resident; the proof itself is only
+        // presented, never stored.
+        node.store.put::<SigningPublicKey, _>(root.public_key()).unwrap();
+        node.store.put::<SigningPublicKey, _>(subject.public_key()).unwrap();
+        node.store.put::<SigningSignature, _>(signature).unwrap();
+        node.store
+            .put::<triblespace_core::blob::encodings::simplearchive::SimpleArchive, _>(definition)
+            .unwrap();
+        node.observe();
+        let pinned = node.pinned(collection);
+        let snapshot = node.snapshot();
+        let reader = snapshot.store();
+        assert!(!node.walks.sends(1, peer, &pinned, reader), "control: stored evidence admits no READ");
+        assert!(!node.walks.receives(1, peer, &pinned, reader), "control: nor a WRITE");
+
+        for presenting_first in [true, false] {
+            node.health.update(|health| health.peerings.clear());
+            let presenting = || {
+                push_peering(&node, 1, collection, peer, (true, true, false), std::slice::from_ref(&write))
+            };
+            let silent = || push_peering(&node, 2, collection, peer, (false, true, true), &[]);
+            if presenting_first {
+                presenting();
+                silent();
+            } else {
+                silent();
+                presenting();
+            }
+            let on = |connection| {
+                (
+                    node.walks.sends(connection, peer, &pinned, reader),
+                    node.walks.receives(connection, peer, &pinned, reader),
+                )
+            };
+            assert_eq!(on(1), (true, true), "presenting first: {presenting_first}");
+            assert_eq!(on(2), (false, true), "presenting first: {presenting_first}");
+            assert_eq!(on(3), (false, false), "presenting first: {presenting_first}");
+        }
+    }
+
+    /// An active peering on the walk's own connection that denies a
+    /// direction decides it, even where the stored evidence would admit: the
+    /// walk never falls through to the stored decision past an exact row,
+    /// nor takes a sibling connection's directions. Only a connection with
+    /// no active peering is decided by the stored evidence.
+    #[test]
+    fn an_exact_peering_that_denies_a_direction_is_not_overruled() {
+        let mut node = Node::new(213);
+        let collection = node.hold("exact denial", open());
+        let peer = Node::new(214).id();
+        let pinned = node.pinned(collection);
+        let snapshot = node.snapshot();
+        let reader = snapshot.store();
+        for denying_first in [false, true] {
+            node.health.update(|health| health.peerings.clear());
+            let both = || push_peering(&node, 1, collection, peer, (true, true, true), &[]);
+            let denying = || {
+                push_peering(&node, 2, collection, peer, (false, true, true), &[]);
+                push_peering(&node, 3, collection, peer, (true, false, true), &[]);
+            };
+            if denying_first {
+                denying();
+                both();
+            } else {
+                both();
+                denying();
+            }
+            let on = |connection| {
+                (
+                    node.walks.sends(connection, peer, &pinned, reader),
+                    node.walks.receives(connection, peer, &pinned, reader),
+                )
+            };
+            assert_eq!(on(1), (true, true), "denying first: {denying_first}");
+            assert_eq!(on(2), (false, true), "denying first: {denying_first}");
+            assert_eq!(on(3), (true, false), "denying first: {denying_first}");
+            assert_eq!(on(4), (true, true), "no row: the open stored evidence decides");
+        }
+    }
+
+    /// A grant walk takes part, keeps and charges by its own connection's
+    /// peering: a peering for R that sends R to the peer on connection 1
+    /// makes it take part there, a peering on connection 2 that sends
+    /// nothing keeps R known there but not taken part in, and connection 3,
+    /// with no peering, neither. The peer is no participant by R's grants,
+    /// and this node's authority takes no part in R.
+    #[test]
+    fn a_grant_walk_takes_part_by_its_own_connections_peering() {
+        let mut node = Node::new(215);
+        let other = walking::key(0x7D);
+        let policy = triblespace_core::collection::CollectionPolicy::new(
+            triblespace_core::collection::AdmissionPolicy::direct(other.verifying_key()),
+            triblespace_core::collection::AdmissionPolicy::direct(other.verifying_key()),
+        );
+        let collection = node.hold("grant rows", policy);
+        let peer = Node::new(216).id();
+        let walks = &node.walks;
+        assert!(!walks.participates(1, peer, collection), "control");
+        assert!(!walks.knows(1, peer, collection), "control");
+        for sending_first in [true, false] {
+            node.health.update(|health| health.peerings.clear());
+            let sending = || push_peering(&node, 1, collection, peer, (true, true, true), &[]);
+            let silent = || push_peering(&node, 2, collection, peer, (false, true, true), &[]);
+            if sending_first {
+                sending();
+                silent();
+            } else {
+                silent();
+                sending();
+            }
+            let walks = &node.walks;
+            let on = |connection| {
+                (
+                    walks.participates(connection, peer, collection),
+                    walks.peered(connection, peer, collection),
+                    walks.knows(connection, peer, collection),
+                )
+            };
+            assert_eq!(on(1), (true, true, true), "sending first: {sending_first}");
+            assert_eq!(on(2), (false, true, true), "sending first: {sending_first}");
+            assert_eq!(on(3), (false, false, false), "sending first: {sending_first}");
+        }
     }
 
     /// A held set the store has not published is unknown, not empty: this
@@ -5824,6 +6040,8 @@ pub(crate) mod tests {
                         health.peerings.push(crate::health::PeeringHealth {
                             collection: *resource,
                             peer,
+                            connection: 0,
+                            presented: Default::default(),
                             asked: false,
                             peered: true,
                             sends: true,
