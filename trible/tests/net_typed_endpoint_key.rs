@@ -165,3 +165,16 @@ fn net_identity_names_no_endpoint_for_a_legacy_key_and_signing_key_show_still_re
     );
     assert_eq!(std::fs::read(&key).unwrap(), before);
 }
+
+#[test]
+fn net_identity_help_describes_the_refusal_not_a_derivation() {
+    let output = trible(&["pile", "net", "identity", "--help"]);
+    let help = text(&output.stdout);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!flat.contains("placeholder"), "no derivation remains: {flat}");
+    assert!(!flat.contains("derivation"), "no derivation remains: {flat}");
+    assert!(flat.contains("untyped legacy Ed25519"), "{flat}");
+    assert!(flat.contains("refuse"), "says it refuses a legacy key: {flat}");
+    assert!(flat.contains("no endpoint"), "{flat}");
+}
