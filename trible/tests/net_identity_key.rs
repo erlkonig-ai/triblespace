@@ -212,7 +212,7 @@ fn sync_on_a_missing_key_creates_nothing_and_gives_no_generation_advice() {
     );
     assert!(!path.exists(), "sync created {}", path.display());
     // A missing existing identity is never answered with "generate a
-    // replacement", and sync could not run on a typed key anyway.
+    // replacement": a new key is a different identity, not the missing one.
     assert!(
         !stderr.contains("signing-key init") && !stderr.to_lowercase().contains("create a"),
         "no generation advice; {stderr}"

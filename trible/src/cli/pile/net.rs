@@ -535,11 +535,11 @@ fn run_selection(pile_path: PathBuf, key_path: Option<PathBuf>) -> Result<()> {
 
 /// What to tell the operator when the node key file is missing.
 enum MissingKey {
-    /// `net identity` asks which endpoint a key file would be, so it may
-    /// name the command that makes a typed one.
+    /// `net identity`, `select`, `selection` and `health` may name the
+    /// command that makes a typed key.
     SuggestInit,
-    /// `net sync` runs as an existing identity. A missing one is reported,
-    /// never answered with advice to generate a replacement.
+    /// A command that runs as an existing identity (`net sync`): a missing
+    /// one is reported, never answered with advice to generate a replacement.
     ReportOnly,
 }
 
@@ -557,8 +557,8 @@ fn load_node_key(path: &Path, missing: MissingKey) -> Result<LoadedKey> {
                     path.display()
                 ),
                 MissingKey::ReportOnly => anyhow!(
-                    "{error}; nothing was created. `net sync` runs as an existing node key \
-                     and does not replace a missing one"
+                    "{error}; nothing was created. This command runs as an existing node \
+                     key and does not replace a missing one"
                 ),
             }
         }
