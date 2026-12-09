@@ -327,6 +327,9 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             return Some(exchange.peered(peered));
         }
         self.selected.get(&collection.raw)?;
+        if self.awaits_peering(connection, peer, collection) {
+            return None;
+        }
         let pinned = self.exchangeable(collection, kind)?;
         // Keyed claims walk like DERIVE records, held or not: a receive of
         // an empty keyed tree is the evidence that none is owed.
@@ -627,6 +630,30 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
                 .cloned();
         });
         row
+    }
+
+    /// Whether `connection` waits for its own peering with `peer` for C:
+    /// the peer is peered for C on another connection and not yet on this
+    /// one, as when a replacement opened and has not presented again. A
+    /// data walk does not start there: it would neither inherit the other
+    /// connection's decision nor fall back to the stored evidence, which
+    /// the two sides may judge differently (one offering a one-way walk the
+    /// other, admitting both directions, refuses). The schedule opens it
+    /// again once this connection peers or the other closes.
+    fn awaits_peering(&self, connection: u64, peer: PeerId, collection: CollectionHandle) -> bool {
+        let (mut here, mut elsewhere) = (false, false);
+        self.health.update(|health| {
+            for peering in &health.peerings {
+                if peering.collection == collection && peering.peer == peer && peering.peered {
+                    if peering.connection == connection {
+                        here = true;
+                    } else {
+                        elsewhere = true;
+                    }
+                }
+            }
+        });
+        elsewhere && !here
     }
 
     /// Whether an active peering with `peer` for R exists on `connection`,
