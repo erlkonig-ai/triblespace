@@ -386,7 +386,11 @@ impl GrantIndex {
             if index.resources.get(raw).is_some() || !resident(snapshot, *raw) {
                 continue;
             }
-            let (descriptor, collection) = read_descriptor(snapshot, *raw);
+            // Indexed but unreadable: no entry yet, so the next observation
+            // reads it again rather than caching what a failed read implied.
+            let Some((descriptor, collection)) = read_descriptor(snapshot, *raw) else {
+                continue;
+            };
             index.resources.insert(&PatchEntry::with_value(
                 raw,
                 Arc::new(ResourceGrants::rooted(&descriptor, collection)),
@@ -429,16 +433,16 @@ impl GrantIndex {
         missing.sort_unstable();
         missing.dedup();
         if !missing.is_empty() {
-            for handle in &missing {
-                self.waiting.insert(&PatchEntry::new(&waiting_key(*handle, id)));
-            }
-            self.waiting_proofs
-                .replace(&PatchEntry::with_value(&id, proof));
-            self.verdicts
-                .replace(&PatchEntry::with_value(&id, Verdict::Waiting(missing.into())));
+            self.wait(id, proof, missing);
             return;
         }
-        let (descriptor, collection) = read_descriptor(snapshot, resource.raw);
+        // R's descriptor is indexed but its bytes did not read: that decides
+        // nothing about R, so the proof waits on R, and the next observation
+        // of the store's blobs (a readable copy arriving) judges it again.
+        let Some((descriptor, collection)) = read_descriptor(snapshot, resource.raw) else {
+            self.wait(id, proof, vec![resource.raw]);
+            return;
+        };
         let definitions: Vec<TribleSet> = proof
             .definitions()
             .into_iter()
@@ -463,6 +467,20 @@ impl GrantIndex {
                 .replace(&PatchEntry::with_value(&resource.raw, Arc::new(grants)));
         }
         self.verdicts.replace(&PatchEntry::with_value(&id, verdict));
+    }
+
+    /// Keep `proof` waiting for every handle in `missing`.
+    fn wait(&mut self, id: RawHash, proof: Grant, missing: Vec<RawHash>) {
+        for handle in &missing {
+            self.waiting
+                .insert(&PatchEntry::new(&waiting_key(*handle, id)));
+        }
+        self.waiting_proofs
+            .replace(&PatchEntry::with_value(&id, proof));
+        self.verdicts.replace(&PatchEntry::with_value(
+            &id,
+            Verdict::Waiting(missing.into()),
+        ));
     }
 
     /// Take a waiting proof out of the waiting sets, for judging again.
@@ -619,18 +637,24 @@ fn resident<R: BlobStoreList>(snapshot: &R, handle: RawHash) -> bool {
 /// when it does not read as an archive), and whether it describes a
 /// collection, an entity tagged as a collection descriptor. A descriptor
 /// larger than [`METADATA_BLOB_BYTES`], the bound every reader of resident
-/// descriptor metadata decodes under, describes none.
-fn read_descriptor<R: BlobStoreGet>(snapshot: &R, resource: RawHash) -> (TribleSet, bool) {
+/// descriptor metadata decodes under, is not decoded: it has no facts here,
+/// so it names no root and describes no collection, as the gate's own read
+/// of it ([`keyed_lands`]) decides. `None` when the store indexes R but its
+/// bytes do not read (a copy that does not validate): that is no fact about
+/// R, and its caller reads it again later.
+fn read_descriptor<R: BlobStoreGet>(snapshot: &R, resource: RawHash) -> Option<(TribleSet, bool)> {
     use triblespace_core::collection::KIND_COLLECTION_DESCRIPTOR;
     use triblespace_core::metadata;
-    let Ok(blob) = snapshot.get::<Blob<SimpleArchive>, SimpleArchive>(Inline::new(resource)) else {
-        return (TribleSet::new(), false);
-    };
-    let bounded = blob.bytes.len() as u64 <= METADATA_BLOB_BYTES;
+    let blob = snapshot
+        .get::<Blob<SimpleArchive>, SimpleArchive>(Inline::new(resource))
+        .ok()?;
+    if blob.bytes.len() as u64 > METADATA_BLOB_BYTES {
+        return Some((TribleSet::new(), false));
+    }
     let facts: TribleSet = blob.try_from_blob().unwrap_or_default();
-    let collection = bounded
-        && exists!(pattern!(&facts, [{ _?entity @ metadata::tag: KIND_COLLECTION_DESCRIPTOR }]));
-    (facts, collection)
+    let collection =
+        exists!(pattern!(&facts, [{ _?entity @ metadata::tag: KIND_COLLECTION_DESCRIPTOR }]));
+    Some((facts, collection))
 }
 
 /// The facts of one resident blob; none when it does not read as an archive.

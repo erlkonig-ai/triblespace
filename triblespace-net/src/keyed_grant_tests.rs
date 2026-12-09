@@ -497,10 +497,10 @@ fn no_unrelated_root_authorises_a_resource() {
 /// An index entry knows whether R's descriptor describes a collection,
 /// decided once, when the entry is made, under the bound every reader of
 /// resident descriptor metadata decodes under: a collection descriptor
-/// larger than `METADATA_BLOB_BYTES` describes none here, though a keyed
-/// grant over it is still judged by its binding and indexed. Controls: the
-/// same descriptor within the bound is a collection; a Secrets-shaped
-/// resource is not.
+/// larger than `METADATA_BLOB_BYTES` is not decoded, so it names no root and
+/// a keyed grant over it is junk, as the gate refuses it. Controls: the same
+/// descriptor within the bound is a collection; a Secrets-shaped resource is
+/// not.
 #[test]
 fn an_oversized_descriptor_describes_no_collection_here() {
     use triblespace_core::id::Id;
@@ -544,10 +544,15 @@ fn an_oversized_descriptor_describes_no_collection_here() {
     let snapshot = f.store.snapshot().unwrap();
     let index = GrantIndex::observe(&snapshot, &f.active, None, StoreChanges::ALL).unwrap();
     for (resource, share) in &shares {
+        let expected = if *resource == big {
+            Verdict::Junk(Junk::Root)
+        } else {
+            Verdict::Indexed(*resource)
+        };
         assert_eq!(
             index.verdict(share.proof.id()),
-            Some(&Verdict::Indexed(*resource)),
-            "control: judged by its binding and indexed"
+            Some(&expected),
+            "judged by the binding of a descriptor within the bound"
         );
     }
     let collection = |resource| index.grants(resource).unwrap().collection;
@@ -557,8 +562,8 @@ fn an_oversized_descriptor_describes_no_collection_here() {
     );
     assert!(!collection(r), "control: a Secrets-shaped resource");
     assert!(
-        !collection(big),
-        "an oversized descriptor describes no collection"
+        index.grants(big).is_none(),
+        "an oversized descriptor is not decoded: no root, no entry"
     );
 }
 
@@ -660,7 +665,10 @@ fn an_unreadable_descriptor_is_read_again_when_a_readable_copy_arrives() {
     };
     let first = GrantIndex::observe(&unreadable, &f.active, None, StoreChanges::ALL).unwrap();
     assert!(
-        matches!(first.verdict(over_d.proof.id()), Some(Verdict::Waiting(_)) | None),
+        matches!(
+            first.verdict(over_d.proof.id()),
+            Some(Verdict::Waiting(_)) | None
+        ),
         "a grant over an unreadable descriptor is not judged: {:?}",
         first.verdict(over_d.proof.id())
     );
@@ -687,11 +695,13 @@ fn an_unreadable_descriptor_is_read_again_when_a_readable_copy_arrives() {
         );
         let entry = |index: &GrantIndex| {
             let grants = index.grants(resource).expect("an entry for R");
-            let participants: Vec<[u8; 32]> =
-                grants.participants.iter_ordered().copied().collect();
+            let participants: Vec<[u8; 32]> = grants.participants.iter_ordered().copied().collect();
             (grants.collection, participants)
         };
-        assert!(entry(&control).0, "control: R's descriptor is a collection's");
+        assert!(
+            entry(&control).0,
+            "control: R's descriptor is a collection's"
+        );
         assert_eq!(
             entry(&second),
             entry(&control),
