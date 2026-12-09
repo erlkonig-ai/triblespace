@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `trible pile collection list` and `show` display the READ and WRITE
+  bindings of a keyed ML-DSA-44 descriptor as `ml-dsa-44 t/n [roots]`
+  instead of "missing admission policy metadata::tag", read through the same
+  quorum alternatives admission uses (`successor::ml_dsa_44_bindings`). A
+  binding whose threshold its roots cannot meet stays `<invalid: ...>`.
+
 - Peering and grant liveness on the /38 line: a peering row and the walks
   it decides are bound to their own connection, each with its own
   presentation (a replacement presents again, an exact row's denial
