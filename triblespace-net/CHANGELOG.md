@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `Peer::subscribe_snapshots()` exposes the peer's latest frozen backing-store
+  snapshot. Subscribers can retain earlier snapshots while refresh and
+  incoming landing publish newer ones. Shutdown ends the stream.
+
 - `Repairing` and its snapshots forward keyed COMMIT and AUTH inserts, keyed
   reads and `RecordDelta`'s keyed replay methods, so `Covered<Repairing<_>>`
   admits the keyed claims a plain `Covered<PileFile>` admits. Before, the
