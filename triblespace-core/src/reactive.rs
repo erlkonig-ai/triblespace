@@ -83,6 +83,10 @@ pub mod driver;
 #[path = "reactive/text.rs"]
 pub mod text;
 
+/// Static implicit-structure reconstruction and FKMP weak-acyclicity termination analysis.
+#[path = "reactive/analysis.rs"]
+pub mod analysis;
+
 /// Native rule vocabulary. Anchors were minted with `trible genid` on 2026-11-05.
 pub mod schema {
     use super::*;
@@ -248,10 +252,204 @@ type NativeQuery = Query<
 >;
 type StringReader<'a, E> = dyn Fn(Inline<Handle<UTF8String>>) -> Result<View<str>, E> + 'a;
 
-struct ContentConstraint {
+pub(crate) struct ContentConstraint {
     id: Id,
     container: Id,
     needle: Id,
+}
+
+pub(crate) struct DecodedRule {
+    pub(crate) revision: Id,
+    pub(crate) slots: BTreeMap<Id, usize>,
+    pub(crate) body: Vec<(Id, Id, Id)>,
+    pub(crate) templates: Vec<(Id, Id, Id)>,
+    pub(crate) cores: BTreeMap<Id, Vec<(Id, Id)>>,
+    pub(crate) content: Vec<ContentConstraint>,
+    pub(crate) literal_terms: BTreeSet<Id>,
+    pub(crate) bound: BTreeSet<Id>,
+}
+
+fn resolve_core_order(
+    revision: Id,
+    slots: &BTreeMap<Id, usize>,
+    bound: &BTreeSet<Id>,
+    cores: &BTreeMap<Id, Vec<(Id, Id)>>,
+) -> Result<Vec<Id>, Error> {
+    for &term in cores.keys() {
+        if bound.contains(&term) {
+            return Err(Error::BoundCore { revision, term });
+        }
+    }
+    let mut ready = bound.clone();
+    let mut remaining: BTreeSet<Id> = slots
+        .keys()
+        .filter(|term| !bound.contains(*term))
+        .copied()
+        .collect();
+    let mut order = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let before = remaining.len();
+        for term in remaining.clone() {
+            let Some(fields) = cores.get(&term) else {
+                continue;
+            };
+            if fields.iter().all(|(_, object)| ready.contains(object)) {
+                ready.insert(term);
+                remaining.remove(&term);
+                order.push(term);
+            }
+        }
+        if before == remaining.len() {
+            return Err(Error::UnresolvedTerms {
+                revision,
+                terms: remaining,
+            });
+        }
+    }
+    Ok(order)
+}
+
+impl DecodedRule {
+    pub(crate) fn decode(snapshot: &TribleSet, revision: Id) -> Result<Self, Error> {
+        let r: Inline<GenId> = revision.to_inline();
+        let mut supported = false;
+        for operation in find!(operation: Id,
+            snapshot.pattern(r, schema::operation.id().to_inline(), operation))
+        {
+            if operation != schema::POSITIVE {
+                return Err(Error::UnsupportedOperation {
+                    revision,
+                    operation,
+                });
+            }
+            supported = true;
+        }
+        if !supported {
+            return Err(Error::MissingOperation(revision));
+        }
+
+        // One selected rule's disposable executable constraints, never a
+        // persistent domain catalog. Query program clauses at the point of use.
+        let mut slots = BTreeMap::<Id, usize>::new();
+        let mut body = Vec::new();
+        let mut templates = Vec::new();
+        let mut cores = BTreeMap::<Id, Vec<(Id, Id)>>::new();
+        for relation in [schema::matches.id(), schema::emits.id(), schema::core.id()] {
+            for clause in find!(clause: Id, snapshot.pattern(r, relation.to_inline(), clause)) {
+                let c: Inline<GenId> = clause.to_inline();
+                let mut decoded = false;
+                for (subject, predicate, object) in find!((subject: Id, predicate: Id, object: Id),
+                and!(
+                    snapshot.pattern(c, schema::subject.id().to_inline(), subject),
+                    snapshot.pattern(c, schema::predicate.id().to_inline(), predicate),
+                    snapshot.pattern(c, schema::object.id().to_inline(), object)
+                )) {
+                    decoded = true;
+                    for term in [subject, object] {
+                        let n = slots.len();
+                        slots.entry(term).or_insert(n);
+                    }
+                    if relation == schema::matches.id() {
+                        body.push((subject, predicate, object));
+                    } else if relation == schema::core.id() {
+                        cores.entry(subject).or_default().push((predicate, object));
+                    } else {
+                        templates.push((subject, predicate, object));
+                    }
+                }
+                if !decoded {
+                    return Err(Error::IncompleteClause { revision, clause });
+                }
+            }
+        }
+        let mut content = Vec::new();
+        for constraint in find!(c: Id,
+            snapshot.pattern(r, schema::constraints.id().to_inline(), c))
+        {
+            let c: Inline<GenId> = constraint.to_inline();
+            let mut decoded = false;
+            for (operation, container, needle) in find!((operation: Id, container: Id, needle: Id),
+            and!(
+                snapshot.pattern(c, schema::operation.id().to_inline(), operation),
+                snapshot.pattern(c, schema::container.id().to_inline(), container),
+                snapshot.pattern(c, schema::needle.id().to_inline(), needle)
+            )) {
+                decoded = true;
+                if operation != schema::STRING_CONTAINS {
+                    return Err(Error::UnsupportedConstraint {
+                        revision,
+                        constraint,
+                        operation,
+                    });
+                }
+                for term in [container, needle] {
+                    let n = slots.len();
+                    slots.entry(term).or_insert(n);
+                }
+                content.push(ContentConstraint {
+                    id: constraint,
+                    container,
+                    needle,
+                });
+            }
+            if !decoded {
+                return Err(Error::IncompleteConstraint {
+                    revision,
+                    constraint,
+                });
+            }
+        }
+        let mut slot_count = slots.len();
+        if slot_count > 128 {
+            return Err(Error::VariableLimit(revision));
+        }
+        let mut bound = BTreeSet::new();
+        for &(subject, _, object) in &body {
+            bound.extend([subject, object]);
+            if slots[&subject] == slots[&object] {
+                if slot_count == 128 {
+                    return Err(Error::VariableLimit(revision));
+                }
+                slot_count += 1;
+            }
+        }
+        let mut literal_terms = BTreeSet::new();
+        for &term in slots.keys() {
+            let t: Inline<GenId> = term.to_inline();
+            if exists!(temp!(
+                (value),
+                snapshot.pattern::<UnknownInline>(t, schema::literal.id().to_inline(), value)
+            )) {
+                bound.insert(term);
+                literal_terms.insert(term);
+            }
+        }
+        for constraint in &content {
+            for term in [constraint.container, constraint.needle] {
+                if !bound.contains(&term) {
+                    return Err(Error::UnboundContentTerm {
+                        revision,
+                        constraint: constraint.id,
+                        term,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            revision,
+            slots,
+            body,
+            templates,
+            cores,
+            content,
+            literal_terms,
+            bound,
+        })
+    }
+
+    pub(crate) fn resolve_cores(&self) -> Result<Vec<Id>, Error> {
+        resolve_core_order(self.revision, &self.slots, &self.bound, &self.cores)
+    }
 }
 
 #[derive(Default)]
@@ -467,141 +665,39 @@ impl Environment {
 
 impl Batch {
     fn new(revision: Id, snapshot: TribleSet, changed: Option<&TribleSet>) -> Result<Self, Error> {
-        let r: Inline<GenId> = revision.to_inline();
-        let mut supported = false;
-        for operation in find!(operation: Id,
-            snapshot.pattern(r, schema::operation.id().to_inline(), operation))
-        {
-            if operation != schema::POSITIVE {
-                return Err(Error::UnsupportedOperation {
-                    revision,
-                    operation,
-                });
-            }
-            supported = true;
-        }
-        if !supported {
-            return Err(Error::MissingOperation(revision));
-        }
+        let DecodedRule {
+            slots,
+            body,
+            templates,
+            cores,
+            content,
+            literal_terms,
+            bound,
+            ..
+        } = DecodedRule::decode(&snapshot, revision)?;
 
-        // One selected rule's disposable executable constraints, never a
-        // persistent domain catalog. Query program clauses at the point of use.
-        let mut slots = BTreeMap::<Id, usize>::new();
-        let mut body = Vec::new();
-        let mut templates = Vec::new();
-        let mut cores = BTreeMap::<Id, Vec<(Id, Id)>>::new();
-        for relation in [schema::matches.id(), schema::emits.id(), schema::core.id()] {
-            for clause in find!(clause: Id, snapshot.pattern(r, relation.to_inline(), clause)) {
-                let c: Inline<GenId> = clause.to_inline();
-                let mut decoded = false;
-                for (subject, predicate, object) in find!((subject: Id, predicate: Id, object: Id),
-                and!(
-                    snapshot.pattern(c, schema::subject.id().to_inline(), subject),
-                    snapshot.pattern(c, schema::predicate.id().to_inline(), predicate),
-                    snapshot.pattern(c, schema::object.id().to_inline(), object)
-                )) {
-                    decoded = true;
-                    for term in [subject, object] {
-                        let n = slots.len();
-                        slots.entry(term).or_insert(n);
-                    }
-                    if relation == schema::matches.id() {
-                        body.push((subject, predicate, object));
-                    } else if relation == schema::core.id() {
-                        cores.entry(subject).or_default().push((predicate, object));
-                    } else {
-                        templates.push((subject, predicate, object));
-                    }
-                }
-                if !decoded {
-                    return Err(Error::IncompleteClause { revision, clause });
-                }
-            }
-        }
-        let mut content = Vec::new();
-        for constraint in find!(c: Id,
-            snapshot.pattern(r, schema::constraints.id().to_inline(), c))
-        {
-            let c: Inline<GenId> = constraint.to_inline();
-            let mut decoded = false;
-            for (operation, container, needle) in find!((operation: Id, container: Id, needle: Id),
-            and!(
-                snapshot.pattern(c, schema::operation.id().to_inline(), operation),
-                snapshot.pattern(c, schema::container.id().to_inline(), container),
-                snapshot.pattern(c, schema::needle.id().to_inline(), needle)
-            )) {
-                decoded = true;
-                if operation != schema::STRING_CONTAINS {
-                    return Err(Error::UnsupportedConstraint {
-                        revision,
-                        constraint,
-                        operation,
-                    });
-                }
-                for term in [container, needle] {
-                    let n = slots.len();
-                    slots.entry(term).or_insert(n);
-                }
-                content.push(ContentConstraint {
-                    id: constraint,
-                    container,
-                    needle,
-                });
-            }
-            if !decoded {
-                return Err(Error::IncompleteConstraint {
-                    revision,
-                    constraint,
-                });
-            }
-        }
         let mut constraints: Vec<Box<dyn Constraint<'static>>> = Vec::new();
-        let mut bound = BTreeSet::new();
         let mut slot_count = slots.len();
-        if slot_count > 128 {
-            return Err(Error::VariableLimit(revision));
-        }
         let mut inputs = Vec::new();
         for (subject, predicate, object) in body {
             let s = slots[&subject];
             let mut o = slots[&object];
-            bound.extend([subject, object]);
             // Like pattern!, desugar same-term subject/value to native equality:
             // TribleSetConstraint requires distinct variables per position.
             if s == o {
-                if slot_count == 128 {
-                    return Err(Error::VariableLimit(revision));
-                }
                 o = slot_count;
                 slot_count += 1;
                 constraints.push(Box::new(EqualityConstraint::new(s, o)));
             }
             inputs.push((s, predicate, o));
         }
-        for (&term, &slot) in &slots {
+        for &term in &literal_terms {
             let t: Inline<GenId> = term.to_inline();
-            if exists!(temp!(
-                (value),
-                snapshot.pattern::<UnknownInline>(t, schema::literal.id().to_inline(), value)
-            )) {
-                bound.insert(term);
-                constraints.push(Box::new(snapshot.pattern(
-                    t,
-                    schema::literal.id().to_inline(),
-                    Variable::<UnknownInline>::new(slot),
-                )));
-            }
-        }
-        for constraint in &content {
-            for term in [constraint.container, constraint.needle] {
-                if !bound.contains(&term) {
-                    return Err(Error::UnboundContentTerm {
-                        revision,
-                        constraint: constraint.id,
-                        term,
-                    });
-                }
-            }
+            constraints.push(Box::new(snapshot.pattern(
+                t,
+                schema::literal.id().to_inline(),
+                Variable::<UnknownInline>::new(slots[&term]),
+            )));
         }
         // This is the dynamic-clause lowering used by pattern_changes!: one
         // native conjunction per delta position, combined by native union.
@@ -684,46 +780,18 @@ impl Batch {
         let mut values = binding.clone();
         let mut constructed = BTreeMap::new();
         let mut emitted = TribleSet::new();
-        for term in cores.keys() {
-            if bound.contains(term) {
-                return Err(Error::BoundCore {
-                    revision,
-                    term: *term,
-                });
-            }
-        }
-        let mut remaining: BTreeSet<_> = slots
-            .keys()
-            .filter(|term| !bound.contains(*term))
-            .copied()
-            .collect();
-        while !remaining.is_empty() {
-            let before = remaining.len();
-            for term in remaining.clone() {
-                let Some(fields) = cores.get(&term) else {
-                    continue;
-                };
-                if fields.iter().all(|(_, object)| values.contains_key(object)) {
-                    let rows = fields
-                        .iter()
-                        .map(|(attribute, object)| {
-                            IntrinsicEntityRow::new(*attribute, values[object])
-                        })
-                        .collect();
-                    let (root, facts) = build_intrinsic_entity(rows);
-                    emitted += facts;
-                    let root_value: Inline<GenId> = root.to_inline();
-                    values.insert(term, root_value.raw);
-                    constructed.insert(term, root);
-                    remaining.remove(&term);
-                }
-            }
-            if before == remaining.len() {
-                return Err(Error::UnresolvedTerms {
-                    revision,
-                    terms: remaining,
-                });
-            }
+        let core_order = resolve_core_order(revision, slots, bound, cores)?;
+        for term in core_order {
+            let fields = &cores[&term];
+            let rows = fields
+                .iter()
+                .map(|(attribute, object)| IntrinsicEntityRow::new(*attribute, values[object]))
+                .collect();
+            let (root, facts) = build_intrinsic_entity(rows);
+            emitted += facts;
+            let root_value: Inline<GenId> = root.to_inline();
+            values.insert(term, root_value.raw);
+            constructed.insert(term, root);
         }
         let value = |term: Id| -> RawInline { values[&term] };
         for &(subject, predicate, object) in templates {
