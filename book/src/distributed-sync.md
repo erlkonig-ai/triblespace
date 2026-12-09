@@ -1015,6 +1015,14 @@ that arrives outside walks (pending grants whose descriptor arrived, fetched
 definitions, descriptor warmups) crosses the bounded admission bridge and lands
 at the next `Peer::refresh`, which also reobserves the store at once.
 
+An application sharing the peer can call `Peer::subscribe_snapshots()` to
+observe the frozen backing store. A subscriber first receives the latest
+published snapshot, waiting if the peer has yet to take one. Refresh on a
+running peer and incoming landing both publish. A slow subscriber can skip
+intermediate publications and keep reading any snapshot it already holds.
+Compare successive snapshots when the application needs to know what changed.
+Explicit peer shutdown ends the subscription.
+
 ## Grant exchange
 
 Grants gossip by participation, with one passive mechanism for every

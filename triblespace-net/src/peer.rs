@@ -1125,6 +1125,47 @@ where
         StoreGuard(self.store.lock().expect("store mutex"))
     }
 
+    /// Subscribe to this peer's frozen backing-store snapshots.
+    ///
+    /// The first item is the latest snapshot available when polled. If none
+    /// has been published, the stream waits for the first. Later items may
+    /// coalesce: each subscriber sees the newest snapshot when it catches up.
+    /// Holding an item leaves the peer free to publish and the item frozen.
+    ///
+    /// A running peer publishes on refresh and incoming landing. A local or
+    /// dormant peer publishes when it takes a snapshot. Subscribing neither
+    /// starts the host nor takes a snapshot. Publications can have identical
+    /// contents. Explicit shutdown or close ends the stream, including for a
+    /// subscriber that has yet to consume the latest item.
+    ///
+    /// ```
+    /// use futures::StreamExt;
+    /// use triblespace_core::repo::{SnapshotSource, memoryrepo::MemoryRepo};
+    /// use triblespace_net::peer::Peer;
+    ///
+    /// # async fn observe() {
+    /// let mut peer = Peer::local(MemoryRepo::default());
+    /// let mut snapshots = std::pin::pin!(peer.subscribe_snapshots());
+    /// peer.snapshot().unwrap();
+    /// let frozen = snapshots.next().await.unwrap();
+    /// # }
+    /// ```
+    pub fn subscribe_snapshots(&self) -> impl futures::Stream<Item = S::Snapshot> + use<S> {
+        use futures::StreamExt;
+
+        let latest = &self.serving.latest;
+        let mut receiver = latest.cell.subscribe();
+        if receiver.borrow().is_some() || latest.closed.load(Ordering::Relaxed) {
+            receiver.mark_changed();
+        }
+        futures::stream::unfold(receiver, |mut receiver| async move {
+            receiver.changed().await.ok()?;
+            let snapshot = receiver.borrow_and_update().as_ref()?.1.clone();
+            Some((snapshot, receiver))
+        })
+        .fuse()
+    }
+
     /// Host shutdown: withdraw the published observation and explicitly
     /// stop/join the native host. Call off UI/runtime threads, after
     /// cancelling outstanding local acquisition futures. Retained readers
@@ -1593,16 +1634,26 @@ mod tests {
     /// repair records.
     #[tokio::test]
     async fn values_a_walk_lands_are_events() {
+        use futures::{FutureExt, StreamExt};
+
         let key = SigningKey::from_bytes(&[84; 32]);
         let (sender, receiver, _wiring) =
             host::wire(crate::identity::iroh_secret(&key).public().into());
-        let peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
+        let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
         let before = peer.last_event_at();
+        let mut snapshots = std::pin::pin!(peer.subscribe_snapshots());
+        let before_landing = snapshots.next().now_or_never().unwrap().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let blob = Blob::<UnknownBlob>::new(Bytes::from_source(b"landed by a walk".to_vec()));
+        let handle = blob.get_handle();
         let lander = Lander(Arc::downgrade(&peer.serving));
         assert_eq!(lander.land(vec![NetEvent::Blob(blob)]), [true]);
         assert!(peer.last_event_at() > before);
+        assert!(!before_landing.contains_blob(handle).unwrap());
+        let landed = snapshots.next().now_or_never().unwrap().unwrap();
+        assert!(landed.contains_blob(handle).unwrap());
+        peer.refresh();
+        assert!(snapshots.next().now_or_never().unwrap().is_some());
     }
 
     /// A Full selection made while another driver owns the store leaves the

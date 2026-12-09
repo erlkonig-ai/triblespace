@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `Peer::subscribe_snapshots()` streams the latest frozen backing-store
+  snapshot to local consumers, including publications from incoming landing.
+
 - Typed signing key files: Core reads and writes a format naming the
   key's scheme and handle, and `trible pile signing-key` gains `init
   --scheme`, `show` and `convert --scheme ed25519`. Existing key loading
