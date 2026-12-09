@@ -141,7 +141,7 @@ pub enum IntentDirection {
     },
 }
 
-fn scheme_name(scheme: Id) -> &'static str {
+pub(crate) fn scheme_name(scheme: Id) -> &'static str {
     if scheme == SCHEME_ED25519 {
         "ed25519"
     } else if scheme == SCHEME_ML_DSA_44 {

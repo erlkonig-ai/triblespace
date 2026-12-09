@@ -68,7 +68,7 @@ use crate::repo::{
 use crate::signing::{Signer, SigningPublicKey};
 
 use super::discovery::CollectionDiscoveryError;
-use super::records::{CollectionCommit, KeyedCommitVerificationError};
+use super::records::{CollectionCommit, CollectionRecordFingerprint, KeyedCommitVerificationError};
 use super::{
     Collection, CollectionData, CollectionHandle, CollectionRead, CollectionRecord, CollectionStore,
 };
@@ -384,6 +384,74 @@ impl MigrationSurvey {
     }
 }
 
+/// The content pair a COMMIT asserts, or `None` when its signature does not
+/// verify: an unverifiable signature is not an assertion, so such a commit is
+/// neither a source nor an author. This is the one definition of what a
+/// COMMIT carries; [`survey`] and [`resolve_sources`] both decide through it.
+pub fn carried_pair(commit: &CollectionCommit) -> Option<CommitPair> {
+    #[cfg(test)]
+    tests::VERIFICATIONS.with(|count| count.set(count.get() + 1));
+    commit.verify_strict().ok()?;
+    Some((commit.data(), commit.metadata()))
+}
+
+/// One COMMIT that carried content resolves to: the commit and its author.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CarrySource {
+    /// The source COMMIT's record id.
+    pub commit: CollectionRecordFingerprint,
+    /// The raw Ed25519 public key that signed it.
+    pub author: [u8; 32],
+}
+
+/// Resolve content pairs held by `target` against the COMMITs that assert
+/// them elsewhere.
+///
+/// For each pair in `pairs`: every COMMIT of a collection other than
+/// `target` whose [`carried_pair`] is exactly that pair, in record-id order.
+/// Only commits whose stated pair is one of `pairs` are verified.
+/// Adoption records no provenance (the adopter signs only the act of
+/// adoption), so original authors are resolved here, not recorded. Content
+/// asserted identically in several collections, or by several signers,
+/// resolves to every one of those commits. A pair with no source is absent
+/// from the result.
+pub fn resolve_sources<S>(
+    snapshot: &S,
+    target: CollectionHandle,
+    pairs: &BTreeSet<CommitPair>,
+) -> Result<BTreeMap<CommitPair, Vec<CarrySource>>, S::RecordsError>
+where
+    S: CollectionRead,
+{
+    let mut resolved: BTreeMap<CommitPair, BTreeSet<CarrySource>> = BTreeMap::new();
+    if pairs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    for record in snapshot.records()? {
+        let CollectionRecord::Commit(commit) = record? else {
+            continue;
+        };
+        if commit.collection() == target {
+            continue;
+        }
+        // Compare the stated pair first; only a candidate is verified.
+        if !pairs.contains(&(commit.data(), commit.metadata())) {
+            continue;
+        }
+        let Some(pair) = carried_pair(&commit) else {
+            continue;
+        };
+        resolved.entry(pair).or_default().insert(CarrySource {
+            commit: commit.fingerprint(),
+            author: commit.public_key().raw,
+        });
+    }
+    Ok(resolved
+        .into_iter()
+        .map(|(pair, sources)| (pair, sources.into_iter().collect()))
+        .collect())
+}
+
 /// Failure of [`survey`]: only the record walk can fail.
 ///
 /// Everything else this module reads — a descriptor, a policy, a proof — is
@@ -449,7 +517,7 @@ where
             }
             continue;
         };
-        if commit.verify_strict().is_err() {
+        let Some(pair) = carried_pair(commit) else {
             // An unverifiable signature is not an assertion. On a source it
             // carries no author claim, and the author claim is what the
             // admission split is about; on the target it does not make the
@@ -460,8 +528,7 @@ where
                 target_invalid += 1;
             }
             continue;
-        }
-        let pair = (commit.data(), commit.metadata());
+        };
         if is_target {
             target_content.insert(pair);
             if Some(commit.public_key().raw) == signer_bytes {
@@ -712,6 +779,17 @@ mod tests {
     use crate::repo::memoryrepo::MemoryRepo;
     use crate::repo::SnapshotSource;
     use crate::trible::Fragment;
+
+    thread_local! {
+        /// Signature checks [`carried_pair`] made on this thread; tests read
+        /// the difference across one call.
+        pub(super) static VERIFICATIONS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    fn verifications() -> usize {
+        VERIFICATIONS.with(std::cell::Cell::get)
+    }
 
     fn signer(byte: u8) -> SigningKey {
         SigningKey::from_bytes(&[byte; 32])
@@ -1430,5 +1508,99 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// Resolving sources verifies only the commits whose content pair is one
+    /// of those asked about, and the result is the same as verifying all.
+    ///
+    /// Three legacy commits in the source, plus one whose signature is
+    /// broken and whose pair nobody asks about. Asking about one pair checks
+    /// one signature; the broken, non-matching commit is neither verified
+    /// nor reported. A broken commit over the asked-about pair is verified
+    /// and still not reported.
+    #[test]
+    fn resolving_sources_verifies_only_commits_whose_pair_matches() {
+        let Cutover {
+            mut store,
+            old,
+            new,
+            old_key,
+            ..
+        } = cutover(&[]);
+        let wanted = store.commit(old, &old_key, row(0x11)).unwrap();
+        store.commit(old, &old_key, row(0x22)).unwrap();
+        store.commit(old, &old_key, row(0x33)).unwrap();
+        let forge = |data: [u8; 32]| {
+            let genuine = CollectionCommit::sign(
+                &signer(3),
+                old.handle(),
+                Inline::new(data),
+                Inline::new([0x00; 32]),
+            );
+            let (r, s) = genuine.signature();
+            let mut broken = s.raw;
+            broken[0] ^= 0x01;
+            CollectionCommit::from_parts(
+                genuine.collection(),
+                genuine.data(),
+                genuine.metadata(),
+                genuine.public_key(),
+                r,
+                Inline::new(broken),
+            )
+        };
+        store
+            .insert(CollectionRecord::Commit(forge([0xCD; 32])))
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let pair = (wanted.data(), wanted.metadata());
+        let pairs: BTreeSet<CommitPair> = [pair].into_iter().collect();
+
+        let before = verifications();
+        let resolved = resolve_sources(&snapshot, new.handle(), &pairs).unwrap();
+        assert_eq!(
+            verifications() - before,
+            1,
+            "only the matching commit is verified"
+        );
+        assert_eq!(
+            resolved.get(&pair).map(Vec::as_slice),
+            Some(
+                &[CarrySource {
+                    commit: wanted.fingerprint(),
+                    author: old_key.verifying_key().to_bytes(),
+                }][..]
+            )
+        );
+        assert_eq!(resolved.len(), 1);
+
+        // An invalid commit over the asked-about pair is a candidate: it is
+        // verified, and its failed verification keeps it out of the result.
+        let forged_match = {
+            let genuine = CollectionCommit::sign(&signer(4), old.handle(), pair.0, pair.1);
+            let (r, s) = genuine.signature();
+            let mut broken = s.raw;
+            broken[0] ^= 0x01;
+            CollectionCommit::from_parts(
+                genuine.collection(),
+                genuine.data(),
+                genuine.metadata(),
+                genuine.public_key(),
+                r,
+                Inline::new(broken),
+            )
+        };
+        store
+            .insert(CollectionRecord::Commit(forged_match))
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let before = verifications();
+        let again = resolve_sources(&snapshot, new.handle(), &pairs).unwrap();
+        assert_eq!(
+            verifications() - before,
+            2,
+            "both commits over the pair are verified"
+        );
+        assert_eq!(again, resolved, "the invalid one is not a source");
     }
 }

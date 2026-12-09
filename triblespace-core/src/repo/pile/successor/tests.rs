@@ -1369,3 +1369,62 @@ fn a_failed_keyed_read_after_a_lost_acceptance_leaves_no_stale_foundation() {
     drop((admitted, lost, fresh_snapshot));
     fresh.into_inner().records.close().unwrap();
 }
+
+/// The snapshot's named collections include one named only by keyed COMMIT
+/// frames and one named only by a keyed ATTACH, before and after reopen,
+/// while CollectionRead's legacy set still leaves the keyed-commit one out.
+#[test]
+fn named_collections_include_keyed_commit_and_keyed_attach_only_collections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-named.pile");
+    std::fs::File::create(&path).unwrap();
+    let root = Signer::ml_dsa_44_from_seed(&[61; 32]).unwrap();
+    let host = SigningKey::from_bytes(&[62; 32]);
+    let mut pile = super::super::Pile::open_as(&path, host.verifying_key()).unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [root.public_key()],
+        1,
+    )
+    .unwrap();
+    let committed =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("keyed-commit-only", binding.clone()),
+        )
+        .unwrap();
+    let attached =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("keyed-attach-only", binding),
+        )
+        .unwrap();
+    pile.commit_keyed(committed, &root, entity! { metadata::name: "only keyed" })
+        .unwrap();
+    pile.attach_keyed(
+        &root,
+        attached.handle(),
+        Inline::new([0x55; 32]),
+        Inline::new([0xAB; 32]),
+    )
+    .unwrap();
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let mut reopened = super::super::Pile::open(&path).unwrap();
+    let snapshot = reopened.snapshot().unwrap();
+    assert!(crate::collection::CollectionRead::records(&snapshot)
+        .unwrap()
+        .all(|record| {
+            let collection = record.unwrap().collection();
+            collection != committed.handle() && collection != attached.handle()
+        }));
+    let named = snapshot.named_collections();
+    assert!(named.contains(&committed.handle()), "keyed commit only");
+    assert!(named.contains(&attached.handle()), "keyed attach only");
+    let legacy = crate::collection::CollectionRead::collections(&snapshot).unwrap();
+    assert!(
+        !legacy.contains(&committed.handle()),
+        "legacy grammar unchanged"
+    );
+    drop(snapshot);
+    reopened.close().unwrap();
+}

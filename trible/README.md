@@ -321,7 +321,7 @@ pinned local snapshot before disclosing a manifest or PATCH leaf. A new
 self-contained proof lands inertly and can authorize a later retry; it never
 changes admission for the immutable current session or creates blob WANTs.
 
-- `pile net identity [--key PATH]` — print this node's iroh identity (auto-generates a key if missing).
+- `pile net identity [--key PATH]` — print this node's endpoint id and which key file it comes from; never creates a key.
 - `pile net health <PILE> [--key REPORTING_KEY] [--max-age SECONDS]` — read local
   timestamped health observations without network probes. The reader accepts
   a maximum age of 180 seconds by default; set `--max-age` or
