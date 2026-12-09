@@ -378,11 +378,11 @@ fn decide(
     Err(undefined)
 }
 
-/// The fetch of the blobs a request from `peer` waits for, if any: the
-/// definitions, keys and signatures its evidence needs, asked first of the
-/// peer, which held them to present its proofs, then of the proofs' root and
-/// delegates. Each blob lands by its handle or not at all, and its arrival
-/// revisits the refused request ([`Peerings::observe`]).
+/// The fetch of the blobs a request or a standing peering with `peer` waits
+/// for, if any: the definitions, keys and signatures its evidence needs,
+/// asked first of the peer, which held them to present its proofs, then of
+/// the proofs' root and delegates. Each blob lands by its handle or not at all, and its arrival
+/// revisits the refused request or the peering ([`Peerings::observe`]).
 fn wanted(
     peer: PeerId,
     undefined: &[RawHash],
@@ -517,9 +517,9 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         }
     }
 
-    /// The blobs refused requests wait for since the last call, each to be
-    /// fetched from the asker, then from its credentials' root and
-    /// delegated keys.
+    /// The blobs refused requests and standing peerings wait for since the
+    /// last call, each to be fetched from the asker, then from its
+    /// credentials' root and delegated keys.
     pub(crate) fn take_wanted(&mut self) -> Vec<Fetch> {
         std::mem::take(&mut self.wanted)
     }
@@ -1145,6 +1145,10 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     &peering.presented,
                     peering.solicits,
                 );
+                // What a standing peering waits for is fetched as a refused
+                // request's is, the presenter first: a credential presented
+                // on it may need blobs no other route brings.
+                let wanted = wanted(link.peer(), &peering.awaiting, &peering.presented);
                 if current != mine {
                     mine = current;
                     link.send(Frame::PeerFlags {
@@ -1162,6 +1166,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     };
                     self.changed = true;
                 }
+                self.wanted.extend(wanted);
             }
             Side::Idle => {
                 let Some((theirs, _)) = peering.refused else {
