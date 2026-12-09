@@ -93,6 +93,21 @@ pub enum OwnerAcquired {
     Unavailable(String),
 }
 
+impl OwnerAcquired {
+    /// How a reader reports this answer for a blob it did not get: `no
+    /// provider ...` naming the peers contacted, `owner unavailable: ...`
+    /// (nothing was looked up) or `acquisition failed: the owner reported:
+    /// ...`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Readable => "readable".into(),
+            Self::NoProvider { contacted } => describe_no_provider(contacted),
+            Self::Failed(why) => format!("acquisition failed: the owner reported: {why}"),
+            Self::Unavailable(why) => format!("owner unavailable: {why}"),
+        }
+    }
+}
+
 /// The owner side of a request: acquire one exact handle into the pile.
 pub trait Acquirer: Send + Sync + 'static {
     fn acquire(&self, hash: RawHash) -> BoxFuture<'static, OwnerAnswer>;

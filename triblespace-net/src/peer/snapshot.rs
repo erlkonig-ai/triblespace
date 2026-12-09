@@ -256,16 +256,18 @@ where
     }
 
     /// Ask the pile's owner to acquire `handle` into the store, then read it
-    /// from the store like any resident blob. A completed lookup that found
-    /// no provider is `Ok(None)`; an owner that is unavailable or fails is an
-    /// error. Either way the reason is kept for `explain_miss`.
+    /// from the store like any resident blob. Every other answer -- no
+    /// provider, owner unavailable, failed -- is a miss (`Ok(None)`) whose
+    /// typed answer is kept for `owner_answer` and `explain_miss`. Only a
+    /// local fault, or an owner claiming bytes this pile does not hold, is
+    /// an error.
     #[cfg(unix)]
     async fn acquire_from_owner(
         &self,
         delegation: &super::owner::Delegation,
         handle: Inline<Handle<UnknownBlob>>,
     ) -> Result<Option<S::Snapshot>, PeerAcquireError> {
-        use crate::owner::{OwnerAcquired, OWNER_REQUEST_DEADLINE, describe_no_provider, request_at};
+        use crate::owner::{OWNER_REQUEST_DEADLINE, OwnerAcquired, request_at};
         let answer = request_at(
             &delegation.pile,
             &delegation.socket,
@@ -273,10 +275,6 @@ where
             OWNER_REQUEST_DEADLINE,
         )
         .await;
-        let failed = |reason: String| {
-            delegation.remember(handle.raw, reason.clone());
-            Err(PeerAcquireError(reason))
-        };
         match answer {
             OwnerAcquired::Readable => {
                 let reader = self.observe()?;
@@ -287,19 +285,21 @@ where
                     delegation.forget(handle.raw);
                     Ok(Some(reader))
                 } else {
-                    failed(
+                    Err(PeerAcquireError(
                         "acquisition failed: the owner reported the blob readable, \
                          but this pile does not hold it"
                             .into(),
-                    )
+                    ))
                 }
             }
-            OwnerAcquired::NoProvider { contacted } => {
-                delegation.remember(handle.raw, describe_no_provider(&contacted));
+            // No owner, no provider, or an owner that could not establish
+            // availability: the blob is missing here, which a reader that
+            // tolerates absent blobs handles as it always has. The typed
+            // answer is kept for owner_answer and explain_miss.
+            answer => {
+                delegation.remember(handle.raw, answer);
                 Ok(None)
             }
-            OwnerAcquired::Unavailable(why) => failed(format!("owner unavailable: {why}")),
-            OwnerAcquired::Failed(why) => failed(format!("acquisition failed: the owner reported: {why}")),
         }
     }
 }

@@ -12,18 +12,18 @@ use triblespace_core::repo::{BlobStoreMeta, BlobStorePut, SnapshotSource};
 
 use super::{HostState, Latest, SharedHost};
 use crate::host::{ExactFetch, INTERACTIVE_FETCH_DEADLINE};
-use crate::owner::{Acquirer, OwnerAnswer};
+use crate::owner::{Acquirer, OwnerAcquired, OwnerAnswer};
 use crate::protocol::RawHash;
 
 /// Reasons kept for [`explain_miss`](triblespace_core::repo::async_store::AsyncBlobStoreAcquire::explain_miss).
 const REMEMBERED_MISSES: usize = 256;
 
-/// Where a [`delegating`](super::Peer::delegating) peer asks, and what it
-/// last heard about the blobs it could not read.
+/// Where a [`delegating`](super::Peer::delegating) peer asks, and what its
+/// owner last answered for the blobs it could not read.
 pub(crate) struct Delegation {
     pub(super) pile: PathBuf,
     pub(super) socket: PathBuf,
-    misses: Mutex<VecDeque<(RawHash, String)>>,
+    misses: Mutex<VecDeque<(RawHash, OwnerAcquired)>>,
 }
 
 impl Delegation {
@@ -35,13 +35,13 @@ impl Delegation {
         }
     }
 
-    pub(super) fn remember(&self, hash: RawHash, reason: String) {
+    pub(super) fn remember(&self, hash: RawHash, answer: OwnerAcquired) {
         let mut misses = self.misses.lock().expect("miss mutex");
         misses.retain(|(missed, _)| *missed != hash);
         if misses.len() == REMEMBERED_MISSES {
             misses.pop_front();
         }
-        misses.push_back((hash, reason));
+        misses.push_back((hash, answer));
     }
 
     pub(super) fn forget(&self, hash: RawHash) {
@@ -51,13 +51,13 @@ impl Delegation {
             .retain(|(missed, _)| *missed != hash);
     }
 
-    pub(super) fn reason(&self, hash: RawHash) -> Option<String> {
+    pub(super) fn answer(&self, hash: RawHash) -> Option<OwnerAcquired> {
         self.misses
             .lock()
             .expect("miss mutex")
             .iter()
             .find(|(missed, _)| *missed == hash)
-            .map(|(_, reason)| reason.clone())
+            .map(|(_, answer)| answer.clone())
     }
 }
 

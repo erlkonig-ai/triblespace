@@ -648,10 +648,15 @@ where
     /// Resident reads, snapshots, local writes, flush, and close behave as
     /// on a [`local`](Self::local) peer. A missing blob is requested from
     /// the owner: once the owner reports it readable, it is read from the
-    /// store like any resident blob. A completed lookup with no provider is
-    /// `Ok(None)`; an owner that cannot be reached, or that fails, is an
-    /// error. [`explain_miss`](AsyncBlobStoreAcquire::explain_miss) says
-    /// which, and names the peers a completed lookup contacted.
+    /// store like any resident blob. Any other answer is a miss, as on a
+    /// local peer: [`acquire`](Self::acquire) answers `Ok(None)` and a
+    /// snapshot's [`get`](PeerSnapshot::get) [`PeerGetError::Missing`].
+    /// [`owner_answer`](Self::owner_answer) says which answer it was --
+    /// owner unavailable (nothing was looked up), no provider (naming the
+    /// peers the owner contacted) or failed -- and
+    /// [`explain_miss`](AsyncBlobStoreAcquire::explain_miss) says it in
+    /// words. Like a local peer's, [`id`](Self::id) names a fresh handle no
+    /// endpoint binds.
     #[cfg(unix)]
     pub(crate) fn delegating(store: S, pile: &std::path::Path, socket: &std::path::Path) -> Self {
         let authority = SigningKey::from_bytes(&rand::random()).verifying_key();
@@ -666,7 +671,7 @@ where
     fn delegated_miss(&self, handle: Inline<Handle<UnknownBlob>>) -> Option<String> {
         #[cfg(unix)]
         if let HostState::Delegating(delegation) = &self.host.lock().expect("host mutex").state {
-            return delegation.reason(handle.raw);
+            return delegation.answer(handle.raw).map(|answer| answer.describe());
         }
         let _ = handle;
         None
@@ -680,8 +685,10 @@ where
         &self,
         handle: Inline<Handle<UnknownBlob>>,
     ) -> Option<crate::owner::OwnerAcquired> {
-        let _ = handle;
-        None // red stub
+        match &self.host.lock().expect("host mutex").state {
+            HostState::Delegating(delegation) => delegation.answer(handle.raw),
+            _ => None,
+        }
     }
 
     /// A cloneable acquirer for this peer's pile, which an owner serves to

@@ -683,26 +683,25 @@ fn run_acquire(
             i32::from(!verified)
         }
         Err(PeerGetError::Missing(_)) => {
+            use triblespace_net::owner::OwnerAcquired;
             let reason = store
                 .explain_miss(handle)
                 .unwrap_or_else(|| "no provider".to_owned());
-            println!("outcome: no-provider");
+            let (outcome, code) = match store.owner_answer(handle) {
+                Some(OwnerAcquired::Unavailable(_)) => ("owner-unavailable", 4),
+                Some(OwnerAcquired::Failed(_)) => ("failed", 1),
+                Some(OwnerAcquired::NoProvider { .. } | OwnerAcquired::Readable) | None => {
+                    ("no-provider", 3)
+                }
+            };
+            println!("outcome: {outcome}");
             println!("reason: {reason}");
-            3
+            code
         }
         Err(error) => {
-            let reason = store
-                .explain_miss(handle)
-                .unwrap_or_else(|| format!("acquisition failed: {error}"));
-            if reason.starts_with("owner unavailable") {
-                println!("outcome: owner-unavailable");
-                println!("reason: {reason}");
-                4
-            } else {
-                println!("outcome: failed");
-                println!("reason: {reason}");
-                1
-            }
+            println!("outcome: failed");
+            println!("reason: acquisition failed: {error}");
+            1
         }
     };
     drop(before);
