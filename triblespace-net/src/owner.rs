@@ -287,7 +287,9 @@ fn read_answer(stream: &mut impl Read) -> io::Result<OwnerAnswer> {
                 .map(OwnerAnswer::Failed)
                 .map_err(|_| invalid("the owner's failure text is not UTF-8".into()))
         }
-        tag => Err(invalid(format!("malformed owner answer (tag {tag}, length {count})"))),
+        tag => Err(invalid(format!(
+            "malformed owner answer (tag {tag}, length {count})"
+        ))),
     }
 }
 
@@ -337,10 +339,6 @@ pub fn request_blocking(
     hash: RawHash,
     deadline: Duration,
 ) -> OwnerAcquired {
-    if true {
-        let _ = (pile, socket, hash, deadline);
-        return OwnerAcquired::Failed("red stub: no owner request is made yet".into());
-    }
     let scope = match pile_scope(pile) {
         Ok(scope) => scope,
         Err(error) => {
@@ -445,7 +443,10 @@ impl OwnerAcquisition {
     pub fn serve_at(pile: &Path, socket: &Path, acquirer: impl Acquirer) -> io::Result<Self> {
         let scope = pile_scope(pile)?;
         let dir = socket.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "the socket path has no directory")
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the socket path has no directory",
+            )
         })?;
         prepare_private_dir(dir)?;
         let listener = match UnixListener::bind(socket) {
@@ -610,8 +611,7 @@ async fn answer(
 /// One line naming a completed lookup's contacted peers.
 pub fn describe_no_provider(contacted: &[PeerId]) -> String {
     if contacted.is_empty() {
-        return "no provider: the owner's lookup completed without reaching another holder"
-            .into();
+        return "no provider: the owner's lookup completed without reaching another holder".into();
     }
     let names = contacted
         .iter()
@@ -658,7 +658,10 @@ mod tests {
             assert_eq!(read_answer(&mut &bytes[..]).unwrap(), answer);
         }
         let request = encode_request(&[7; SCOPE_BYTES], &[9; 32]);
-        assert_eq!(decode_request(&request).unwrap(), ([7; SCOPE_BYTES], [9; 32]));
+        assert_eq!(
+            decode_request(&request).unwrap(),
+            ([7; SCOPE_BYTES], [9; 32])
+        );
         let mut foreign = request;
         foreign[0] = b'X';
         assert!(decode_request(&foreign).is_err());
@@ -718,8 +721,8 @@ mod tests {
         let (dir, pile, socket) = scratch();
         let other = dir.path().join("other.pile");
         std::fs::File::create(&other).unwrap();
-        let _server = OwnerAcquisition::serve_at(&pile, &socket, answering(OwnerAnswer::Readable))
-            .unwrap();
+        let _server =
+            OwnerAcquisition::serve_at(&pile, &socket, answering(OwnerAnswer::Readable)).unwrap();
         let answer = request_blocking(&other, &socket, [4; 32], Duration::from_secs(5));
         assert!(
             matches!(&answer, OwnerAcquired::Failed(why) if why.contains("different pile")),
@@ -732,8 +735,7 @@ mod tests {
         let (_dir, pile, socket) = scratch();
         let first =
             OwnerAcquisition::serve_at(&pile, &socket, answering(OwnerAnswer::Readable)).unwrap();
-        let refused =
-            OwnerAcquisition::serve_at(&pile, &socket, answering(OwnerAnswer::Readable));
+        let refused = OwnerAcquisition::serve_at(&pile, &socket, answering(OwnerAnswer::Readable));
         assert_eq!(refused.err().unwrap().kind(), io::ErrorKind::AddrInUse);
         // A crashed owner leaves its socket file behind.
         std::mem::forget(first.stop_for_test());
@@ -751,11 +753,16 @@ mod tests {
     fn a_shared_socket_directory_is_refused() {
         let (_dir, pile, socket) = scratch();
         let shared = socket.parent().unwrap();
-        std::fs::DirBuilder::new().mode(0o777).create(shared).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o777)
+            .create(shared)
+            .unwrap();
         std::fs::set_permissions(shared, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let refused =
-            OwnerAcquisition::serve_at(&pile, &socket, answering(OwnerAnswer::Readable));
-        assert_eq!(refused.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        let refused = OwnerAcquisition::serve_at(&pile, &socket, answering(OwnerAnswer::Readable));
+        assert_eq!(
+            refused.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let answer = request_blocking(&pile, &socket, [4; 32], Duration::from_secs(2));
         assert!(
             matches!(&answer, OwnerAcquired::Unavailable(why) if why.contains("not private")),

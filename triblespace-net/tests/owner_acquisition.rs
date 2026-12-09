@@ -125,10 +125,30 @@ async fn network_with_provider(
     let owner_endpoint = test_endpoint(network, identity(&owner_key)).await;
 
     let mut provider_store = MemoryRepo::default();
-    provider_store.put::<UnknownBlob, _>(payload.clone()).unwrap();
-    let mut directory = bring_up(directory_endpoint, &directory_key, MemoryRepo::default(), None).await;
-    let mut provider = bring_up(provider_endpoint, &provider_key, provider_store, Some(directory_id)).await;
-    let mut owner = bring_up(owner_endpoint, &owner_key, scratch_pile(pile), Some(directory_id)).await;
+    provider_store
+        .put::<UnknownBlob, _>(payload.clone())
+        .unwrap();
+    let mut directory = bring_up(
+        directory_endpoint,
+        &directory_key,
+        MemoryRepo::default(),
+        None,
+    )
+    .await;
+    let mut provider = bring_up(
+        provider_endpoint,
+        &provider_key,
+        provider_store,
+        Some(directory_id),
+    )
+    .await;
+    let mut owner = bring_up(
+        owner_endpoint,
+        &owner_key,
+        scratch_pile(pile),
+        Some(directory_id),
+    )
+    .await;
     directory.refresh();
     provider.refresh();
     owner.refresh();
@@ -158,13 +178,23 @@ async fn a_delegating_reader_reads_a_remote_blob_through_the_owner_and_keeps_its
     let before = reader.snapshot().unwrap();
     assert!(!before.contains_blob(handle).unwrap());
 
-    let read: Bytes = before.get(handle).await.expect("acquired through the owner");
+    let read: Bytes = before
+        .get(handle)
+        .await
+        .expect("acquired through the owner");
     assert_eq!(read.as_ref(), payload.as_ref());
     // The frozen semantic observation did not move; a new one holds the blob.
     assert!(!before.contains_blob(handle).unwrap());
     assert!(reader.snapshot().unwrap().contains_blob(handle).unwrap());
     // The owner landed it in the shared pile, not in the reader's memory.
-    assert!(Pile::open(&pile).unwrap().snapshot().unwrap().contains_blob(handle).unwrap());
+    assert!(
+        Pile::open(&pile)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .contains_blob(handle)
+            .unwrap()
+    );
     assert_eq!(reader.explain_miss(handle), None);
 
     serving.stop_and_join();
@@ -191,7 +221,9 @@ async fn a_completed_lookup_without_a_provider_names_the_peers_it_contacted() {
     };
     assert!(contacted.contains(&directory), "{contacted:?}");
     assert!(
-        contacted.iter().all(|peer| [directory, provider].contains(peer)),
+        contacted
+            .iter()
+            .all(|peer| [directory, provider].contains(peer)),
         "{contacted:?}"
     );
 
@@ -221,21 +253,71 @@ async fn without_an_owner_resident_reads_work_and_a_miss_is_owner_unavailable() 
 
     let mut reader = Leech::delegating_at(Pile::open(&pile).unwrap(), &pile, &socket);
     let snapshot = reader.snapshot().unwrap();
-    let bytes: Bytes = snapshot.get(resident).await.expect("a resident hit needs no owner");
+    let bytes: Bytes = snapshot
+        .get(resident)
+        .await
+        .expect("a resident hit needs no owner");
     assert_eq!(bytes.as_ref(), b"already here");
 
-    let error = reader.acquire(absent).await.expect_err("no owner, no lookup");
-    assert!(error.to_string().starts_with("owner unavailable"), "{error}");
+    let error = reader
+        .acquire(absent)
+        .await
+        .expect_err("no owner, no lookup");
+    assert!(
+        error.to_string().starts_with("owner unavailable"),
+        "{error}"
+    );
     let reason = reader.explain_miss(absent).expect("the reason is kept");
     assert!(reason.starts_with("owner unavailable"), "{reason}");
     assert!(!reason.contains("no provider"), "{reason}");
 }
 
+/// An owner whose lookup reaches no remote has not completed a lookup: it
+/// answers failed, never "no provider".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_whose_lookup_reaches_nobody_answers_failed_not_no_provider() {
+    init_tracing();
+    let scratch = tempfile::tempdir().unwrap();
+    let pile = scratch.path().join("node.pile");
+    let socket = scratch.path().join("run").join("acquire.sock");
+    let network = TestNetwork::new();
+    let owner_key = key(0x61);
+    let owner_endpoint = test_endpoint(&network, identity(&owner_key)).await;
+    // A daemon no endpoint answers for.
+    let absent = identity(&key(0x62)).endpoint_id();
+    let mut owner = bring_up(
+        owner_endpoint,
+        &owner_key,
+        scratch_pile(&pile),
+        Some(absent),
+    )
+    .await;
+    owner.refresh();
+    let serving = OwnerAcquisition::serve_at(&pile, &socket, owner.exact_acquirer()).unwrap();
+    let nobody = handle_of(Bytes::from_source(b"asked of nobody".to_vec()));
+
+    let answer = owner::request_at(&pile, &socket, nobody.raw, owner::OWNER_REQUEST_DEADLINE).await;
+    assert!(matches!(answer, OwnerAcquired::Failed(_)), "{answer:?}");
+
+    let mut reader = Leech::delegating_at(Pile::open(&pile).unwrap(), &pile, &socket);
+    let error = reader
+        .acquire(nobody)
+        .await
+        .expect_err("an incomplete lookup is no answer");
+    assert!(
+        error.to_string().starts_with("acquisition failed"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("no provider"), "{error}");
+
+    serving.stop_and_join();
+    drop(owner.into_store());
+}
+
 /// The exact handle of `bytes`.
 fn handle_of(
     bytes: Bytes,
-) -> triblespace_core::inline::Inline<
-    triblespace_core::inline::encodings::hash::Handle<UnknownBlob>,
-> {
+) -> triblespace_core::inline::Inline<triblespace_core::inline::encodings::hash::Handle<UnknownBlob>>
+{
     triblespace_core::blob::Blob::<UnknownBlob>::new(bytes).get_handle()
 }

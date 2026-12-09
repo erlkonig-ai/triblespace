@@ -108,10 +108,6 @@ where
     }
 
     async fn settle(&self, hash: RawHash) -> OwnerAnswer {
-        if true {
-            let _ = hash;
-            return OwnerAnswer::Failed("red stub: the owner does not acquire yet".into());
-        }
         let handle = Inline::<Handle<UnknownBlob>>::new(hash);
         match self.resident(handle) {
             Ok(true) => return OwnerAnswer::Readable,

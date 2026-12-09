@@ -266,11 +266,6 @@ where
         handle: Inline<Handle<UnknownBlob>>,
     ) -> Result<Option<S::Snapshot>, PeerAcquireError> {
         use crate::owner::{OwnerAcquired, OWNER_REQUEST_DEADLINE, describe_no_provider, request_at};
-        if true {
-            let _ = (delegation, handle);
-            // Red stub: a delegating peer answers a miss as a local one does.
-            return Ok(None);
-        }
         let answer = request_at(
             &delegation.pile,
             &delegation.socket,
