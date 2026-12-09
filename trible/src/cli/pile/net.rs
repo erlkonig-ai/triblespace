@@ -1,6 +1,8 @@
 //! CLI commands for collection-scoped pile repair.
 
 mod dashboard;
+mod field_receiver;
+mod field_sender;
 mod telemetry;
 
 use std::collections::BTreeSet;
@@ -659,6 +661,24 @@ fn run_sync(
         },
     )?;
     peer.activate_collections(selected.iter().copied());
+    let field_collection = std::env::var("FIELDWORK_COLLECTION").ok()
+        .map(|s| parse_collection(&s)).transpose()?;
+    let mut capture = match std::env::var_os("FIELDWORK_CORPUS") {
+        Some(corpus) => Some(field_sender::Sender::open(
+            Path::new(&corpus),
+            std::env::var_os("FIELDWORK_START_FILE").ok_or_else(|| anyhow!("missing FIELDWORK_START_FILE"))?.into(),
+            &peer.store().snapshot()?,
+            field_collection.ok_or_else(|| anyhow!("missing FIELDWORK_COLLECTION"))?,
+        )?),
+        None => None,
+    };
+    let mut drive = std::env::var_os("FIELDWORK_EXPECTED")
+        .map(|path| field_receiver::Receiver::open(Path::new(&path))).transpose()?;
+    if drive.is_some() && field_collection.is_none() {
+        return Err(anyhow!("missing receiver collection"));
+    }
+    let mut field_snapshots = peer.field_snapshot_watch();
+    let mut field_wakes = 0u64;
 
     eprintln!("node: {}", peer.id());
     eprintln!("{}", bound_line(&peer.bound_sockets()));
@@ -813,7 +833,27 @@ fn run_sync(
             for line in grant_changes(&health, &mut grants_seen) {
                 eprintln!("{line}");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let fallback = tokio::time::sleep(std::time::Duration::from_millis(100));
+            tokio::pin!(fallback);
+            loop {
+                tokio::select! {
+                    () = &mut fallback => break,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(1)),
+                        if capture.is_some() => {
+                        if let Some(capture) = capture.as_mut() {
+                            capture.poll(&mut peer, &key)?;
+                        }
+                    }
+                    changed = field_snapshots.changed(), if drive.is_some() => {
+                        changed.map_err(|_| anyhow!("resident snapshot subscription closed"))?;
+                        let observation = field_snapshots.borrow_and_update().clone();
+                        if let Some((_, snapshot)) = observation {
+                            field_wakes += 1;
+                            drive.as_mut().expect("enabled").observe(snapshot, field_collection.expect("checked at startup"))?;
+                        }
+                    }
+                }
+            }
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -829,6 +869,9 @@ fn run_sync(
         }
     });
     eprintln!("wants: {wants_fulfilled_total} fulfilled this run; {wants_pending} still pending");
+    if drive.is_some() {
+        eprintln!("FIELD_RECEIVER_SNAPSHOT_WAKES {field_wakes}");
+    }
     let close = peer
         .into_store()
         .close()

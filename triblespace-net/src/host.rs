@@ -628,6 +628,7 @@ pub struct NetSender<R> {
     cap: tokio::sync::watch::Receiver<Option<Arc<dyn NetCapability>>>,
     /// Where the store side installs the landing of what walks receive.
     lander: tokio::sync::watch::Sender<Option<Arc<dyn Land>>>,
+    pub(crate) held_ready: Arc<tokio::sync::Notify>,
     id: EndpointId,
     health: Health,
 }
@@ -798,6 +799,7 @@ pub struct HostWiring<R> {
     snapshot: SnapshotSlot<R>,
     cap_tx: tokio::sync::watch::Sender<Option<Arc<dyn NetCapability>>>,
     lander: LandSlot,
+    held_ready: Arc<tokio::sync::Notify>,
     health: Health,
 }
 
@@ -817,12 +819,14 @@ pub fn wire<R>(id: EndpointId) -> (NetSender<R>, NetReceiver, HostWiring<R>) {
     let (snapshot_tx, snapshot) = tokio::sync::watch::channel(None);
     let (cap_tx, cap_rx) = tokio::sync::watch::channel(None);
     let (lander_tx, lander) = tokio::sync::watch::channel(None);
+    let held_ready = Arc::new(tokio::sync::Notify::new());
     let health = Health::new(id);
     (
         NetSender {
             snapshot: snapshot_tx,
             cap: cap_rx,
             lander: lander_tx,
+            held_ready: held_ready.clone(),
             id,
             health: health.clone(),
         },
@@ -832,6 +836,7 @@ pub fn wire<R>(id: EndpointId) -> (NetSender<R>, NetReceiver, HostWiring<R>) {
             snapshot,
             cap_tx,
             lander,
+            held_ready,
             health,
         },
     )
@@ -1218,6 +1223,7 @@ async fn host_loop<T: Transport, R>(
         wiring.snapshot.clone(),
         crate::walk::Walks::new(wiring.health.clone()),
         wiring.lander.clone(),
+        wiring.held_ready.clone(),
     );
     let provider_client = ProviderClient {
         connections: connections.clone(),

@@ -997,6 +997,7 @@ pub(crate) fn spawn<T: Transport, S: Service, R>(
     snapshots: watch::Receiver<Option<StoreSnapshot<R>>>,
     walks: Walks<R>,
     lander: LandSlot,
+    held_ready: Arc<tokio::sync::Notify>,
 ) -> (
     WalksHandle,
     mpsc::UnboundedReceiver<Event>,
@@ -1010,7 +1011,7 @@ where
     let (acks, landed) = mpsc::unbounded_channel();
     let (events, heard) = mpsc::unbounded_channel();
     let (grants, walked) = mpsc::unbounded_channel();
-    tokio::spawn(crate::landing::run(lander, items, acks));
+    tokio::spawn(crate::landing::run(lander, items, acks, held_ready));
     // The connections hand the walk/1 streams peers open to this task.
     connections.walks(WalksHandle(commands.clone()));
     let task = Task {
@@ -1642,6 +1643,7 @@ async fn drive<T: Transport, S: Service, R>(
 where
     R: BlobStoreGet + Clone + Send + Sync + 'static,
 {
+    eprintln!("FIELD_PROFILE {:?} {:?}", driver.kind, exchange.algorithm());
     if exchange.algorithm() == crate::walk_stream::Algorithm::CachedRiblt {
         return cached::drive(driver, exchange, send, recv, acked, replaced).await;
     }
@@ -3178,7 +3180,7 @@ pub(crate) mod tests {
                 });
                 let (slot, lands) = watch::channel(Some(lander.clone() as Arc<dyn Land>));
                 std::mem::forget(slot);
-                let (walks, events, _grants) = spawn(table.clone(), snapshot, walks, lands);
+                let (walks, events, _grants) = spawn(table.clone(), snapshot, walks, lands, Default::default());
                 Self {
                     peer,
                     lander,

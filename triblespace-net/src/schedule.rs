@@ -7,15 +7,11 @@
 //! those with which it replicates C in full;
 //! an exchange already running with a neighbour for a tree is skipped, not
 //! queued, and one the neighbour opened at the same time takes its place
-//! ([`crate::walk`]). A local append resets the timer to its shortest
-//! interval. A root that changes while the peer's delta of C's records is
-//! being received here is that delta landing and resets nothing; the receive resets the timer once when it lands, so the merged
-//! root goes out once (D4). A receive that lands without changing the root,
-//! the common case of an unchanged tree exchanged again, resets nothing:
-//! otherwise two neighbours would exchange every shortest interval forever.
-//! A changed held set resets nothing: the next exchange carries it. A
-//! neighbour this side starts sending to or receiving from is exchanged
-//! with within two minimum intervals.
+//! ([`crate::walk`]). A changed record root or held set and a changed
+//! exchange-capable peering also request an immediate opportunity.
+//! Outstanding observations coalesce into one offer of current state.
+//! A records delta being received defers the merged records offer until
+//! landing. The periodic schedule remains a repair opportunity.
 //!
 //! Grants are not the schedule's. They are no part of C's root, and grant
 //! walks are opened by grant gossip ([`crate::grants`]) where two hosts'
@@ -36,6 +32,7 @@ use crate::clock::Mono;
 use crate::collection_activation::record_root;
 use crate::connection::Link;
 use crate::host::StoreSnapshot;
+use crate::patch_repair::PatchSummary;
 use crate::protocol::RawHash;
 use crate::transport::PeerId;
 use crate::wake_schedule::WakeSchedule;
@@ -64,7 +61,8 @@ impl Neighbour {
 }
 
 struct Scheduled {
-    root: RawHash,
+    root: (RawHash, Option<PatchSummary>),
+    immediate: Option<Mono>,
     schedule: WakeSchedule,
     neighbours: HashMap<PeerId, Neighbour>,
     /// Deltas of the records trees being received.
@@ -75,20 +73,32 @@ struct Scheduled {
 }
 
 /// The exchange schedules of every selected collection of one node.
-#[derive(Default)]
 pub(crate) struct Schedules {
     collections: HashMap<RawHash, Scheduled>,
+    immediate: bool,
+}
+
+impl Default for Schedules {
+    fn default() -> Self {
+        Self {
+            collections: HashMap::new(),
+            immediate: std::env::var_os("FIELDWORK_TIMED").is_none(),
+        }
+    }
 }
 
 /// The selected collections of `snapshot` and their record roots.
 pub(crate) fn roots<R>(
     snapshot: &StoreSnapshot<R>,
-) -> impl Iterator<Item = (CollectionHandle, RawHash)> {
+) -> impl Iterator<Item = (CollectionHandle, (RawHash, Option<PatchSummary>))> {
     snapshot.active().filter_map(|collection| {
         let selected = snapshot.selected(collection)?;
         Some((
             collection,
-            record_root(collection, selected.repair().records().summaries()),
+            (
+                record_root(collection, selected.repair().records().summaries()),
+                selected.held_known().then(|| crate::walk::summary(WalkKind::References, selected.repair())),
+            ),
         ))
     })
 }
@@ -99,7 +109,7 @@ impl Schedules {
     /// changed while no delta of it is being received.
     pub(crate) fn observe(
         &mut self,
-        selected: impl IntoIterator<Item = (CollectionHandle, RawHash)>,
+        selected: impl IntoIterator<Item = (CollectionHandle, (RawHash, Option<PatchSummary>))>,
         now: Mono,
     ) {
         let selected = selected
@@ -112,6 +122,7 @@ impl Schedules {
                 Entry::Vacant(entry) => {
                     entry.insert(Scheduled {
                         root,
+                        immediate: None,
                         schedule: WakeSchedule::new(now, rand::random()),
                         neighbours: HashMap::new(),
                         receiving: 0,
@@ -120,12 +131,20 @@ impl Schedules {
                 }
                 Entry::Occupied(mut entry) => {
                     let scheduled = entry.get_mut();
-                    if scheduled.root != root {
+                    if scheduled.root.0 != root.0 {
                         if scheduled.receiving == 0 {
                             scheduled.schedule.local_changed(now, rand::random());
+                            if self.immediate {
+                                scheduled.immediate.get_or_insert(now);
+                                eprintln!("sync-change root records");
+                            }
                         } else {
                             scheduled.merged = true;
                         }
+                    }
+                    if self.immediate && scheduled.root.1 != root.1 && root.1.is_some() {
+                        scheduled.immediate.get_or_insert(now);
+                        eprintln!("sync-change root references");
                     }
                     scheduled.root = root;
                 }
@@ -167,13 +186,15 @@ impl Schedules {
                 .neighbours
                 .retain(|peer, _| peers.contains_key(peer));
             for (peer, neighbour) in peers {
-                let joined = neighbour.exchanges()
-                    && !scheduled
-                        .neighbours
-                        .get(&peer)
-                        .is_some_and(Neighbour::exchanges);
+                let joined = neighbour.exchanges() && scheduled.neighbours.get(&peer).is_none_or(|old|
+                    !old.exchanges() || self.immediate && (old.link != neighbour.link ||
+                    old.sends != neighbour.sends || old.receives != neighbour.receives || old.full != neighbour.full));
                 if joined {
                     scheduled.schedule.neighbour_joined(now, rand::random());
+                    if self.immediate {
+                        scheduled.immediate.get_or_insert(now);
+                        eprintln!("sync-change peering");
+                    }
                 }
                 scheduled.neighbours.insert(peer, neighbour);
             }
@@ -205,6 +226,10 @@ impl Schedules {
                 scheduled.receiving = scheduled.receiving.saturating_sub(1);
                 if scheduled.receiving == 0 && std::mem::take(&mut scheduled.merged) && landed {
                     scheduled.schedule.local_changed(now, rand::random());
+                    if self.immediate {
+                        scheduled.immediate.get_or_insert(now);
+                        eprintln!("sync-change root merged");
+                    }
                 }
             }
         }
@@ -214,7 +239,8 @@ impl Schedules {
     pub(crate) fn deadline(&self) -> Option<Mono> {
         self.collections
             .values()
-            .map(|scheduled| scheduled.schedule.deadline())
+            .map(|scheduled| scheduled.immediate.map_or(scheduled.schedule.deadline(), |at|
+                at.min(scheduled.schedule.deadline())))
             .min()
     }
 
@@ -224,8 +250,15 @@ impl Schedules {
     pub(crate) fn poll(&mut self, now: Mono) -> Vec<Start> {
         let mut starts = Vec::new();
         for (raw, scheduled) in &mut self.collections {
-            if scheduled.schedule.deadline() > now || !scheduled.schedule.poll(now, rand::random())
-            {
+            let periodic = scheduled.schedule.deadline() <= now && scheduled.schedule.poll(now, rand::random());
+            let immediate = scheduled.immediate.is_some_and(|at| at <= now);
+            if immediate {
+                scheduled.immediate = None;
+                eprintln!("sync-change dispatch immediate");
+            } else if periodic {
+                eprintln!("sync-change dispatch periodic");
+            }
+            if !immediate && !periodic {
                 continue;
             }
             let collection = CollectionHandle::new(*raw);
@@ -258,10 +291,10 @@ mod tests {
         CollectionHandle::new([byte; 32])
     }
 
-    fn root(number: u32) -> RawHash {
+    fn root(number: u32) -> (RawHash, Option<PatchSummary>) {
         let mut root = [0; 32];
         root[..4].copy_from_slice(&number.to_be_bytes());
-        root
+        (root, None)
     }
 
     fn link(id: u64, peer: PeerId) -> Link {

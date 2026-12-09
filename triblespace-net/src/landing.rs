@@ -50,6 +50,7 @@ pub(crate) async fn run<K>(
     mut slot: LandSlot,
     mut items: mpsc::UnboundedReceiver<(K, Vec<NetEvent>)>,
     acks: mpsc::UnboundedSender<Landed<K>>,
+    held_ready: Arc<tokio::sync::Notify>,
 ) where
     K: Copy + Eq + Hash + Send + 'static,
 {
@@ -66,7 +67,12 @@ pub(crate) async fn run<K>(
                 };
                 group.push(item);
             }
-            _ = reobserve.tick() => {
+            _ = async {
+                tokio::select! {
+                    _ = reobserve.tick() => {}
+                    _ = held_ready.notified() => eprintln!("FIELD_HELD_REOBSERVE"),
+                }
+            } => {
                 let Some(lander) = slot.borrow().clone() else {
                     continue;
                 };
@@ -176,7 +182,7 @@ mod tests {
         let (install, slot) = watch::channel(None::<Arc<dyn Land>>);
         let (items, queued) = mpsc::unbounded_channel();
         let (acks, mut heard) = mpsc::unbounded_channel();
-        tokio::spawn(run(slot, queued, acks));
+        tokio::spawn(run(slot, queued, acks, Default::default()));
         items.send((1_u8, vec![record(0), record(1)])).unwrap();
         items.send((2_u8, vec![record(2)])).unwrap();
         let proof = CapabilityProof::new(

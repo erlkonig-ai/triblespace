@@ -695,6 +695,8 @@ where
             let work = self.store().drive_held();
             if let Some(mut work) = work {
                 let fetch = self.held_repair();
+                let notify = (std::env::var("FIELDWORK_HELD_WAKE").as_deref() == Ok("1"))
+                    .then(|| self.sender.held_ready.clone());
                 // A thread that cannot start drops the work; the queue waits
                 // for the next driver, and the held sets stay unknown.
                 let spawned =
@@ -705,7 +707,12 @@ where
                             // index while it reads, so it is the one that may
                             // wait for a fetch and land what it fetched.
                             repair::Repair::install(fetch);
-                            while work.step(HELD_STEP, HELD_IDLE) {}
+                            while work.step_notifying(HELD_STEP, HELD_IDLE, || {
+                                if let Some(notify) = &notify {
+                                    eprintln!("FIELD_HELD_READY");
+                                    notify.notify_one();
+                                }
+                            }) {}
                         });
                 match spawned {
                     Ok(_) => self.held_driven = true,
@@ -1084,6 +1091,11 @@ where
     /// Drop this guard before calling another peer operation or awaiting I/O.
     pub fn store(&self) -> impl DerefMut<Target = S> + '_ {
         StoreGuard(self.store.lock().expect("store mutex"))
+    }
+
+    /// Subscribe to the resident store snapshots published by refresh and landing.
+    pub fn field_snapshot_watch(&self) -> tokio::sync::watch::Receiver<Option<(u64, S::Snapshot)>> {
+        self.serving.latest.cell.subscribe()
     }
 
     /// Host shutdown: withdraw the published observation and explicitly

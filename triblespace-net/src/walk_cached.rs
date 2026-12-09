@@ -104,6 +104,9 @@ where
             permit = async { outgoing.as_ref().unwrap().reserve().await },
                 if outgoing.is_some() && pending.is_some() => match permit {
                     Ok(permit) => {
+                        if let Some(Frame::RibltCells { first: 0, frames }) = &pending {
+                            eprintln!("FIELD_RIBLT_CELLS {:?} {}", driver.kind, frames.len());
+                        }
                         permit.send(pending.take().expect("pending frame"));
                         Vec::new()
                     }

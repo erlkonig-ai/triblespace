@@ -471,7 +471,7 @@ async fn landing_publishes_one_observation_that_the_connection_table_serves() {
 
     let (items, queued) = tokio::sync::mpsc::unbounded_channel();
     let (acks, mut acknowledged) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(crate::landing::run(wiring.lander.clone(), queued, acks));
+    tokio::spawn(crate::landing::run(wiring.lander.clone(), queued, acks, wiring.held_ready.clone()));
     let events = vec![
         NetEvent::Blob(blob),
         NetEvent::CollectionRecord(fixture.pending),

@@ -273,11 +273,16 @@ pub struct HeldWork(Weak<dyn Drive>);
 /// What [`HeldWork`] asks of the index it drives.
 trait Drive: Send + Sync {
     /// Compute for about `budget`; whether work remains.
-    fn advance(&self, budget: Duration) -> bool;
+    fn advance(&self, budget: Duration) -> Advance;
     /// Return once there is work, or after `timeout`.
     fn wait(&self, timeout: Duration);
     /// The work is gone; another may drive the index.
     fn undrive(&self);
+}
+
+struct Advance {
+    more: bool,
+    published: bool,
 }
 
 impl HeldWork {
@@ -286,10 +291,20 @@ impl HeldWork {
     /// checked between steps only: a blob read or a judgement of proofs in
     /// progress finishes first; the index is not held meanwhile.
     pub fn step(&mut self, budget: Duration, idle: Duration) -> bool {
+        self.step_notifying(budget, idle, || {})
+    }
+
+    /// Like `step`, notify the owner after a newly built collection or a
+    /// growth of a built set becomes observable, before waiting for work.
+    pub fn step_notifying(&mut self, budget: Duration, idle: Duration, on_publish: impl FnOnce()) -> bool {
         let Some(index) = self.0.upgrade() else {
             return false;
         };
-        if !index.advance(budget) {
+        let advance = index.advance(budget);
+        if advance.published {
+            on_publish();
+        }
+        if !advance.more {
             index.wait(idle);
         }
         true
@@ -308,7 +323,7 @@ impl HeldWork {
         let Some(index) = self.0.upgrade() else {
             return false;
         };
-        while index.advance(Duration::MAX) {}
+        while index.advance(Duration::MAX).more {}
         true
     }
 }
@@ -1130,7 +1145,7 @@ impl<T: HeldSource + Send> Drive for HeldIndex<T> {
     /// arrived since: an entry that could not be read but was woken since, or
     /// was absent and is resident now, is read again, since the snapshot that
     /// saw the evidence found it in the frontier, not in unknown.
-    fn advance(&self, budget: Duration) -> bool {
+    fn advance(&self, budget: Duration) -> Advance {
         let started = Instant::now();
         let mut stepped = false;
         let mut pause = || {
@@ -1213,7 +1228,7 @@ impl<T: HeldSource + Send> Drive for HeldIndex<T> {
         while self.waiting.load(Ordering::SeqCst) > 0 {
             std::thread::yield_now();
         }
-        more
+        Advance { more, published: publish }
     }
 
     fn wait(&self, timeout: Duration) {
@@ -2812,7 +2827,7 @@ mod tests {
     /// most `limit`: how many it took, the last included, or `None`.
     fn steps_to_idle(work: &HeldWork, limit: usize) -> Option<usize> {
         let index = work.0.upgrade().expect("the store is alive");
-        (1..=limit).find(|_| !index.advance(Duration::ZERO))
+        (1..=limit).find(|_| !index.advance(Duration::ZERO).more)
     }
 
     /// Semi-naive growth (design B1/B3): a built collection's new commit adds
