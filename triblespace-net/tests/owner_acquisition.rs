@@ -232,6 +232,14 @@ async fn a_completed_lookup_without_a_provider_names_the_peers_it_contacted() {
     let reason = reader.explain_miss(nobody).expect("the reason is kept");
     assert!(reason.starts_with("no provider"), "{reason}");
     assert!(reason.contains(&hex::encode(directory)), "{reason}");
+    assert!(
+        matches!(
+            reader.owner_answer(nobody),
+            Some(OwnerAcquired::NoProvider { contacted }) if contacted.contains(&directory)
+        ),
+        "{:?}",
+        reader.owner_answer(nobody)
+    );
 
     serving.stop_and_join();
     drop(owner.into_store());
@@ -259,13 +267,22 @@ async fn without_an_owner_resident_reads_work_and_a_miss_is_owner_unavailable() 
         .expect("a resident hit needs no owner");
     assert_eq!(bytes.as_ref(), b"already here");
 
-    let error = reader
-        .acquire(absent)
-        .await
-        .expect_err("no owner, no lookup");
+    // No owner is a miss like any other -- a reader that tolerates absent
+    // blobs keeps working -- and its reason says that nothing was looked up.
+    let miss = snapshot.get::<Bytes, UnknownBlob>(absent).await;
     assert!(
-        error.to_string().starts_with("owner unavailable"),
-        "{error}"
+        matches!(miss, Err(triblespace_net::peer::PeerGetError::Missing(_))),
+        "a miss, not a failure: {:?}",
+        miss.err().map(|error| error.to_string())
+    );
+    assert!(reader.acquire(absent).await.unwrap().is_none());
+    assert!(
+        matches!(
+            reader.owner_answer(absent),
+            Some(OwnerAcquired::Unavailable(_))
+        ),
+        "{:?}",
+        reader.owner_answer(absent)
     );
     let reason = reader.explain_miss(absent).expect("the reason is kept");
     assert!(reason.starts_with("owner unavailable"), "{reason}");
@@ -300,15 +317,15 @@ async fn an_owner_whose_lookup_reaches_nobody_answers_failed_not_no_provider() {
     assert!(matches!(answer, OwnerAcquired::Failed(_)), "{answer:?}");
 
     let mut reader = Leech::delegating_at(Pile::open(&pile).unwrap(), &pile, &socket);
-    let error = reader
-        .acquire(nobody)
-        .await
-        .expect_err("an incomplete lookup is no answer");
+    assert!(reader.acquire(nobody).await.unwrap().is_none());
     assert!(
-        error.to_string().starts_with("acquisition failed"),
-        "{error}"
+        matches!(reader.owner_answer(nobody), Some(OwnerAcquired::Failed(_))),
+        "an incomplete lookup is no answer: {:?}",
+        reader.owner_answer(nobody)
     );
-    assert!(!error.to_string().contains("no provider"), "{error}");
+    let reason = reader.explain_miss(nobody).expect("the reason is kept");
+    assert!(reason.starts_with("acquisition failed"), "{reason}");
+    assert!(!reason.contains("no provider"), "{reason}");
 
     serving.stop_and_join();
     drop(owner.into_store());

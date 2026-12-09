@@ -672,6 +672,18 @@ where
         None
     }
 
+    /// What the pile's owner answered for the latest acquisition of
+    /// `handle` that brought nothing, when this peer delegates to an owner:
+    /// unavailable, no provider (with the peers contacted) or failed.
+    #[cfg(unix)]
+    pub fn owner_answer(
+        &self,
+        handle: Inline<Handle<UnknownBlob>>,
+    ) -> Option<crate::owner::OwnerAcquired> {
+        let _ = handle;
+        None // red stub
+    }
+
     /// A cloneable acquirer for this peer's pile, which an owner serves to
     /// other processes of its user ([`crate::owner::OwnerAcquisition`]).
     /// It holds no right beyond exact acquisition into this store.

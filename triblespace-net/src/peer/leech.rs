@@ -57,6 +57,16 @@ where
         + 'static,
     S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
+    /// What the pile's owner answered for the latest acquisition of
+    /// `handle` that brought nothing ([`Peer::owner_answer`]).
+    #[cfg(unix)]
+    pub fn owner_answer(
+        &self,
+        handle: Inline<Handle<UnknownBlob>>,
+    ) -> Option<crate::owner::OwnerAcquired> {
+        self.peer.owner_answer(handle)
+    }
+
     /// Attach lazy exact acquisition without starting a host or serving the
     /// pile. The endpoint authenticates with the ML-DSA-44 `identity`; the
     /// pile is configured under `authority`.
