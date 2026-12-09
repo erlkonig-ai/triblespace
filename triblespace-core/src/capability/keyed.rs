@@ -295,6 +295,18 @@ impl KeyedCapabilityProof {
         self.verify_prefix(blobs, root, subject, request, None)
     }
 
+    /// The shortest prefix of this proof whose last step delegates to
+    /// `subject`: the chain `subject` holds, without the steps it delegated
+    /// on. `None` when no step names `subject`. Every signature covers only
+    /// the bytes up to its own edge, so a prefix of a proof is a proof with
+    /// the same signatures. Purely structural: nothing is verified.
+    pub fn prefix_to(&self, subject: Principal) -> Option<Self> {
+        let steps = self.0[HEADER..]
+            .chunks_exact(EDGE)
+            .position(|edge| field(edge, 1) == subject.raw)?;
+        Some(Self(self.0.slice(..HEADER + (steps + 1) * EDGE)))
+    }
+
     pub(crate) fn names_delegate(&self, subject: Principal) -> bool {
         self.0[HEADER..]
             .chunks_exact(EDGE)

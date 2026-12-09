@@ -374,3 +374,40 @@ fn missing_blobs_or_unsupported_leaf_never_supply_a_write_share() {
         })
     ));
 }
+
+#[test]
+fn a_prefix_ends_at_its_subject_and_keeps_its_signatures() {
+    let [root, middle, leaf] = keys();
+    let mut store = MemoryBlobStore::new();
+    let r = store.put::<SigningPublicKey, _>(root.public_key()).unwrap();
+    let m = store
+        .put::<SigningPublicKey, _>(middle.public_key())
+        .unwrap();
+    let l = store.put::<SigningPublicKey, _>(leaf.public_key()).unwrap();
+    let read = grant(&mut store, &[ACTION_READ], &[ACTION_READ]);
+    let resource = CapabilityResource::new([9; 32]);
+    let (parent, sig) = KeyedCapabilityProof::new(resource, &root, read, m).unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    let (path, sig) = parent
+        .delegate(&store.snapshot().unwrap(), &middle, read, l)
+        .unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    let offline = store.snapshot().unwrap();
+
+    // Cut at the middle key: exactly the parent, its onward step gone.
+    let held = path.prefix_to(m).unwrap();
+    assert_eq!(held, parent);
+    assert_eq!(held.subject(), m);
+    held.verify(
+        &offline,
+        r,
+        m,
+        CapabilityRequest::new(resource, ACTION_READ),
+    )
+    .unwrap();
+    // Cut at the leaf: the whole proof.
+    assert_eq!(path.prefix_to(l).unwrap(), path);
+    // The root delegates nothing to itself, and an unnamed key holds nothing.
+    assert!(path.prefix_to(r).is_none());
+    assert!(path.prefix_to(Inline::new([0x55; 32])).is_none());
+}

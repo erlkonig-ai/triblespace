@@ -37,13 +37,15 @@
 //! exchange are skipped like any other unknown kind.
 //!
 //! Credentials are a big-endian `u16`
-//! count followed by that many proofs, each a big-endian `u16` length and the
-//! proof's bytes, ending exactly at the end of the payload. A proof whose bytes do not decode is skipped, as anything
-//! a reader cannot model is; a list that overruns the payload is malformed.
+//! count followed by that many keyed (v6) proofs, each a big-endian `u16`
+//! length and the proof's bytes, ending exactly at the end of the payload.
+//! A proof whose bytes do not decode as a keyed proof is skipped, as
+//! anything a reader cannot model is, v5 proofs included; a list that
+//! overruns the payload is malformed.
 //! Credentials that do not fit one PEER_REQUEST go first, in CREDENTIAL
 //! frames ([`request_frames`]).
 
-use triblespace_core::capability::CapabilityProof;
+use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::collection::CollectionHandle;
 
 use crate::patch_repair::PatchSummary;
@@ -101,14 +103,14 @@ pub struct Flags {
 /// One decoded `recon/1` frame after the opening one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Frame {
-    /// The asker's flags and its credentials for the collection: its proofs
-    /// naming itself, truncated there. An invitation comes from a side that
+    /// The asker's flags and its credentials for the collection: its keyed
+    /// proofs naming itself, each cut where it names the asker. An invitation comes from a side that
     /// refused the receiver's request and now admits it.
     PeerRequest {
         collection: CollectionHandle,
         flags: Flags,
         invitation: bool,
-        credentials: Vec<CapabilityProof>,
+        credentials: Vec<KeyedCapabilityProof>,
     },
     PeerAccept {
         collection: CollectionHandle,
@@ -123,7 +125,7 @@ pub enum Frame {
     },
     Credential {
         collection: CollectionHandle,
-        credentials: Vec<CapabilityProof>,
+        credentials: Vec<KeyedCapabilityProof>,
     },
     Unpeer {
         collection: CollectionHandle,
@@ -249,7 +251,7 @@ pub fn request_frames(
     collection: CollectionHandle,
     flags: Flags,
     invitation: bool,
-    credentials: &[CapabilityProof],
+    credentials: &[KeyedCapabilityProof],
 ) -> Vec<Frame> {
     let mut chunks = chunks(credentials);
     let last = chunks.pop().unwrap_or_default();
@@ -272,7 +274,7 @@ pub fn request_frames(
 /// `credentials` in as few CREDENTIAL frames as hold them.
 pub fn credential_frames(
     collection: CollectionHandle,
-    credentials: &[CapabilityProof],
+    credentials: &[KeyedCapabilityProof],
 ) -> Vec<Frame> {
     chunks(credentials)
         .into_iter()
@@ -293,7 +295,7 @@ pub fn grant_roots_frames(roots: &[(CollectionHandle, PatchSummary)]) -> Vec<Fra
 
 /// Split credentials into lists that each fit one frame beside the largest
 /// header, a PEER_REQUEST's. At least one list, possibly empty.
-fn chunks(credentials: &[CapabilityProof]) -> Vec<Vec<CapabilityProof>> {
+fn chunks(credentials: &[KeyedCapabilityProof]) -> Vec<Vec<KeyedCapabilityProof>> {
     let budget = MAX_RECON_FRAME_BYTES as usize - REQUEST_HEADER_BYTES;
     let mut chunks = vec![Vec::new()];
     let mut used = 0;
@@ -350,7 +352,7 @@ fn grant_roots(payload: &[u8]) -> Result<Vec<(CollectionHandle, PatchSummary)>, 
         .collect()
 }
 
-fn push_credentials(payload: &mut Vec<u8>, credentials: &[CapabilityProof]) {
+fn push_credentials(payload: &mut Vec<u8>, credentials: &[KeyedCapabilityProof]) {
     let count = u16::try_from(credentials.len()).expect("credentials are chunked per frame");
     payload.extend_from_slice(&count.to_be_bytes());
     for proof in credentials {
@@ -361,7 +363,7 @@ fn push_credentials(payload: &mut Vec<u8>, credentials: &[CapabilityProof]) {
     }
 }
 
-fn credentials(mut rest: &[u8]) -> Result<Vec<CapabilityProof>, Malformed> {
+fn credentials(mut rest: &[u8]) -> Result<Vec<KeyedCapabilityProof>, Malformed> {
     let mut take = |length: usize| {
         if rest.len() < length {
             return Err(Malformed("credentials overrun their frame"));
@@ -374,7 +376,7 @@ fn credentials(mut rest: &[u8]) -> Result<Vec<CapabilityProof>, Malformed> {
     let mut proofs = Vec::new();
     for _ in 0..count {
         let length = u16::from_be_bytes(take(2)?.try_into().unwrap());
-        if let Ok(proof) = CapabilityProof::from_bytes(take(usize::from(length))?) {
+        if let Ok(proof) = KeyedCapabilityProof::from_bytes(take(usize::from(length))?) {
             proofs.push(proof);
         }
     }
@@ -389,14 +391,27 @@ mod tests {
     use super::*;
 
     use ed25519_dalek::SigningKey;
-    use triblespace_core::capability::CapabilityResource;
+    use triblespace_core::capability::keyed::KEYED_CAPABILITY_PROOF_MAGIC;
+    use triblespace_core::capability::{CapabilityProof, CapabilityResource};
     use triblespace_core::collection::read_capability;
 
     fn handle(byte: u8) -> CollectionHandle {
         CollectionHandle::new([byte; 32])
     }
 
-    fn proof(byte: u8) -> CapabilityProof {
+    /// A keyed proof as the wire carries it: well formed, never signed.
+    /// Framing decodes structure only.
+    fn proof(byte: u8) -> KeyedCapabilityProof {
+        let mut bytes = KEYED_CAPABILITY_PROOF_MAGIC.to_vec();
+        bytes.extend_from_slice(&handle(1).raw);
+        bytes.extend_from_slice(&[byte; 32]);
+        bytes.extend_from_slice(&[byte.wrapping_add(1); 96]);
+        bytes[96] = 0xFF;
+        KeyedCapabilityProof::from_bytes(&bytes).unwrap()
+    }
+
+    /// A retired v5 proof, which no `/38` reader decodes as a credential.
+    fn v5_proof(byte: u8) -> CapabilityProof {
         CapabilityProof::new(
             CapabilityResource::from(handle(1)),
             &SigningKey::from_bytes(&[byte; 32]),
@@ -638,6 +653,24 @@ mod tests {
                 flags: Flags::default(),
                 invitation: false,
                 credentials: Vec::new(),
+            }))
+        );
+        // Nor is a retired v5 proof: its grammar is not a keyed one.
+        let v5 = v5_proof(4);
+        let mut retired = handle(1).raw.to_vec();
+        retired.push(0);
+        retired.extend_from_slice(&2_u16.to_be_bytes());
+        for bytes in [v5.as_bytes(), proof(5).as_bytes()] {
+            retired.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+            retired.extend_from_slice(bytes);
+        }
+        assert_eq!(
+            Frame::decode(FRAME_PEER_REQUEST, &retired),
+            Ok(Some(Frame::PeerRequest {
+                collection: handle(1),
+                flags: Flags::default(),
+                invitation: false,
+                credentials: vec![proof(5)],
             }))
         );
     }
