@@ -126,8 +126,9 @@ pub enum Command {
     /// Loads the existing key file once and never creates one. A typed
     /// ML-DSA-44 file is the endpoint's own key, so `node:` is the file's
     /// handle as `trible pile signing-key show` prints it. An untyped legacy
-    /// Ed25519 file keeps this line's placeholder derivation, labelled on
-    /// the `key:` line.
+    /// Ed25519 file, or a typed Ed25519 one, names no endpoint: the command
+    /// refuses it, names the command that provisions an ML-DSA-44 key and the
+    /// explicit migration, and leaves the file as it was.
     Identity {
         /// Path to the node's signing key.
         #[arg(long)]
