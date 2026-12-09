@@ -2974,6 +2974,10 @@ struct Granted {
     sp: Pile,
     synced: CollectionHandle,
     resources: Vec<CollectionHandle>,
+    /// What either side lists of the grants both hold. A keyed grant signed
+    /// again is another proof (ML-DSA-44 signing is hedged), so this is
+    /// taken from the proofs stored, not rebuilt.
+    listing: Vec<(CollectionHandle, PatchSummary)>,
 }
 
 impl Granted {
@@ -2984,6 +2988,7 @@ impl Granted {
         let synced = wp.hold("synced", &policy, &w);
         sp.hold("synced", &policy, &w);
         let reads = grant(&w, read_def(), &s, synced);
+        let mut listing = vec![(synced, one_grant(synced, reads.proof.id().raw).0)];
         let definition = delivery_definition();
         for pile in [&mut wp, &mut sp] {
             pile.insert(&[&reads]);
@@ -2997,10 +3002,11 @@ impl Granted {
                 let proof = grant(&w, definition.clone(), &s, resource);
                 wp.insert(&[&proof]);
                 sp.insert(&[&proof]);
+                listing.push((resource, one_grant(resource, proof.proof.id().raw).0));
                 resource
             })
             .collect();
-        Self { w, s, wp, sp, synced, resources }
+        Self { w, s, wp, sp, synced, resources, listing }
     }
 }
 
@@ -3209,14 +3215,7 @@ fn a_peer_s_recon_frames_hold_no_connection_open() {
             advance(&clock, &mut [&mut sh], 2).await;
             let Harness { transport, mut incoming } = net.join(&granted.w);
             tokio::task::spawn_local(async move { while incoming.recv().await.is_some() {} });
-            let listing = granted
-                .resources
-                .iter()
-                .map(|resource| {
-                    let proof = grant(&granted.w, delivery_definition(), &granted.s, *resource);
-                    (*resource, one_grant(*resource, proof.proof.id().raw).0)
-                })
-                .collect::<Vec<_>>();
+            let listing = granted.listing.clone();
             let mut by_hand = ByHand::dial(&transport, s_id, 1).await;
             let mut closed = None;
             for second in 0..900 {
