@@ -91,35 +91,6 @@ fn a_typed_ml_dsa_44_key_file_is_the_endpoint_core_and_net_name() {
 }
 
 #[test]
-fn an_untyped_legacy_file_keeps_the_labelled_placeholder_endpoint() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("legacy.key");
-    let key = signing_key_file::init(&path).unwrap();
-    let before = std::fs::read(&path).unwrap();
-
-    let output = identity(&path);
-    assert!(output.status.success(), "stderr:\n{}", text(&output.stderr));
-    assert_eq!(
-        node_line(&output),
-        triblespace_net::identity::endpoint_identity(&key)
-            .endpoint_id()
-            .to_string(),
-    );
-    let stdout = text(&output.stdout);
-    assert!(
-        stdout.contains("key: untyped legacy Ed25519"),
-        "the legacy derivation is labelled; stdout:\n{stdout}"
-    );
-    // Never the Ed25519 public key's own typed handle: a legacy file is not
-    // loaded under any scheme as a /38 identity.
-    let legacy_typed_handle = hex::encode(signing_key_file::signer_handle(
-        &triblespace_core::signing::Signer::Ed25519(key),
-    ));
-    assert_ne!(node_line(&output), legacy_typed_handle);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-}
-
-#[test]
 fn identity_never_creates_a_key() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("absent.key");

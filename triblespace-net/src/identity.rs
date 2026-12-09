@@ -1,62 +1,17 @@
 //! Node identity management.
 //!
-//! Each node gets a persistent ed25519 key. It signs the node's commits and
-//! its pile configuration. On the network the node authenticates with an
-//! ML-DSA-44 key and is named by that key's handle ([`endpoint_identity`]);
-//! the Ed25519 key is never its network id. It is NOT tied to any specific
-//! pile or storage backend.
-//!
-//! Default location: `$TRIBLESPACE_KEY` env, or `./self.key` in the
-//! current directory, or an explicit path.
+//! A /38 node runs as one provisioned key: its typed ML-DSA-44 key file. The
+//! endpoint authenticates with that very key pair, so the node is named on the
+//! network by that key's handle ([`load_endpoint_identity`]). An untyped
+//! legacy Ed25519 file or a typed Ed25519 file is no endpoint identity: it is
+//! refused with a diagnostic that names the supported key and explicit
+//! migration. Nothing here derives a key from another, replaces a key or
+//! generates one.
 
 use anyhow::{Result, anyhow};
+#[cfg(any(test, feature = "sim"))]
 use ed25519_dalek::SigningKey;
-use std::fs;
 use std::path::Path;
-use tracing::info;
-
-/// Load or create a persistent node identity.
-///
-/// Resolution order:
-/// 1. Explicit path (if provided) — auto-created if missing
-/// 2. `TRIBLESPACE_KEY` environment variable — auto-created if missing
-/// 3. `<default_dir>/self.key` — auto-created if missing
-pub fn load_or_create_key(
-    explicit_path: &Option<std::path::PathBuf>,
-    default_dir: &Path,
-) -> Result<SigningKey> {
-    let key_path = match explicit_path {
-        Some(p) => p.clone(),
-        None => match std::env::var("TRIBLESPACE_KEY") {
-            Ok(s) => std::path::PathBuf::from(s),
-            Err(_) => default_dir.join("self.key"),
-        },
-    };
-    if key_path.exists() {
-        return load_key_from_file(&key_path);
-    }
-    let key = generate_key()?;
-    let hex_str = hex::encode(key.to_bytes());
-    fs::write(&key_path, &hex_str)
-        .map_err(|e| anyhow!("write key to {}: {e}", key_path.display()))?;
-    info!(path = %key_path.display(), "generated new node key");
-    Ok(key)
-}
-
-/// LANE PLACEHOLDER (goal a5fcb3bb, slice 3), not a decided design: the
-/// ML-DSA-44 endpoint identity of the node whose pile key is `key`, derived
-/// from the key's secret with a domain-separated BLAKE3 key derivation, so
-/// one key file keeps working. Whether a node's endpoint identity is derived
-/// from its pile key or held independently is an open key-management
-/// decision; nothing here has been used with a real key.
-pub fn endpoint_identity(key: &SigningKey) -> iroh::MlDsa44SecretKey {
-    let seed = blake3::derive_key(
-        "triblespace-net 2026-12-04 endpoint ML-DSA-44 seed from pile key (lane placeholder)",
-        &key.to_bytes(),
-    );
-    iroh::MlDsa44SecretKey::from_seed(&seed)
-        .expect("an ML-DSA-44 key derives from any 32-byte seed")
-}
 
 /// The ML-DSA-44 endpoint identity of the node whose typed key file holds
 /// `signer`, as triblespace-core loaded it (`signing_key_file::load_any` or
@@ -82,22 +37,70 @@ pub fn endpoint_identity_of(
 /// The command that provisions the key a /38 endpoint runs as.
 pub const TYPED_KEY_INIT: &str = "trible pile signing-key init --scheme ml-dsa-44";
 
-/// The endpoint identity of the node key file at `path`, as core loaded it.
+/// Why the key core loaded from `path` is no /38 endpoint identity, or `Ok`
+/// when it is one: a typed ML-DSA-44 key. The error names the command that
+/// provisions the supported key and the explicit migration to it; nothing is
+/// derived from the refused key, and nothing is written.
+pub fn refuse_non_endpoint_key(
+    path: &Path,
+    key: &triblespace_core::signing_key_file::LoadedKey,
+) -> Result<()> {
+    use triblespace_core::signing::{SCHEME_ED25519, SCHEME_ML_DSA_44};
+    use triblespace_core::signing_key_file::LoadedKey;
+    let what = match key {
+        LoadedKey::Typed(signer) if signer.scheme() == SCHEME_ML_DSA_44 => return Ok(()),
+        LoadedKey::Typed(signer) if signer.scheme() == SCHEME_ED25519 => {
+            "a typed Ed25519 key".to_string()
+        }
+        LoadedKey::Typed(signer) => {
+            format!(
+                "a typed key of scheme {}",
+                hex::encode_upper(signer.scheme().raw())
+            )
+        }
+        LoadedKey::Legacy(_) => "an untyped legacy Ed25519 key".to_string(),
+    };
+    Err(anyhow!(
+        "signing-key file {} is {what}, and a /38 endpoint runs only as the node's own typed \
+         ML-DSA-44 key: nothing was bound, derived, replaced or created. Provision that key \
+         with `{TYPED_KEY_INIT} --key <NEW KEY PATH> <PILE>` and migrate the node to it \
+         explicitly (`trible pile signing-key switch`, then `trible pile collection adopt` \
+         for its collections)",
+        path.display()
+    ))
+}
+
+/// The endpoint identity of the node key file at `path`, as core loaded it:
+/// the typed ML-DSA-44 key pair itself, or the refusal of
+/// [`refuse_non_endpoint_key`].
 pub fn endpoint_identity_of_loaded(
     path: &Path,
     key: triblespace_core::signing_key_file::LoadedKey,
 ) -> Result<iroh::MlDsa44SecretKey> {
     use triblespace_core::signing_key_file::LoadedKey;
+    refuse_non_endpoint_key(path, &key)?;
     match key {
         LoadedKey::Typed(signer) => endpoint_identity_of(signer)
             .map_err(|error| anyhow!("signing-key file {}: {error}", path.display())),
-        LoadedKey::Legacy(key) => Ok(endpoint_identity(&key)),
+        LoadedKey::Legacy(_) => unreachable!("refused above"),
     }
 }
 
-/// The endpoint identity of the node key file at `path`.
+/// The endpoint identity an embedded /38 listener or dialer binds with
+/// ([`crate::transport::iroh::bind`]): the node's typed ML-DSA-44 key, read
+/// from its existing key file through core's validated loader. A missing file
+/// is reported and never answered with a new key, which would be another
+/// identity; any other key is refused by
+/// [`refuse_non_endpoint_key`]. The file is only read.
 pub fn load_endpoint_identity(path: &Path) -> Result<iroh::MlDsa44SecretKey> {
-    let key = triblespace_core::signing_key_file::load_any(path)?;
+    use triblespace_core::signing_key_file::Error;
+    let key = triblespace_core::signing_key_file::load_any(path).map_err(|error| match error {
+        Error::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound => anyhow!(
+            "{error}; nothing was created. A /38 endpoint runs as an existing node key and \
+             does not replace a missing one"
+        ),
+        error => error.into(),
+    })?;
     endpoint_identity_of_loaded(path, key)
 }
 
@@ -137,22 +140,4 @@ pub fn authenticate_seeded(key: &SigningKey) -> [u8; 32] {
     std::mem::forget(crate::peer_keys::pin(id, &blob.bytes).expect("a key is its own handle's"));
     debug_assert_eq!(id, seeded_id(key));
     id
-}
-
-fn load_key_from_file(p: &Path) -> Result<SigningKey> {
-    let content = fs::read_to_string(p).map_err(|e| anyhow!("read key {}: {e}", p.display()))?;
-    let hexstr = content.trim();
-    if hexstr.len() != 64 || !hexstr.chars().all(|c| c.is_ascii_hexdigit()) {
-        anyhow::bail!("key file {} is not valid 64-char hex", p.display());
-    }
-    let bytes = hex::decode(hexstr)?;
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Ok(SigningKey::from_bytes(&arr))
-}
-
-fn generate_key() -> Result<SigningKey> {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| anyhow!("generate key: {e}"))?;
-    Ok(SigningKey::from_bytes(&seed))
 }

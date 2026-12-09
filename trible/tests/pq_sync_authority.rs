@@ -475,13 +475,17 @@ fn typed_ed25519_stays_refused_by_select_selection_health_and_sync() {
 }
 
 #[test]
-fn legacy_ed25519_sync_still_works_beside_keyed() {
+fn legacy_ed25519_sync_is_refused_before_binding_or_writing() {
+    // A /38 endpoint runs only as the node's typed ML-DSA-44 key. An untyped
+    // legacy key is refused before anything binds or the pile is opened, and
+    // nothing is derived from it; reading legacy health keeps working (below).
     let dir = tempfile::tempdir().unwrap();
     let pile_path = dir.path().join("legacy.pile");
     let key_path = dir.path().join("legacy.key");
     std::fs::File::create(&pile_path).unwrap();
-    let legacy = signing_key_file::init(&key_path).unwrap();
-    let legacy_hex = hex::encode(legacy.verifying_key().to_bytes());
+    signing_key_file::init(&key_path).unwrap();
+    let pile_before = std::fs::read(&pile_path).unwrap();
+    let key_before = std::fs::read(&key_path).unwrap();
 
     let sync = trible_cmd(&[
         "pile",
@@ -500,28 +504,12 @@ fn legacy_ed25519_sync_still_works_beside_keyed() {
     .arg(&pile_path)
     .output()
     .unwrap();
-    assert!(
-        sync.status.success(),
-        "legacy sync must keep working:\n{}",
-        text(&sync.stderr)
-    );
-
-    let health = trible_cmd(&["pile", "net", "health"])
-        .arg(&pile_path)
-        .arg("--key")
-        .arg(&key_path)
-        .output()
-        .unwrap();
-    let h_out = text(&health.stdout);
-    assert!(
-        health.status.success(),
-        "legacy health must keep working:\n{}",
-        text(&health.stderr)
-    );
-    assert!(
-        h_out.contains(&format!("node {legacy_hex}: fresh observation")),
-        "expected fresh legacy health observation:\n{h_out}"
-    );
+    let stderr = text(&sync.stderr);
+    assert!(!sync.status.success(), "legacy sync is refused:\n{stderr}");
+    assert!(stderr.contains("untyped legacy Ed25519"), "{stderr}");
+    assert!(!stderr.contains("node: "), "no endpoint started:\n{stderr}");
+    assert_eq!(std::fs::read(&pile_path).unwrap(), pile_before);
+    assert_eq!(std::fs::read(&key_path).unwrap(), key_before);
 }
 
 #[test]

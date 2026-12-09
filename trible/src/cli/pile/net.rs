@@ -561,18 +561,13 @@ fn load_node_key(path: &Path, missing: MissingKey) -> Result<LoadedKey> {
 }
 
 /// The endpoint identity of the node whose key file at `path` loaded as
-/// `key`. A typed ML-DSA-44 key is the endpoint's own key pair, so the
-/// endpoint id is the handle core computes for the file
-/// ([`triblespace_net::identity::endpoint_identity_of`]). A typed key of
-/// another scheme is no endpoint. An untyped legacy Ed25519 file keeps this
-/// line's placeholder derivation, the only one `net sync` can run on while
-/// its configuration is Ed25519; [`describe_node_key`] says which applies.
+/// `key`: a typed ML-DSA-44 key is the endpoint's own key pair, so the
+/// endpoint id is the handle core computes for the file. Any other key, an
+/// untyped legacy Ed25519 file included, is no endpoint and is refused with
+/// the migration diagnostic of
+/// [`triblespace_net::identity::refuse_non_endpoint_key`].
 fn node_endpoint(path: &Path, key: LoadedKey) -> Result<iroh_base::MlDsa44SecretKey> {
-    match key {
-        LoadedKey::Typed(signer) => triblespace_net::identity::endpoint_identity_of(signer)
-            .map_err(|error| anyhow!("signing-key file {}: {error}", path.display())),
-        LoadedKey::Legacy(key) => Ok(triblespace_net::identity::endpoint_identity(&key)),
-    }
+    triblespace_net::identity::endpoint_identity_of_loaded(path, key)
 }
 
 /// One line naming what the node key file is and how its endpoint follows.
@@ -589,10 +584,7 @@ fn describe_node_key(path: &Path, key: &LoadedKey) -> String {
             hex::encode_upper(signer.scheme().raw()),
             path.display()
         ),
-        LoadedKey::Legacy(_) => format!(
-            "untyped legacy Ed25519 {} (endpoint derived from it by the lane placeholder)",
-            path.display()
-        ),
+        LoadedKey::Legacy(_) => format!("untyped legacy Ed25519 {}", path.display()),
     }
 }
 
@@ -722,6 +714,9 @@ fn run_sync(
     let provider_publication_budget = config.provider_publication_budget;
     let key_path = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
     let loaded = load_node_key(&key_path, MissingKey::ReportOnly)?;
+    // A /38 endpoint runs only as the node's typed ML-DSA-44 key: any other
+    // key is refused here, before anything binds or the pile is opened.
+    triblespace_net::identity::refuse_non_endpoint_key(&key_path, &loaded)?;
     let (signer, authority) = NodeSigner::from_loaded(&key_path, loaded)?;
     let endpoint = match &signer {
         NodeSigner::Legacy(key) => node_endpoint(&key_path, LoadedKey::Legacy(key.clone()))?,
@@ -1472,6 +1467,15 @@ fn run_health(
 
 #[cfg(test)]
 mod tests {
+    /// A fixture node's endpoint: the typed ML-DSA-44 key with the seed of
+    /// its Ed25519 pile key, through the typed entry production uses.
+    fn fixture_endpoint(key: &ed25519_dalek::SigningKey) -> iroh_base::MlDsa44SecretKey {
+        triblespace_net::identity::endpoint_identity_of(
+            triblespace_core::signing::Signer::ml_dsa_44_from_seed(&key.to_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
     /// A pair whose listing differs prints a line, again only when its state
     /// changes, and once more when it agrees; a pair agreeing from the start
     /// prints nothing.
@@ -1574,7 +1578,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[0x51; 32]);
         let mut daemon = Peer::new(
             super::open_custody(&daemon_path).unwrap(),
-            triblespace_net::identity::endpoint_identity(&key),
+            fixture_endpoint(&key),
             key.verifying_key(),
             PeerConfig {
                 daemon: None,
@@ -1617,11 +1621,11 @@ mod tests {
         let reader_key = SigningKey::from_bytes(&[0x52; 32]);
         let mut reader = Leech::lazy(
             super::open_pile(&reader_path, None).unwrap(),
-            triblespace_net::identity::endpoint_identity(&reader_key),
+            fixture_endpoint(&reader_key),
             reader_key.verifying_key(),
             PeerConfig {
                 daemon: Some(triblespace_net::host::SyncDaemon::with_authority(
-                    triblespace_net::identity::endpoint_identity(&key).endpoint_id(),
+                    fixture_endpoint(&key).endpoint_id(),
                     key.verifying_key(),
                 )),
                 provider_publication_budget: Some(0),
@@ -1708,7 +1712,7 @@ mod tests {
         let neighbour_key = SigningKey::from_bytes(&[0x61; 32]);
         let mut neighbour = Peer::new(
             super::open_custody(&neighbour_path).unwrap(),
-            triblespace_net::identity::endpoint_identity(&neighbour_key),
+            fixture_endpoint(&neighbour_key),
             neighbour_key.verifying_key(),
             loopback(),
         )
@@ -1768,11 +1772,11 @@ mod tests {
         let custody_key = SigningKey::from_bytes(&[0x62; 32]);
         let mut peer = Peer::new(
             custody,
-            triblespace_net::identity::endpoint_identity(&custody_key),
+            fixture_endpoint(&custody_key),
             custody_key.verifying_key(),
             PeerConfig {
                 daemon: Some(triblespace_net::host::SyncDaemon::with_authority(
-                    triblespace_net::identity::endpoint_identity(&neighbour_key).endpoint_id(),
+                    fixture_endpoint(&neighbour_key).endpoint_id(),
                     neighbour_key.verifying_key(),
                 )),
                 ..loopback()

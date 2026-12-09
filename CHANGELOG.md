@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A /38 endpoint runs only as the node's provisioned typed ML-DSA-44 key.
+  `triblespace_net::identity::load_endpoint_identity` (for embedders),
+  `trible pile net sync` and `net identity` refuse an untyped legacy
+  Ed25519 key file and a typed Ed25519 one before binding and before any
+  pile write, naming `trible pile signing-key init --scheme ml-dsa-44` and
+  the explicit migration (`signing-key switch`, `collection adopt`). The
+  lane placeholder `identity::endpoint_identity`, which derived an endpoint
+  from the Ed25519 secret, is removed, and so is `load_or_create_key`,
+  which generated a key: nothing is derived, replaced or generated. A
+  missing key is reported with no generation advice. Legacy piles,
+  signature verification, `signing-key show --legacy-ed25519`, legacy
+  health reading and migration are unchanged.
+
 - The handle directory is removed from the /38 line: `PeerConfig::handle_directory`,
   `HandleDirectoryConfig`, `attach_handle_directory`, the iroh
   `handle-directory` feature, `trible pile net sync --directory` and the

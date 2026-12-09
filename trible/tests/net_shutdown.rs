@@ -6,17 +6,63 @@
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace_core::capability::capability_action;
+use triblespace_core::collection::descriptor::named_with_policies;
 use triblespace_core::collection::selection::{
-    config_facts, sync_addresses, write_sync_selection, CONFIG_COLLECTION_NAME,
+    keyed_config_facts, keyed_config_handle, keyed_sync_addresses,
 };
-use triblespace_core::collection::{
-    private_policy, AdmissionPolicy, CollectionPolicy, CollectionRead, CollectionRecord,
-    CollectionStoreExt,
-};
-use triblespace_core::prelude::inlineencodings::Handle;
+use triblespace_core::collection::successor::quorum_binding;
+use triblespace_core::collection::{CollectionStoreExt, ACTION_READ, ACTION_WRITE};
 use triblespace_core::prelude::*;
 use triblespace_core::repo::pile::Pile;
 use triblespace_core::repo::SnapshotSource;
+use triblespace_core::signing::{Signer, SCHEME_ML_DSA_44};
+use triblespace_core::signing_key_file::{self, LoadedKey};
+use triblespace_core::trible::Fragment;
+
+/// A collection whose READ and WRITE are each a 1-of-1 ML-DSA-44 quorum of
+/// `member`, the descriptor a /38 node writes its own records under.
+fn keyed_descriptor(name: &str, member: &Signer) -> Fragment {
+    let read = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [member.public_key()],
+        1,
+    )
+    .unwrap();
+    let write = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [member.public_key()],
+        1,
+    )
+    .unwrap();
+    named_with_policies::<SimpleArchive>(name, read + write)
+}
+
+fn typed_node_key(path: &Path) -> Signer {
+    signing_key_file::init_typed(path, SCHEME_ML_DSA_44).unwrap();
+    match signing_key_file::load_any(path).unwrap() {
+        LoadedKey::Typed(signer) => signer,
+        LoadedKey::Legacy(_) => panic!("typed key expected"),
+    }
+}
+
+/// A child `trible` that inherits none of the developer's live pile, keys,
+/// contacts or model roots.
+fn scrubbed_trible() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trible"));
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name == "PILE"
+            || name == "PERSONA"
+            || name.starts_with("TRIBLESPACE_")
+            || name.starts_with("NOMIC_")
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+}
 
 struct SyncProcess(Child);
 
@@ -28,47 +74,25 @@ impl Drop for SyncProcess {
     }
 }
 
-fn record_count(path: &Path) -> usize {
-    let mut pile = Pile::open(path).unwrap();
-    let snapshot = pile.snapshot().unwrap();
-    let count = snapshot.records().unwrap().map(Result::unwrap).count();
-    pile.close().unwrap();
-    count
-}
-
 fn sync_closes_on_signal(signal: &str, explicit_health_collection: bool) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sync.pile");
     let key_path = directory.path().join("self.key");
     let log_path = directory.path().join("sync.log");
     std::fs::File::create(&path).unwrap();
-    let key = triblespace_core::signing_key_file::init(&key_path).unwrap();
+    let signer = typed_node_key(&key_path);
+    let key_blob = signer.public_key();
+    let principal = key_blob.get_handle();
+    let handle_hex = hex::encode(principal.raw);
     let mut pile = Pile::open(&path).unwrap();
     let collection = pile
-        .collection(
-            "local signal fixture",
-            CollectionPolicy::new(
-                AdmissionPolicy::direct(key.verifying_key()),
-                AdmissionPolicy::direct(key.verifying_key()),
-            ),
-        )
+        .register_collection::<SimpleArchive>(keyed_descriptor("local signal fixture", &signer))
         .unwrap();
     pile.close().unwrap();
-    let before = record_count(&path);
+    let before = std::fs::metadata(&path).unwrap().len();
 
     let log = std::fs::File::create(&log_path).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trible"));
-    // Never inherit the developer's live pile, keys, contacts or model roots.
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy();
-        if name == "PILE"
-            || name == "PERSONA"
-            || name.starts_with("TRIBLESPACE_")
-            || name.starts_with("NOMIC_")
-        {
-            command.env_remove(key);
-        }
-    }
+    let mut command = scrubbed_trible();
     command
         .args(["pile", "net", "sync"])
         .arg(&path)
@@ -106,12 +130,19 @@ fn sync_closes_on_signal(signal: &str, explicit_health_collection: bool) {
     }
     // The pile's configuration selects the fixture while sync runs, from
     // another writer as the faculties would, and sync follows it.
-    let mut pile = Pile::open(&path).unwrap();
-    let config = pile
-        .collection(CONFIG_COLLECTION_NAME, private_policy(key.verifying_key()))
+    let select = scrubbed_trible()
+        .args(["pile", "net", "select"])
+        .arg(&path)
+        .arg("--key")
+        .arg(&key_path)
+        .arg(hex::encode(collection.handle().raw))
+        .output()
         .unwrap();
-    write_sync_selection(&mut pile, config, &key, collection.handle(), true).unwrap();
-    pile.close().unwrap();
+    assert!(
+        select.status.success(),
+        "{}",
+        String::from_utf8_lossy(&select.stderr)
+    );
     let selection_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let log = std::fs::read_to_string(&log_path).unwrap();
@@ -152,43 +183,44 @@ fn sync_closes_on_signal(signal: &str, explicit_health_collection: bool) {
         "{log}"
     );
     assert!(
-        record_count(&path) > before,
+        std::fs::metadata(&path).unwrap().len() > before,
         "the health COMMIT must survive"
     );
-    // Without any second key argument or key file, the process's endpoint is
-    // the ML-DSA-44 identity derived from its pile key, named by its handle,
-    // and its health author and reported observer are the pile key itself.
-    assert!(log.contains(&format!(
-        "node: {}",
-        triblespace_net::identity::endpoint_identity(&key).endpoint_id()
-    )), "{log}");
-    let mut pile = Pile::open(&path).unwrap();
-    let snapshot = pile.snapshot().unwrap();
-    let mut observers = 0;
-    for record in snapshot.records().unwrap().map(Result::unwrap) {
-        record.verify_strict().unwrap();
-        assert_eq!(record.public_key().raw, key.verifying_key().to_bytes());
-        if let CollectionRecord::Commit(commit) = record {
-            let handle = Inline::<Handle<blobencodings::SimpleArchive>>::new(commit.data().raw);
-            let facts: TribleSet = snapshot.get(handle).unwrap();
-            for endpoint in find!(endpoint: ed25519_dalek::VerifyingKey,
-                pattern!(&facts, [{ triblespace_net::health_record::attrs::endpoint: ?endpoint }])
-            ) {
-                assert_eq!(endpoint, key.verifying_key());
-                observers += 1;
-            }
-        }
+    // The process's endpoint is its own typed ML-DSA-44 key, named by that
+    // key's handle, which is also its health author and reported observer.
+    assert!(log.contains(&format!("node: {handle_hex}")), "{log}");
+    let mut health = scrubbed_trible();
+    health
+        .args(["pile", "net", "health"])
+        .arg(&path)
+        .arg("--key")
+        .arg(&key_path);
+    if explicit_health_collection {
+        health.args(["--collection", &hex::encode(collection.handle().raw)]);
     }
-    assert!(observers > 0, "a real signed report must name its observer");
+    let health = health.output().unwrap();
+    let reported = String::from_utf8_lossy(&health.stdout);
+    assert!(
+        health.status.success(),
+        "{}",
+        String::from_utf8_lossy(&health.stderr)
+    );
+    assert!(
+        reported.contains(&format!("node {handle_hex}: fresh observation")),
+        "a real signed report must name its observer:\n{reported}"
+    );
     // Where the daemon listened, for a process that opens this pile with its
     // key: sockets bound on every interface, recorded as loopback.
-    let facts = config_facts(&snapshot, key.verifying_key()).unwrap();
-    let recorded = sync_addresses(&facts, key.verifying_key());
+    let mut pile = Pile::open(&path).unwrap();
+    let snapshot = pile.snapshot().unwrap();
+    let facts = keyed_config_facts(&snapshot, keyed_config_handle(&key_blob).unwrap()).unwrap();
+    let recorded = keyed_sync_addresses(&facts, principal);
     assert!(!recorded.is_empty(), "{log}");
     assert!(
         recorded.iter().all(|address| address.ip().is_loopback()),
         "{recorded:?}"
     );
+    drop(snapshot);
     pile.close().unwrap();
 }
 
@@ -214,33 +246,35 @@ fn health_preflight_rejects_unadmitted_and_derived_destinations_without_appendin
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("health.pile");
     let key_path = directory.path().join("self.key");
-    let key = triblespace_core::signing_key_file::init(&key_path).unwrap();
+    let signer = typed_node_key(&key_path);
     std::fs::File::create(&path).unwrap();
     let mut pile = Pile::open(&path).unwrap();
-    let other = ed25519_dalek::SigningKey::from_bytes(&[92; 32]);
-    let wrong: Collection<blobencodings::SimpleArchive> = pile
-        .collection(
-            "other author",
-            CollectionPolicy::new(
-                AdmissionPolicy::Open,
-                AdmissionPolicy::direct(other.verifying_key()),
-            ),
-        )
+    let other = Signer::ml_dsa_44_from_seed(&[92; 32]).unwrap();
+    let wrong = pile
+        .register_collection::<SimpleArchive>(keyed_descriptor("other author", &other))
         .unwrap();
     let algorithm = genid();
     let mapping = entity! {
         metadata::tag: KIND_COLLECTION_MAPPING, mapping_algorithm: &algorithm
     };
-    let policy = CollectionPolicy::new(
-        AdmissionPolicy::Open,
-        AdmissionPolicy::direct(key.verifying_key()),
-    );
-    let derived: Collection<blobencodings::SimpleArchive> = pile
-        .register_collection(entity! {
+    let policies = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [signer.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [signer.public_key()],
+            1,
+        )
+        .unwrap();
+    let derived = pile
+        .register_collection::<SimpleArchive>(entity! {
             metadata::tag: KIND_COLLECTION_DESCRIPTOR,
             collection_source: wrong.handle(),
-            resource_policy*: policy.fragment(),
-            collection_representation*: blobencodings::SimpleArchive::describe(),
+            resource_policy*: policies,
+            collection_representation*: SimpleArchive::describe(),
             collection_mapping*: mapping,
         })
         .unwrap();
