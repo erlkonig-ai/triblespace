@@ -79,6 +79,28 @@ pub fn endpoint_identity_of(
     }
 }
 
+/// The command that provisions the key a /38 endpoint runs as.
+pub const TYPED_KEY_INIT: &str = "trible pile signing-key init --scheme ml-dsa-44";
+
+/// The endpoint identity of the node key file at `path`, as core loaded it.
+pub fn endpoint_identity_of_loaded(
+    path: &Path,
+    key: triblespace_core::signing_key_file::LoadedKey,
+) -> Result<iroh::MlDsa44SecretKey> {
+    use triblespace_core::signing_key_file::LoadedKey;
+    match key {
+        LoadedKey::Typed(signer) => endpoint_identity_of(signer)
+            .map_err(|error| anyhow!("signing-key file {}: {error}", path.display())),
+        LoadedKey::Legacy(key) => Ok(endpoint_identity(&key)),
+    }
+}
+
+/// The endpoint identity of the node key file at `path`.
+pub fn load_endpoint_identity(path: &Path) -> Result<iroh::MlDsa44SecretKey> {
+    let key = triblespace_core::signing_key_file::load_any(path)?;
+    endpoint_identity_of_loaded(path, key)
+}
+
 /// The ML-DSA-44 endpoint identity tests and the simulator give the node
 /// whose Ed25519 pile key is `key`: derived from the same 32 seed bytes, as
 /// [`crate::transport::sim::peer_key`] derives it through triblespace-core.
