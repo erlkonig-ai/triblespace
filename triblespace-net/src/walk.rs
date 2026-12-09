@@ -610,14 +610,16 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         peer: PeerId,
         resource: CollectionHandle,
     ) -> Option<crate::health::PeeringHealth> {
-        let _ = connection;
         let mut row = None;
         self.health.update(|health| {
             row = health
                 .peerings
                 .iter()
                 .find(|peering| {
-                    peering.collection == resource && peering.peer == peer && peering.peered
+                    peering.collection == resource
+                        && peering.peer == peer
+                        && peering.connection == connection
+                        && peering.peered
                 })
                 .cloned();
         });
@@ -710,7 +712,9 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             )
         };
         match self.row(connection, peer, collection) {
-            Some(peering) => peering.receives && (peering.solicited || writes(&[])),
+            Some(peering) => {
+                peering.receives && (peering.solicited || writes(&peering.presented))
+            }
             None => writes(&[]),
         }
     }
