@@ -2409,6 +2409,70 @@ mod tests {
         assert!(peering(&peer, owner.id()).unwrap().sends);
     }
 
+    /// A credential presented on a standing peering can need blobs before
+    /// it decides anything: here the reader, admitted to read and solicited
+    /// by nobody, presents a keyed WRITE whose signature the owner lacks,
+    /// and no gossip runs. The owner fetches what the credential needs from
+    /// the presenter, as a refused request does, and the arrival opens the
+    /// other direction with one PEER_FLAGS. Without the fetch the peering
+    /// stays one-way for good.
+    #[test]
+    fn a_credential_presented_on_a_standing_peering_fetches_what_it_needs() {
+        let mut owner = Node::new(45);
+        let mut reader = Node::new(46);
+        let bindings = root_bindings(&[&owner.key, &reader.key], &[&owner.key]);
+        let collection = owner.hold_bound(bindings.clone());
+        assert_eq!(reader.hold_bound(bindings), collection);
+        owner.select(collection, true);
+        reader.select(collection, true);
+        let mut wire = connect(&mut reader, &mut owner, 1);
+        reader.peerings.fill(crate::clock::mono_now());
+        let carried = carry(&mut reader, &mut owner, &mut wire);
+        assert_eq!(
+            kinds(&carried),
+            [("left", FRAME_PEER_REQUEST), ("right", FRAME_PEER_ACCEPT)]
+        );
+        let at_owner = peering(&owner, reader.id()).unwrap();
+        assert!(
+            at_owner.peered && at_owner.sends && !at_owner.receives,
+            "control: one-way before the credential; {at_owner:?}"
+        );
+        assert!(owner.peerings.take_wanted().is_empty());
+
+        // Only the reader learns its WRITE, and presents it on the peering.
+        let write = keyed(&owner.key, &reader.key, true, collection);
+        reader.learn_keyed(&write);
+        let carried = carry(&mut reader, &mut owner, &mut wire);
+        assert_eq!(kinds(&carried), [("left", FRAME_CREDENTIAL)]);
+        assert!(
+            !peering(&owner, reader.id()).unwrap().receives,
+            "the signature is not resident at the owner yet"
+        );
+
+        let mut landed = Vec::new();
+        let mut carried = Vec::new();
+        for _ in 0..4 {
+            let more = owner.land_wanted(&write, reader.id());
+            carried.extend(carry(&mut reader, &mut owner, &mut wire));
+            if more.is_empty() {
+                break;
+            }
+            landed.extend(more);
+        }
+        assert!(
+            landed.contains(&write.signature.get_handle().raw),
+            "the owner fetched the credential's signature: {landed:?}"
+        );
+        assert!(
+            carried.iter().any(|(side, frame)| *side == "right"
+                && matches!(frame, Frame::PeerFlags { flags, .. } if flags.receive)),
+            "{:?}",
+            kinds(&carried)
+        );
+        let at_owner = peering(&owner, reader.id()).unwrap();
+        assert!(at_owner.sends && at_owner.receives, "{at_owner:?}");
+    }
+
     /// A side a peer asked first serves it at once, and receives from it
     /// only once its own selector chooses it: the choice upgrades the
     /// standing peering with one PEER_FLAGS, and asks no second one.
