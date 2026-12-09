@@ -1590,15 +1590,22 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
 
     /// Hear one connection event: list on opening, forget on closing, and
     /// hear the peer's GRANT_ROOTS.
+    ///
+    /// A stored grant waiting here is fetched for once, when first
+    /// observed, from whoever is connected then. A peer the grant names
+    /// (its root or a delegate) that connects later is asked at once, first:
+    /// nothing else asks it when no listing names the grant's resource.
     pub(crate) fn event(&mut self, event: &ReconEvent) -> Effects {
         match event {
             ReconEvent::Opened(link) => {
                 self.changed = true;
+                let mut effects = Effects::default();
                 if !link.closed() {
                     self.listings.insert(link.id(), Listing::new(link.clone()));
                     self.list(link.id(), false);
+                    effects.fetch = self.named(link.peer());
                 }
-                Effects::default()
+                effects
             }
             // Keys are free, so a grant waits in memory only while its
             // sender stays connected.
@@ -1722,6 +1729,21 @@ impl<R: BlobStoreGet + Clone> Grants<R> {
         for (_, proof) in self.waiting.iter() {
             if proof.resource() == resource {
                 fetches.extend(self.fetch(proof, pending_needs(proof), false, first));
+            }
+        }
+        fetches
+    }
+
+    /// What every stored grant waiting here that names `peer` needs, asked
+    /// of `peer` first.
+    fn named(&self, peer: PeerId) -> Vec<Fetch> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let mut fetches = Vec::new();
+        for (proof, missing) in snapshot.grants().waiting_grants() {
+            if proof.participants().contains(&peer) && self.wanted(proof) {
+                fetches.extend(self.fetch(proof, missing.iter().copied(), true, &[peer]));
             }
         }
         fetches
