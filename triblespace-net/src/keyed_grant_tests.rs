@@ -740,7 +740,8 @@ fn an_unreadable_definition_key_or_signature_is_read_again_when_a_readable_copy_
             first.verdict(share.proof.id())
         );
         let after = f.store.snapshot().unwrap();
-        let second = GrantIndex::observe(&after, &f.active, Some(&first), StoreChanges::BLOBS).unwrap();
+        let second =
+            GrantIndex::observe(&after, &f.active, Some(&first), StoreChanges::BLOBS).unwrap();
         assert_eq!(
             second.verdict(share.proof.id()),
             Some(&Verdict::Indexed(f.c)),
@@ -756,9 +757,13 @@ fn an_unreadable_definition_key_or_signature_is_read_again_when_a_readable_copy_
     let share = Share::root(f.c, &f.roots[0], garbled, &s);
     share.put(&mut f.store, true);
     f.store.insert_keyed_proof(&share.proof).unwrap();
-    let index =
-        GrantIndex::observe(&f.store.snapshot().unwrap(), &f.active, None, StoreChanges::ALL)
-            .unwrap();
+    let index = GrantIndex::observe(
+        &f.store.snapshot().unwrap(),
+        &f.active,
+        None,
+        StoreChanges::ALL,
+    )
+    .unwrap();
     assert_eq!(
         index.verdict(share.proof.id()),
         Some(&Verdict::Junk(Junk::NoActionStep)),
@@ -789,12 +794,13 @@ fn a_waiting_grant_asks_its_root_when_the_root_connects_later() {
         f.store.put::<SigningPublicKey, _>(key.clone()).unwrap();
     }
     for signature in &share.signatures {
-        f.store.put::<SigningSignature, _>(signature.clone()).unwrap();
+        f.store
+            .put::<SigningSignature, _>(signature.clone())
+            .unwrap();
     }
     f.store.insert_keyed_proof(&share.proof).unwrap();
     let root = Grant::Keyed(share.proof.clone()).participants()[0];
-    let mut grants: Grants<MemoryRepoSnapshot> =
-        Grants::new(crate::identity::seeded_id(&f.node));
+    let mut grants: Grants<MemoryRepoSnapshot> = Grants::new(crate::identity::seeded_id(&f.node));
     let snapshot = f.snapshot();
     assert!(
         snapshot
@@ -815,7 +821,10 @@ fn a_waiting_grant_asks_its_root_when_the_root_connects_later() {
     let (link, _frames) = Link::detached(1, stranger);
     let effects = grants.event(&ReconEvent::Opened(link));
     assert!(
-        !effects.fetch.iter().any(|fetch| fetch.blobs.contains(&needed)),
+        !effects
+            .fetch
+            .iter()
+            .any(|fetch| fetch.blobs.contains(&needed)),
         "control: a peer the grant does not name is not asked: {:?}",
         effects.fetch
     );

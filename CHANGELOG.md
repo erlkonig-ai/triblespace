@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Peering and grant liveness on the /38 line: a peering row and the walks
+  it decides are bound to their own connection, each with its own
+  presentation (a replacement presents again, an exact row's denial
+  stands); an accepted request fetches what its credential needs at once;
+  a definition, key or signature that does not read leaves a grant waiting
+  instead of judging it; and a waiting grant asks the root or delegate it
+  names when that peer connects.
+
 - Signed keyed COMMITs travel between hosts. Each collection's record PATCH
   has a third, independent keyed COMMIT PATCH in its wake root (version 7),
   manifest and health frontier, walked as its own kind (wire 4) only by a

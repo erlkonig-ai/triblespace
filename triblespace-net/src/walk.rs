@@ -600,7 +600,10 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             .grants()
             .grants(resource)
             .unwrap_or_default();
-        Some((Pinned::Grants(resource, grants), self.peered(connection, peer, resource)))
+        Some((
+            Pinned::Grants(resource, grants),
+            self.peered(connection, peer, resource),
+        ))
     }
 
     /// The active peering for R with `peer` on `connection`, if any.
@@ -629,7 +632,8 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
     /// Whether an active peering with `peer` for R exists on `connection`,
     /// and whether this side sends R on it. Merely asking does not count.
     fn peering(&self, connection: u64, peer: PeerId, resource: CollectionHandle) -> Option<bool> {
-        self.row(connection, peer, resource).map(|peering| peering.sends)
+        self.row(connection, peer, resource)
+            .map(|peering| peering.sends)
     }
 
     /// Whether an active peering with `peer` for R exists on `connection`:
@@ -712,9 +716,7 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             )
         };
         match self.row(connection, peer, collection) {
-            Some(peering) => {
-                peering.receives && (peering.solicited || writes(&peering.presented))
-            }
+            Some(peering) => peering.receives && (peering.solicited || writes(&peering.presented)),
             None => writes(&[]),
         }
     }
@@ -3072,13 +3074,13 @@ pub(crate) mod tests {
     /// peer to nothing.
     #[test]
     fn a_walk_decides_by_its_own_connections_peering_and_presentation() {
+        use triblespace_core::blob::IntoBlob;
+        use triblespace_core::capability::capability_action;
         use triblespace_core::collection::successor::quorum_binding;
         use triblespace_core::collection::{ACTION_READ, ACTION_WRITE};
         use triblespace_core::prelude::entity;
-        use triblespace_core::blob::IntoBlob;
         use triblespace_core::repo::BlobStorePut;
         use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
-        use triblespace_core::capability::capability_action;
         use walking::key;
         let mut node = Node::new(211);
         let peer_key = key(212);
@@ -3100,7 +3102,10 @@ pub(crate) mod tests {
         let collection = node.hold_bound("one presentation per connection", bindings);
         let definition: triblespace_core::blob::Blob<
             triblespace_core::blob::encodings::simplearchive::SimpleArchive,
-        > = entity! { capability_action: ACTION_WRITE }.facts().clone().to_blob();
+        > = entity! { capability_action: ACTION_WRITE }
+            .facts()
+            .clone()
+            .to_blob();
         let (write, signature) = triblespace_core::capability::keyed::KeyedCapabilityProof::new(
             triblespace_core::capability::CapabilityResource::from(collection),
             &root,
@@ -3110,8 +3115,12 @@ pub(crate) mod tests {
         .unwrap();
         // The credential's blobs are resident; the proof itself is only
         // presented, never stored.
-        node.store.put::<SigningPublicKey, _>(root.public_key()).unwrap();
-        node.store.put::<SigningPublicKey, _>(subject.public_key()).unwrap();
+        node.store
+            .put::<SigningPublicKey, _>(root.public_key())
+            .unwrap();
+        node.store
+            .put::<SigningPublicKey, _>(subject.public_key())
+            .unwrap();
         node.store.put::<SigningSignature, _>(signature).unwrap();
         node.store
             .put::<triblespace_core::blob::encodings::simplearchive::SimpleArchive, _>(definition)
@@ -3120,13 +3129,26 @@ pub(crate) mod tests {
         let pinned = node.pinned(collection);
         let snapshot = node.snapshot();
         let reader = snapshot.store();
-        assert!(!node.walks.sends(1, peer, &pinned, reader), "control: stored evidence admits no READ");
-        assert!(!node.walks.receives(1, peer, &pinned, reader), "control: nor a WRITE");
+        assert!(
+            !node.walks.sends(1, peer, &pinned, reader),
+            "control: stored evidence admits no READ"
+        );
+        assert!(
+            !node.walks.receives(1, peer, &pinned, reader),
+            "control: nor a WRITE"
+        );
 
         for presenting_first in [true, false] {
             node.health.update(|health| health.peerings.clear());
             let presenting = || {
-                push_peering(&node, 1, collection, peer, (true, true, false), std::slice::from_ref(&write))
+                push_peering(
+                    &node,
+                    1,
+                    collection,
+                    peer,
+                    (true, true, false),
+                    std::slice::from_ref(&write),
+                )
             };
             let silent = || push_peering(&node, 2, collection, peer, (false, true, true), &[]);
             if presenting_first {
@@ -3144,7 +3166,11 @@ pub(crate) mod tests {
             };
             assert_eq!(on(1), (true, true), "presenting first: {presenting_first}");
             assert_eq!(on(2), (false, true), "presenting first: {presenting_first}");
-            assert_eq!(on(3), (false, false), "presenting first: {presenting_first}");
+            assert_eq!(
+                on(3),
+                (false, false),
+                "presenting first: {presenting_first}"
+            );
         }
     }
 
@@ -3184,7 +3210,11 @@ pub(crate) mod tests {
             assert_eq!(on(1), (true, true), "denying first: {denying_first}");
             assert_eq!(on(2), (false, true), "denying first: {denying_first}");
             assert_eq!(on(3), (true, false), "denying first: {denying_first}");
-            assert_eq!(on(4), (true, true), "no row: the open stored evidence decides");
+            assert_eq!(
+                on(4),
+                (true, true),
+                "no row: the open stored evidence decides"
+            );
         }
     }
 
@@ -3228,7 +3258,11 @@ pub(crate) mod tests {
             };
             assert_eq!(on(1), (true, true, true), "sending first: {sending_first}");
             assert_eq!(on(2), (false, true, true), "sending first: {sending_first}");
-            assert_eq!(on(3), (false, false, false), "sending first: {sending_first}");
+            assert_eq!(
+                on(3),
+                (false, false, false),
+                "sending first: {sending_first}"
+            );
         }
     }
 
