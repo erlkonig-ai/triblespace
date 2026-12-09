@@ -561,3 +561,141 @@ fn an_oversized_descriptor_describes_no_collection_here() {
         "an oversized descriptor describes no collection"
     );
 }
+
+/// A store snapshot whose index holds some blobs that it cannot read:
+/// `contains_blob` answers from the index while `get` fails, as a pile does
+/// for an indexed copy whose bytes do not validate. Every other read is the
+/// inner snapshot's.
+struct Unreadable<'a, R> {
+    inner: &'a R,
+    unreadable: Vec<RawHash>,
+}
+
+impl<R: BlobStoreList> BlobStoreList for Unreadable<'_, R> {
+    type Iter<'b>
+        = R::Iter<'b>
+    where
+        Self: 'b;
+    type Err = R::Err;
+
+    fn blobs<'b>(&'b self) -> Self::Iter<'b> {
+        self.inner.blobs()
+    }
+
+    fn contains_blob<S>(&self, handle: Inline<Handle<S>>) -> Result<bool, Self::Err>
+    where
+        S: triblespace_core::blob::BlobEncoding + 'static,
+        Handle<S>: triblespace_core::inline::InlineEncoding,
+    {
+        self.inner.contains_blob(handle)
+    }
+}
+
+impl<R: BlobStoreGet> BlobStoreGet for Unreadable<'_, R> {
+    type GetError<E: std::error::Error + Send + Sync + 'static> = R::GetError<E>;
+
+    fn get<T, S>(
+        &self,
+        handle: Inline<Handle<S>>,
+    ) -> Result<T, Self::GetError<<T as triblespace_core::blob::TryFromBlob<S>>::Error>>
+    where
+        S: triblespace_core::blob::BlobEncoding + 'static,
+        T: triblespace_core::blob::TryFromBlob<S>,
+        Handle<S>: triblespace_core::inline::InlineEncoding,
+    {
+        if self.unreadable.contains(&handle.raw) {
+            // The inner store's own error for a read that fails: a handle it
+            // does not hold.
+            return self.inner.get(Inline::<Handle<S>>::new([0xEE; 32]));
+        }
+        self.inner.get(handle)
+    }
+}
+
+impl<R: CapabilityProofRead> CapabilityProofRead for Unreadable<'_, R> {
+    type ProofsError = R::ProofsError;
+    type ProofIter<'b>
+        = R::ProofIter<'b>
+    where
+        Self: 'b;
+
+    fn proofs<'b>(&'b self) -> Result<Self::ProofIter<'b>, Self::ProofsError> {
+        self.inner.proofs()
+    }
+}
+
+impl<R: KeyedProofRead> KeyedProofRead for Unreadable<'_, R> {
+    type KeyedProofsError = R::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.inner.keyed_proofs(resource)
+    }
+
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+        self.inner.keyed_proof_resources()
+    }
+}
+
+/// A descriptor the store indexes but cannot read decides nothing about R:
+/// neither whether R is a collection, nor its roots, nor a grant over it.
+/// Once a readable copy arrives, R's entry and its grants are what they are
+/// on a store that read it from the start. Two ways in: C is active, so its
+/// entry is made from the descriptor with no grant; a grant over D arrives
+/// while D's descriptor is unreadable. Control: the same history on a store
+/// that always reads both.
+#[test]
+fn an_unreadable_descriptor_is_read_again_when_a_readable_copy_arrives() {
+    let mut f = Fixture::new();
+    let s = pq(0x66);
+    let over_d = Share::root(f.d, &f.roots[0], read_def(), &s);
+    over_d.put(&mut f.store, true);
+    f.store.insert_keyed_proof(&over_d.proof).unwrap();
+    let before = f.store.snapshot().unwrap();
+    let unreadable = Unreadable {
+        inner: &before,
+        unreadable: vec![f.c.raw, f.d.raw],
+    };
+    let first = GrantIndex::observe(&unreadable, &f.active, None, StoreChanges::ALL).unwrap();
+    assert!(
+        matches!(first.verdict(over_d.proof.id()), Some(Verdict::Waiting(_)) | None),
+        "a grant over an unreadable descriptor is not judged: {:?}",
+        first.verdict(over_d.proof.id())
+    );
+
+    // The readable copies arrive, and with them a grant over C.
+    let over_c = Share::root(f.c, &f.roots[0], read_def(), &s);
+    over_c.put(&mut f.store, true);
+    f.store.insert_keyed_proof(&over_c.proof).unwrap();
+    let after = f.store.snapshot().unwrap();
+    let changes = StoreChanges::BLOBS.union(StoreChanges::CAPABILITY_PROOFS);
+    let second = GrantIndex::observe(&after, &f.active, Some(&first), changes).unwrap();
+    let control = GrantIndex::observe(&after, &f.active, None, StoreChanges::ALL).unwrap();
+
+    for (resource, share) in [(f.c, &over_c), (f.d, &over_d)] {
+        assert_eq!(
+            control.verdict(share.proof.id()),
+            Some(&Verdict::Indexed(resource)),
+            "control: the grant is indexed when the descriptor always read"
+        );
+        assert_eq!(
+            second.verdict(share.proof.id()),
+            Some(&Verdict::Indexed(resource)),
+            "the grant is found once a readable copy arrived"
+        );
+        let entry = |index: &GrantIndex| {
+            let grants = index.grants(resource).expect("an entry for R");
+            let participants: Vec<[u8; 32]> =
+                grants.participants.iter_ordered().copied().collect();
+            (grants.collection, participants)
+        };
+        assert!(entry(&control).0, "control: R's descriptor is a collection's");
+        assert_eq!(
+            entry(&second),
+            entry(&control),
+            "R's entry is the one a store that always read it makes"
+        );
+    }
+}
