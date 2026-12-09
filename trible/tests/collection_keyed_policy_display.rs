@@ -6,8 +6,8 @@ use std::{path::Path, process::Command};
 use ed25519_dalek::SigningKey;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::blob::IntoBlob;
-use triblespace_core::capability::policy::{admission_invoke_threshold, capability_handle};
 use triblespace_core::capability::capability_action;
+use triblespace_core::capability::policy::{admission_invoke_threshold, capability_handle};
 use triblespace_core::collection::successor::{
     admission_key_root, quorum_binding, KIND_ML_DSA_44_QUORUM,
 };
@@ -16,8 +16,8 @@ use triblespace_core::collection::{
 };
 use triblespace_core::metadata;
 use triblespace_core::prelude::entity;
-use triblespace_core::repo::BlobStorePut;
 use triblespace_core::repo::pile::Pile;
+use triblespace_core::repo::BlobStorePut;
 use triblespace_core::signing::{Signer, SigningPublicKey};
 
 fn trible(path: &Path, args: &[&str]) -> String {
@@ -101,17 +101,17 @@ fn keyed_bindings_are_displayed_and_a_malformed_one_stays_unresolved() {
         2,
     )
     .unwrap();
-    let good = pile
-        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
-            "keyed-display",
-            read + write.clone(),
-        ))
+    let good =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("keyed-display", read + write.clone()),
+        )
         .unwrap();
 
     // A READ binding whose threshold cannot be met by its two roots: no
     // reader may count it, and the display must not show it as a policy.
-    let definition =
-        IntoBlob::<SimpleArchive>::to_blob(entity! { capability_action: ACTION_READ }.facts().clone());
+    let definition = IntoBlob::<SimpleArchive>::to_blob(
+        entity! { capability_action: ACTION_READ }.facts().clone(),
+    );
     assert_eq!(definition.get_handle(), read_capability());
     let malformed_read = entity! {
         capability_handle: read_capability(),
@@ -151,7 +151,10 @@ fn keyed_bindings_are_displayed_and_a_malformed_one_stays_unresolved() {
     let bad_read = line(&bad_show, "read policy:");
     let bad_write = line(&bad_show, "write policy:");
     assert!(bad_read.contains("<invalid"), "{bad_read}");
-    assert!(!bad_read.contains("3/2"), "never shown as a policy: {bad_read}");
+    assert!(
+        !bad_read.contains("3/2"),
+        "never shown as a policy: {bad_read}"
+    );
     assert!(bad_write.contains("ml-dsa-44 2/2"), "{bad_write}");
 
     let listed = trible(&path, &["list", "--long"]);

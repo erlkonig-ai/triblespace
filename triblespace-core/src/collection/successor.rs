@@ -304,6 +304,38 @@ pub fn ml_dsa_44_quorum_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
         .collect()
 }
 
+/// One ML-DSA-44 quorum binding as admission reads it.
+///
+/// `roots` is `None` when the binding's threshold does not fit its distinct
+/// roots: no reader may count such a binding, and a display must show it as
+/// unresolved rather than as a policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyedBinding {
+    /// The exact capability definition the binding grants.
+    pub definition: CapabilityHandle,
+    /// How many distinct roots must agree.
+    pub threshold: u32,
+    /// The distinct root key handles, when the threshold fits them.
+    pub roots: Option<BTreeSet<Principal>>,
+}
+
+/// Every ML-DSA-44 quorum binding the descriptor's collection links, read with
+/// the same interpretation admission and discovery use. For inspection: a
+/// listed binding conveys no authority, and its definition is named by handle
+/// only (not fetched). Empty when the facts have no sole descriptor entity.
+pub fn ml_dsa_44_bindings(descriptor: &TribleSet) -> Vec<KeyedBinding> {
+    let Some(resource) = descriptor::sole_descriptor_entity(descriptor) else {
+        return Vec::new();
+    };
+    quorum_alternatives(descriptor, resource)
+        .map(|(definition, threshold, roots)| KeyedBinding {
+            definition,
+            threshold,
+            roots,
+        })
+        .collect()
+}
+
 /// The root key handles a keyed grant over the resource `descriptor`
 /// describes may start at, for any resource kind.
 ///

@@ -39,6 +39,7 @@ use triblespace_core::blob::encodings::succinctarchive::{
 use triblespace_core::blob::encodings::utf8string::UTF8String;
 use triblespace_core::blob::Blob;
 use triblespace_core::blob::TryFromBlob;
+use triblespace_core::capability::policy::{capability_handle, resource_policy};
 use triblespace_core::collection::records::{
     CollectionHandle, CollectionRecord, KIND_COLLECTION_DESCRIPTOR,
 };
@@ -48,6 +49,7 @@ use triblespace_core::collection::{
     CollectionSnapshotExt, CollectionStoreExt, TryFromCover,
 };
 use triblespace_core::collection::{CollectionRead, HeldRead, HeldStore};
+use triblespace_core::collection::{read_capability, write_capability};
 use triblespace_core::collection::migration::{self, CommitPair};
 use triblespace_core::collection::KeyedCommitVerificationError;
 use triblespace_core::signing::{PublicKey, SigningPublicKey};
@@ -952,17 +954,82 @@ fn policy_text(policy: &AdmissionPolicy, long: bool) -> String {
     }
 }
 
+/// The READ and WRITE policy texts of one descriptor.
+///
+/// A descriptor with ML-DSA-44 quorum bindings is read with the keyed reader
+/// admission uses: each action shows its keyed alternatives, and a binding no
+/// reader may count stays `<invalid ...>`. A descriptor without keyed bindings
+/// is read with the scalar legacy reader. Neither falls back to a default.
 fn descriptor_policy_columns(facts: &TribleSet, long: bool) -> [String; 2] {
-    match descriptor::policy(facts) {
-        Ok(policy) => [
-            policy_text(policy.read(), long),
-            policy_text(policy.write(), long),
-        ],
-        Err(error) => {
-            let invalid = format!("<invalid: {error}>");
-            [invalid.clone(), invalid]
-        }
+    let keyed = triblespace_core::collection::successor::ml_dsa_44_bindings(facts);
+    if keyed.is_empty() {
+        return match descriptor::policy(facts) {
+            Ok(policy) => [
+                policy_text(policy.read(), long),
+                policy_text(policy.write(), long),
+            ],
+            Err(error) => {
+                let invalid = format!("<invalid: {error}>");
+                [invalid.clone(), invalid]
+            }
+        };
     }
+    [
+        keyed_policy_text(facts, &keyed, read_capability(), "READ", long),
+        keyed_policy_text(facts, &keyed, write_capability(), "WRITE", long),
+    ]
+}
+
+/// One action's keyed alternatives, joined by " | ". Bindings for this action
+/// that are not ML-DSA-44 quorum bindings are counted, never interpreted.
+fn keyed_policy_text(
+    facts: &TribleSet,
+    keyed: &[triblespace_core::collection::successor::KeyedBinding],
+    capability: triblespace_core::capability::CapabilityHandle,
+    action: &str,
+    long: bool,
+) -> String {
+    let mut texts: Vec<String> = keyed
+        .iter()
+        .filter(|binding| binding.definition == capability)
+        .map(|binding| match &binding.roots {
+            Some(roots) => format!(
+                "ml-dsa-44 {}/{} [{}]",
+                binding.threshold,
+                roots.len(),
+                roots
+                    .iter()
+                    .map(|root| abbrev(&hex::encode_upper(root.raw), long))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            None => format!(
+                "<invalid: ml-dsa-44 {action} binding threshold {} does not fit its roots>",
+                binding.threshold
+            ),
+        })
+        .collect();
+    let keyed_count = texts.len();
+    // Every binding the descriptor links for this exact definition.
+    let all = descriptor::entity(facts)
+        .map(|resource| {
+            find!(
+                binding: Id,
+                pattern!(facts, [
+                    { resource @ resource_policy: ?binding },
+                    { ?binding @ capability_handle: capability },
+                ])
+            )
+            .count()
+        })
+        .unwrap_or(0);
+    if all > keyed_count {
+        texts.push(format!("<{} other {action} binding(s)>", all - keyed_count));
+    }
+    if texts.is_empty() {
+        texts.push(format!("<invalid: no {action} binding>"));
+    }
+    texts.join(" | ")
 }
 
 /// How many records of each kind name one collection.
@@ -1918,16 +1985,9 @@ fn run_show(path: PathBuf, reference: String) -> Result<()> {
             }
             Anchor::Unreadable(why) => println!("anchor:         <{why}>"),
         }
-        match descriptor::policy(&descriptor) {
-            Ok(policy) => {
-                println!("read policy:    {}", policy_text(policy.read(), true));
-                println!("write policy:   {}", policy_text(policy.write(), true));
-            }
-            Err(error) => {
-                println!("read policy:    <invalid: {error}>");
-                println!("write policy:   <invalid: {error}>");
-            }
-        }
+        let [read_policy, write_policy] = descriptor_policy_columns(&descriptor, true);
+        println!("read policy:    {read_policy}");
+        println!("write policy:   {write_policy}");
         println!(
             "representation: {}",
             named_id(
