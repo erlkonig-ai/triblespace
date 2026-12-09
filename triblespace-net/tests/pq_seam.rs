@@ -415,7 +415,6 @@ fn peer_config(daemon: Option<EndpointId>) -> PeerConfig {
         daemon: daemon.map(host::SyncDaemon::endpoint),
         provider_publication_budget: None,
         bind: None,
-        handle_directory: None,
         relays: Vec::new(),
     }
 }

@@ -122,7 +122,6 @@ fn bring_up_with_publication_budget(
             daemon: daemon.map(|daemon| host::SyncDaemon::endpoint(EndpointId::from_raw(daemon))),
             provider_publication_budget,
             bind: None,
-            handle_directory: None,
             relays: Vec::new(),
         },
         wiring,

@@ -70,7 +70,6 @@ async fn bring_up(
         daemon: daemon.map(host::SyncDaemon::endpoint),
         provider_publication_budget,
         bind: None,
-        handle_directory: None,
         relays: Vec::new(),
     };
     let harness = triblespace_net::transport::iroh::bind_with_endpoint(endpoint).await;

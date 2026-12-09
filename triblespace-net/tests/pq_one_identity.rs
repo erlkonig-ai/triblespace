@@ -126,7 +126,6 @@ fn bring_up(
             daemon: daemon.map(|daemon| host::SyncDaemon::endpoint(daemon.id())),
             provider_publication_budget: Some(0),
             bind: None,
-            handle_directory: None,
             relays: Vec::new(),
         },
         wiring,

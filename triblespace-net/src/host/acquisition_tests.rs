@@ -1666,7 +1666,6 @@ async fn zero_announcement_budget_still_answers_resident_self_hints() {
                     daemon: Some(crate::host::SyncDaemon::endpoint(EndpointId::from_raw(client_id))),
                     provider_publication_budget: Some(0),
                     bind: None,
-                    handle_directory: None,
                     relays: Vec::new(),
                 },
                 wiring,

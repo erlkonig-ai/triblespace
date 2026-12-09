@@ -321,10 +321,7 @@ impl iroh::protocol::ProtocolHandler for ForwardHandler {
 /// outage must not prevent a node with a usable direct route from starting;
 /// relay selection and address publication continue in iroh's background
 /// tasks after this function returns.
-async fn bind_n0_endpoint(
-    builder: iroh::endpoint::Builder,
-    config: &PeerConfig,
-) -> anyhow::Result<iroh::Endpoint> {
+async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<iroh::Endpoint> {
     let ep = builder
         .bind()
         .await
@@ -343,42 +340,7 @@ async fn bind_n0_endpoint(
             warn!(%error, "mDNS discovery init failed; continuing without LAN discovery")
         }
     }
-    // A configured directory that cannot be attached fails the bind: the
-    // operator asked for it, and a node silently missing it is unreachable by
-    // handle with nothing to say why.
-    if let Some(directory) = &config.handle_directory {
-        attach_handle_directory(&ep, directory)?;
-    }
     Ok(ep)
-}
-
-/// Add a handle directory to `ep`'s address lookups: dialling a handle asks
-/// the directory for its signed address statements, and with `publish` the
-/// endpoint signs and puts its own.
-///
-/// The lookup checks each statement against the handle it was asked for and
-/// its signature; what it yields is only an address. The connection is still
-/// authenticated by TLS against the handle, and admission is decided per
-/// collection above the transport. The directory's HTTPS uses the endpoint's
-/// own client TLS config, so the hybrid key exchange of
-/// [`transport_crypto_provider`] applies to it as well.
-///
-/// [`bind`] calls this when [`PeerConfig::handle_directory`] is set; a test
-/// with its own isolated endpoint calls it the same way.
-pub fn attach_handle_directory(
-    ep: &iroh::Endpoint,
-    directory: &crate::host::HandleDirectoryConfig,
-) -> anyhow::Result<()> {
-    use iroh::address_lookup::AddressLookupBuilder as _;
-    use iroh::address_lookup::handle_directory::HandleDirectory;
-    let lookup = HandleDirectory::builder(directory.url.clone())
-        .publish(directory.publish)
-        .into_address_lookup(ep)
-        .map_err(|error| anyhow::anyhow!("handle directory {}: {error}", directory.url))?;
-    ep.address_lookup()
-        .map_err(|error| anyhow::anyhow!("endpoint closed; handle directory not attached: {error}"))?
-        .add(lookup);
-    Ok(())
 }
 
 /// The rustls provider for every TLS session the sync endpoint makes: its
@@ -455,7 +417,7 @@ pub async fn bind(
             .bind_addr(addr)
             .map_err(|error| anyhow::anyhow!("iroh bind address {addr}: {error}"))?;
     }
-    let ep = bind_n0_endpoint(builder, config).await?;
+    let ep = bind_n0_endpoint(builder).await?;
     Ok(bind_with_endpoint(ep).await)
 }
 

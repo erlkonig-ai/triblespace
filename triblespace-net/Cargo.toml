@@ -8,9 +8,7 @@ repository = "https://github.com/triblespace/triblespace-net"
 
 [dependencies]
 triblespace-core = { version = "0.47.1", path = "../triblespace-core", default-features = false }
-# `handle-directory`: address lookup by key handle through a directory of
-# signed address statements (fork feature; attached only when configured).
-iroh = { version = "1.0", features = ["platform-verifier", "handle-directory"] }
+iroh = { version = "1.0", features = ["platform-verifier"] }
 iroh-base = "1.0"
 hex-literal = "1.0.0"
 # Source builds apply the tested 10ab7b32 root patch to this exact version.
@@ -55,13 +53,6 @@ iroh = { version = "1.0", features = ["test-utils", "unstable-custom-transports"
 # The key-exchange tests read the negotiated group from noq's rustls
 # handshake data.
 noq-proto = { version = "1.4", default-features = false }
-# The cold-directory fixture (tests/pq_cold_directory.rs) runs an in-process
-# HTTP directory over the fork's statement store.
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-iroh-dns = { version = "1.0", features = ["address-statement"] }
-# The relay rehearsal (tests/pq_relay_rehearsal.rs) talks to the relay's
-# directory route with the endpoints' own roots and provider.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 
 [features]
 matched-probe-meter = []

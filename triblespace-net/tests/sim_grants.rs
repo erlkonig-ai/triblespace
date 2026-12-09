@@ -79,7 +79,6 @@ fn bring_up(net: &SimNet, key: &SigningKey, store: MemoryRepo) -> Peer<MemoryRep
             daemon: None,
             provider_publication_budget: Some(0),
             bind: None,
-            handle_directory: None,
             relays: Vec::new(),
         },
         wiring,

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The handle directory is removed from the /38 line: `PeerConfig::handle_directory`,
+  `HandleDirectoryConfig`, `attach_handle_directory`, the iroh
+  `handle-directory` feature, `trible pile net sync --directory` and the
+  directory-only tests (`pq_cold_directory`, `pq_relay_rehearsal`,
+  `pq_relay_cli_witness`, `pq_relay_cli_keyed_witness`). Peers are found
+  through the pile's recorded daemon addresses, mDNS and the DHT, and reached
+  directly or through a configured relay.
+
 - `trible pile collection list` and `show` display the READ and WRITE
   bindings of a keyed ML-DSA-44 descriptor as `ml-dsa-44 t/n [roots]`
   instead of "missing admission policy metadata::tag", read through the same

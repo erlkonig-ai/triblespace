@@ -302,11 +302,6 @@ pub enum Command {
         /// relays are off and the node is reached on direct paths only.
         #[arg(long = "relay", value_name = "URL")]
         relay: Vec<iroh_base::RelayUrl>,
-        /// The signed-address directory to find peers in by key handle, for
-        /// example `https://relay.example.org/statements`. This daemon also
-        /// publishes its own statement there; no other command publishes.
-        #[arg(long, value_name = "URL")]
-        directory: Option<url::Url>,
     },
 }
 
@@ -375,7 +370,6 @@ pub fn run(command: Command) -> Result<()> {
             quiescent_for,
             bind,
             relay,
-            directory,
         } => run_sync(
             pile,
             key,
@@ -385,7 +379,7 @@ pub fn run(command: Command) -> Result<()> {
             telemetry,
             duration,
             quiescent_for,
-            sync_peer_config(bind, provider_publication_budget, relay, directory),
+            sync_peer_config(bind, provider_publication_budget, relay),
         ),
     }
 }
@@ -698,24 +692,18 @@ fn selected_in(
     .collect())
 }
 
-/// The sync daemon's network configuration: the relays and the directory it
-/// is given, nothing by default. The daemon is the one process that publishes
-/// its address statement, since it is the endpoint others contact first.
+/// The sync daemon's network configuration: the relays it is given, none by
+/// default. Peers are found through the pile's records, mDNS and the DHT.
 fn sync_peer_config(
     bind: Option<std::net::SocketAddr>,
     provider_publication_budget: Option<u64>,
     relays: Vec<iroh_base::RelayUrl>,
-    directory: Option<url::Url>,
 ) -> PeerConfig {
     PeerConfig {
         // This is the daemon others contact first.
         daemon: None,
         provider_publication_budget,
         bind,
-        handle_directory: directory.map(|url| triblespace_net::host::HandleDirectoryConfig {
-            url,
-            publish: true,
-        }),
         relays,
     }
 }
@@ -887,10 +875,6 @@ fn run_sync(
     } else {
         let relays: Vec<String> = config.relays.iter().map(|u| u.to_string()).collect();
         eprintln!("relays: {}", relays.join(" "));
-    }
-    match &config.handle_directory {
-        Some(directory) => eprintln!("directory: {} (publishing)", directory.url),
-        None => eprintln!("directory: none"),
     }
     if health_collection.is_some() {
         eprintln!("local swarm health: every 60s; freshness is reader policy");
@@ -1597,7 +1581,6 @@ mod tests {
                 provider_publication_budget: Some(0),
                 // One loopback socket on a port the system picks.
                 bind: Some("127.0.0.1:0".parse().unwrap()),
-                handle_directory: None,
                 relays: Vec::new(),
             },
         )
@@ -1643,7 +1626,6 @@ mod tests {
                 )),
                 provider_publication_budget: Some(0),
                 bind: None,
-                handle_directory: None,
                 relays: Vec::new(),
             },
         );
@@ -1714,7 +1696,6 @@ mod tests {
             daemon: None,
             provider_publication_budget: Some(0),
             bind: Some("127.0.0.1:0".parse().unwrap()),
-            handle_directory: None,
             relays: Vec::new(),
         };
 
@@ -1845,10 +1826,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_takes_relays_and_a_directory() {
-        let super::Command::Sync {
-            relay, directory, ..
-        } = super::Command::try_parse_from([
+    fn sync_takes_relays() {
+        let super::Command::Sync { relay, .. } = super::Command::try_parse_from([
             "net",
             "sync",
             "pile",
@@ -1856,8 +1835,6 @@ mod tests {
             "https://relay-a.example.org",
             "--relay",
             "https://relay-b.example.org",
-            "--directory",
-            "https://relay-a.example.org/statements",
         ])
         .unwrap()
         else {
@@ -1868,40 +1845,17 @@ mod tests {
             relay,
             ["https://relay-a.example.org/", "https://relay-b.example.org/"]
         );
-        assert_eq!(
-            directory.map(|u| u.to_string()),
-            Some("https://relay-a.example.org/statements".to_string())
-        );
     }
 
     #[test]
-    fn sync_without_flags_has_no_relays_and_no_directory() {
-        let super::Command::Sync {
-            relay, directory, ..
-        } = super::Command::try_parse_from(["net", "sync", "pile"]).unwrap()
+    fn sync_without_flags_has_no_relays() {
+        let super::Command::Sync { relay, .. } =
+            super::Command::try_parse_from(["net", "sync", "pile"]).unwrap()
         else {
             panic!("sync");
         };
-        let config = super::sync_peer_config(None, None, relay, directory);
+        let config = super::sync_peer_config(None, None, relay);
         assert!(config.relays.is_empty(), "no relay unless one is given");
-        assert!(config.handle_directory.is_none(), "no directory unless one is given");
-    }
-
-    #[test]
-    fn sync_publishes_to_the_directory_it_is_given() {
-        let relay: iroh_base::RelayUrl = "https://relay-a.example.org".parse().unwrap();
-        let directory: url::Url = "https://relay-a.example.org/statements".parse().unwrap();
-        let config =
-            super::sync_peer_config(None, None, vec![relay.clone()], Some(directory.clone()));
-        assert_eq!(config.relays, vec![relay]);
-        assert_eq!(
-            config.handle_directory,
-            Some(triblespace_net::host::HandleDirectoryConfig {
-                url: directory,
-                publish: true,
-            }),
-            "the daemon publishes its own statement"
-        );
     }
 
     #[test]

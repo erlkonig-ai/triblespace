@@ -41,7 +41,6 @@ async fn production_sync_endpoint_binds() {
         daemon: None,
         provider_publication_budget: Some(0),
         bind: Some("127.0.0.1:0".parse::<SocketAddr>().unwrap()),
-        handle_directory: None,
         relays: Vec::new(),
     };
     let harness = triblespace_net::transport::iroh::bind(identity, &config)
