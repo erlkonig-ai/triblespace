@@ -13,13 +13,19 @@ use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use hifitime::Epoch;
-use triblespace_core::collection::CollectionHandle;
+use triblespace_core::blob::{Blob, BlobEncoding, IntoBlob, TryFromBlob};
+use triblespace_core::capability::QuorumOutcome;
+use triblespace_core::capability::capability_action;
+use triblespace_core::capability::keyed::Principal;
+use triblespace_core::collection::successor::{BindingError, decide_keyed_writer, quorum_binding};
+use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionHandle, descriptor};
+use triblespace_core::inline::encodings::hash::Handle;
+use triblespace_core::inline::{Inline, InlineEncoding};
 use triblespace_core::macros::{attributes, entity, id_hex};
 use triblespace_core::metadata;
 use triblespace_core::prelude::*;
-use triblespace_core::capability::keyed::Principal;
-use triblespace_core::inline::encodings::hash::Handle;
-use triblespace_core::signing::SigningPublicKey;
+use triblespace_core::repo::{BlobStoreGet, KeyedProofRead};
+use triblespace_core::signing::{Signer, SigningPublicKey};
 
 use crate::transport::PeerId;
 
@@ -45,6 +51,10 @@ pub mod attrs {
         /// Observer anchor; its endpoint key is a separate queryable fact.
         "7021AD1FB8034F9ADB2A817B06B65498" as node: inlineencodings::GenId;
         "B96FB346494598B4EC8ADAF66DE8BE33" as endpoint: inlineencodings::ED25519PublicKey;
+        /// Observer endpoint by the handle of its canonical signing-key blob
+        /// (ML-DSA-44 / keyed successor of `endpoint`).
+        /// Minted with `trible genid` on 2026-12-08: `50FAB97C42A634623A306AD05436066D`.
+        "50FAB97C42A634623A306AD05436066D" as endpoint_key: Handle<SigningPublicKey>;
         /// One reporter process lifetime, not a replicated mutable generation.
         "54C94AC6FE045AA34AEF42BD522DBFA6" as session: inlineencodings::GenId;
         "FC4308E9B8914E09E38455F49FA0EA69" as collection: inlineencodings::Handle<blobencodings::SimpleArchive>;
@@ -397,10 +407,102 @@ pub struct Recorder {
     episodes: BTreeMap<Subject, Episode>,
 }
 
+/// The keyed `swarm-health` collection descriptor for the node whose key is
+/// `key` (ML-DSA-44 READ and WRITE quorum bindings, threshold 1).
+pub fn keyed_collection_descriptor(key: &Blob<SigningPublicKey>) -> Result<Fragment, BindingError> {
+    let read = quorum_binding(entity! { capability_action: ACTION_READ }, [key.clone()], 1)?;
+    let write = quorum_binding(entity! { capability_action: ACTION_WRITE }, [key.clone()], 1)?;
+    Ok(descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+        COLLECTION_NAME,
+        read + write,
+    ))
+}
+
+/// The derived handle of the node's keyed `swarm-health` collection.
+pub fn keyed_collection_handle(
+    key: &Blob<SigningPublicKey>,
+) -> Result<CollectionHandle, BindingError> {
+    let descriptor = keyed_collection_descriptor(key)?;
+    Ok(IntoBlob::<blobencodings::SimpleArchive>::to_blob(descriptor.facts().clone()).get_handle())
+}
+
+/// Whether `signer` is admitted to author keyed COMMITs on `collection` in
+/// `snapshot` (via [`decide_keyed_writer`], refusing OPEN bindings).
+pub fn keyed_writer_is_admitted<S: BlobStoreGet + KeyedProofRead>(
+    snapshot: &S,
+    collection: CollectionHandle,
+    signer: &Signer,
+) -> anyhow::Result<bool> {
+    struct WithKey<'a, R> {
+        reader: &'a R,
+        key: Blob<SigningPublicKey>,
+    }
+    #[derive(Debug)]
+    enum WithKeyError<Read, Decode> {
+        Read(Read),
+        Decode(Decode),
+    }
+    impl<Read: std::fmt::Display, Decode: std::fmt::Display> std::fmt::Display
+        for WithKeyError<Read, Decode>
+    {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Read(e) => e.fmt(f),
+                Self::Decode(e) => write!(f, "signer key blob: {e}"),
+            }
+        }
+    }
+    impl<Read: std::error::Error, Decode: std::error::Error> std::error::Error
+        for WithKeyError<Read, Decode>
+    {
+    }
+    impl<R: BlobStoreGet> BlobStoreGet for WithKey<'_, R> {
+        type GetError<E: std::error::Error + Send + Sync + 'static> =
+            WithKeyError<R::GetError<E>, E>;
+
+        fn get<T, Enc>(
+            &self,
+            handle: Inline<Handle<Enc>>,
+        ) -> Result<T, Self::GetError<<T as TryFromBlob<Enc>>::Error>>
+        where
+            Enc: BlobEncoding + 'static,
+            T: TryFromBlob<Enc>,
+            Handle<Enc>: InlineEncoding,
+        {
+            if self.key.get_handle().raw == handle.raw {
+                return T::try_from_blob(Blob::<Enc>::new(self.key.bytes.clone()))
+                    .map_err(WithKeyError::Decode);
+            }
+            self.reader.get(handle).map_err(WithKeyError::Read)
+        }
+    }
+
+    let proofs = snapshot
+        .keyed_proofs(collection.into())
+        .map_err(|e| anyhow::anyhow!("read keyed proofs for health collection: {e}"))?;
+    let key = signer.public_key();
+    let principal = key.get_handle();
+    let reader = WithKey {
+        reader: snapshot,
+        key,
+    };
+    Ok(decide_keyed_writer(&reader, collection, principal, &proofs) == QuorumOutcome::Met)
+}
+
 impl Recorder {
     pub fn new(endpoint: VerifyingKey) -> Self {
         Self {
             node: entity! { attrs::endpoint: endpoint },
+            session: genid().forget(),
+            episodes: BTreeMap::new(),
+        }
+    }
+
+    /// A recorder whose observer node is identified by its keyed signing-key
+    /// handle ([`attrs::endpoint_key`]).
+    pub fn new_keyed(endpoint: Principal) -> Self {
+        Self {
+            node: entity! { attrs::endpoint_key: endpoint },
             session: genid().forget(),
             episodes: BTreeMap::new(),
         }

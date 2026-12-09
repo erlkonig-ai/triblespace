@@ -156,13 +156,12 @@ fn a_typed_key_of_another_scheme_is_no_endpoint() {
 }
 
 #[test]
-fn sync_refuses_a_typed_key_it_cannot_configure_under() {
+fn sync_refuses_a_typed_key_of_an_unsupported_scheme() {
     let directory = tempfile::tempdir().unwrap();
     let pile = directory.path().join("scratch.pile");
     std::fs::File::create(&pile).unwrap();
-    let path = directory.path().join("scratch.key");
-    let created = signing_key_file::init_typed(&path, SCHEME_ML_DSA_44).unwrap();
-    let handle = hex::encode(signing_key_file::signer_handle(&created));
+    let path = directory.path().join("typed-ed25519.key");
+    signing_key_file::init_typed(&path, SCHEME_ED25519).unwrap();
     let pile_before = std::fs::read(&pile).unwrap();
 
     let output = trible(
@@ -176,11 +175,7 @@ fn sync_refuses_a_typed_key_it_cannot_configure_under() {
     );
     let stderr = text(&output.stderr);
     assert!(stderr.contains(&path.display().to_string()), "{stderr}");
-    assert!(stderr.contains("typed ML-DSA-44"), "{stderr}");
-    assert!(
-        stderr.contains(&handle),
-        "the refusal names the endpoint; {stderr}"
-    );
+    assert!(stderr.contains("ML-DSA-44"), "{stderr}");
     assert!(!stderr.contains("node: "), "no endpoint started; {stderr}");
     assert_eq!(
         std::fs::read(&pile).unwrap(),

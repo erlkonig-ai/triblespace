@@ -19,9 +19,9 @@
 //! because an ML-DSA-44 endpoint has no Ed25519 public key to name it by.
 //!
 //! Writes are keyed COMMITs signed by a typed [`Signer`] through
-//! [`PileFile::commit_keyed`](crate::repo::pile::PileFile::commit_keyed). A
-//! keyed claim is admitted only by a reader that decides it, which a [`Pile`]
-//! does as it settles its coverage, so the writers take a `Pile`.
+//! [`KeyedCommitStoreExt::commit_keyed_fragment`], so any store implementing
+//! `BlobStorePut + KeyedCommitStore` (including [`Pile`](crate::repo::pile::Pile)
+//! and `Covered<Repairing<PileFile>>`) can write them.
 //!
 //! [`read_capability`]: crate::collection::read_capability
 //! [`write_capability`]: crate::collection::write_capability
@@ -40,6 +40,7 @@ use crate::collection::simplearchive_union::FactViewError;
 use crate::collection::successor::{quorum_binding, BindingError};
 use crate::collection::{
     descriptor, Collection, CollectionHandle, CollectionReadError, CollectionSnapshotExt,
+    KeyedCommitStoreExt, KeyedCommitWriteError,
 };
 use crate::id::{genid, Id};
 use crate::inline::encodings::hash::Handle;
@@ -48,8 +49,9 @@ use crate::metadata;
 use crate::prelude::{and, find, pattern};
 use crate::query::register::{maximal, ObservationOrder};
 use crate::query::TriblePattern;
-use crate::repo::pile::{Pile, ReadError, SuccessorWriteError};
-use crate::repo::{BlobStoreGet, BlobStoreList, SnapshotSource, StoreRead};
+use crate::repo::{
+    BlobStoreGet, BlobStoreList, BlobStorePut, KeyedCommitStore, SnapshotSource, StoreRead,
+};
 use crate::signing::{Signer, SigningPublicKey};
 use crate::trible::{Fragment, TribleSet};
 
@@ -157,14 +159,26 @@ where
 /// a reader sees it is decided by admission when that reader settles its
 /// coverage, and the append becomes durable at the pile's ordinary close or
 /// flush.
-pub fn write_keyed_sync_selection(
-    pile: &mut Pile,
+pub fn write_keyed_sync_selection<S>(
+    store: &mut S,
     config: Collection<SimpleArchive>,
     signer: &Signer,
     collection: CollectionHandle,
     selected: bool,
-) -> Result<(), KeyedSelectionWriteError> {
-    let facts = read_config(pile, config)?;
+) -> Result<
+    (),
+    KeyedSelectionWriteError<
+        <S as SnapshotSource>::SnapshotError,
+        <<S as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>,
+        <S as BlobStorePut>::PutError,
+        <S as KeyedCommitStore>::KeyedCommitInsertError,
+    >,
+>
+where
+    S: SnapshotSource + BlobStorePut + KeyedCommitStore,
+    <S as SnapshotSource>::Snapshot: StoreRead,
+{
+    let facts = read_config(store, config)?;
     let order = ObservationOrder::new(&facts, metadata::supersedes.id());
     let heads: BTreeSet<Id> = find!(
         state: Id,
@@ -180,7 +194,8 @@ pub fn write_keyed_sync_selection(
         sync_selected: selected,
         metadata::supersedes*: heads,
     };
-    pile.commit_keyed(config, signer, state)
+    store
+        .commit_keyed_fragment(config, signer, state)
         .map(|_| ())
         .map_err(KeyedSelectionWriteError::Commit)
 }
@@ -192,18 +207,30 @@ pub fn write_keyed_sync_selection(
 /// endpoint's key handle and the state committed as a keyed COMMIT signed by
 /// `signer`.
 ///
-/// `Ok` acknowledges that the signed claim was appended to the pile. Whether
+/// `Ok` acknowledges that the signed claim was appended to the store. Whether
 /// a reader sees it is decided by admission when that reader settles its
-/// coverage, and the append becomes durable at the pile's ordinary close or
+/// coverage, and the append becomes durable at the store's ordinary close or
 /// flush.
-pub fn write_keyed_sync_addresses(
-    pile: &mut Pile,
+pub fn write_keyed_sync_addresses<S>(
+    store: &mut S,
     config: Collection<SimpleArchive>,
     signer: &Signer,
     endpoint: Principal,
     addresses: impl IntoIterator<Item = SocketAddr>,
-) -> Result<(), KeyedSelectionWriteError> {
-    let facts = read_config(pile, config)?;
+) -> Result<
+    (),
+    KeyedSelectionWriteError<
+        <S as SnapshotSource>::SnapshotError,
+        <<S as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>,
+        <S as BlobStorePut>::PutError,
+        <S as KeyedCommitStore>::KeyedCommitInsertError,
+    >,
+>
+where
+    S: SnapshotSource + BlobStorePut + KeyedCommitStore,
+    <S as SnapshotSource>::Snapshot: StoreRead,
+{
+    let facts = read_config(store, config)?;
     let order = ObservationOrder::new(&facts, metadata::supersedes.id());
     let heads: BTreeSet<Id> = find!(
         state: Id,
@@ -219,19 +246,30 @@ pub fn write_keyed_sync_addresses(
         sync_address*: addresses,
         metadata::supersedes*: heads,
     };
-    pile.commit_keyed(config, signer, state)
+    store
+        .commit_keyed_fragment(config, signer, state)
         .map(|_| ())
         .map_err(KeyedSelectionWriteError::Commit)
 }
 
-/// The admitted facts of `config` in one fresh snapshot of `pile`.
-fn read_config(
-    pile: &mut Pile,
+/// The admitted facts of `config` in one fresh snapshot of `store`.
+fn read_config<S>(
+    store: &mut S,
     config: Collection<SimpleArchive>,
-) -> Result<TribleSet, KeyedSelectionWriteError> {
-    let snapshot = pile
-        .snapshot()
-        .map_err(KeyedSelectionWriteError::Snapshot)?;
+) -> Result<
+    TribleSet,
+    KeyedSelectionWriteError<
+        <S as SnapshotSource>::SnapshotError,
+        <<S as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>,
+        <S as BlobStorePut>::PutError,
+        <S as KeyedCommitStore>::KeyedCommitInsertError,
+    >,
+>
+where
+    S: SnapshotSource + BlobStorePut + KeyedCommitStore,
+    <S as SnapshotSource>::Snapshot: StoreRead,
+{
+    let snapshot = store.snapshot().map_err(KeyedSelectionWriteError::Snapshot)?;
     snapshot
         .collection(config)
         .map_err(|error| KeyedSelectionWriteError::Read(CollectionReadError::Realization(error)))?
@@ -239,24 +277,29 @@ fn read_config(
         .map_err(|error| KeyedSelectionWriteError::Read(CollectionReadError::View(error)))
 }
 
-type PileGetError = <<Pile as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>;
-
 /// Failure to write one register state of the keyed configuration.
 #[derive(Debug)]
-pub enum KeyedSelectionWriteError {
-    /// The pile could not freeze the observation the heads are read from.
-    Snapshot(ReadError),
+pub enum KeyedSelectionWriteError<SnapErr, GetErr, PutErr, InsertErr> {
+    /// The store could not freeze the observation the heads are read from.
+    Snapshot(SnapErr),
     /// The configuration collection could not be read.
-    Read(CollectionReadError<PileGetError, FactViewError>),
-    /// The keyed COMMIT could not be signed or appended.
-    Commit(SuccessorWriteError),
+    Read(CollectionReadError<GetErr, FactViewError>),
+    /// The keyed COMMIT could not be signed or inserted.
+    Commit(KeyedCommitWriteError<PutErr, InsertErr>),
 }
 
-impl fmt::Display for KeyedSelectionWriteError {
+impl<SnapErr, GetErr, PutErr, InsertErr> fmt::Display
+    for KeyedSelectionWriteError<SnapErr, GetErr, PutErr, InsertErr>
+where
+    SnapErr: fmt::Display,
+    GetErr: fmt::Display,
+    PutErr: fmt::Display,
+    InsertErr: fmt::Display,
+{
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Snapshot(source) => {
-                write!(formatter, "failed to freeze pile snapshot: {source}")
+                write!(formatter, "failed to freeze store snapshot: {source}")
             }
             Self::Read(source) => {
                 write!(
@@ -274,7 +317,14 @@ impl fmt::Display for KeyedSelectionWriteError {
     }
 }
 
-impl Error for KeyedSelectionWriteError {
+impl<SnapErr, GetErr, PutErr, InsertErr> Error
+    for KeyedSelectionWriteError<SnapErr, GetErr, PutErr, InsertErr>
+where
+    SnapErr: Error + 'static,
+    GetErr: Error + 'static,
+    PutErr: Error + 'static,
+    InsertErr: Error + 'static,
+{
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Snapshot(source) => Some(source),

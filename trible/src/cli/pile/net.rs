@@ -5,6 +5,7 @@ mod telemetry;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, ValueEnum};
@@ -12,20 +13,51 @@ use ed25519_dalek::SigningKey;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::collection::covered::Covered;
 use triblespace_core::collection::selection::{
-    config_facts, sync_collection, sync_selection, Selection,
+    keyed_config_descriptor, sync_collection, sync_selection, write_keyed_sync_addresses,
+    write_keyed_sync_selection, Selection,
 };
 use triblespace_core::collection::CollectionHandle;
 use triblespace_core::collection::{
     AdmissionPolicy, Collection, CollectionPolicy, CollectionStore, CollectionStoreExt,
+    KeyedCommitStoreExt,
 };
 use triblespace_core::repo::pile::{Pile, PileFile};
 use triblespace_core::repo::SnapshotSource;
-use triblespace_core::signing::SCHEME_ML_DSA_44;
+use triblespace_core::signing::{Signer, SCHEME_ML_DSA_44};
 use triblespace_core::signing_key_file::{self, LoadedKey};
 use triblespace_net::health_record::{self, Recorder, DEFAULT_MAX_AGE, REPORT_EVERY};
+use triblespace_net::host::SyncAuthority;
 use triblespace_net::patch_repair::PatchSummary;
 use triblespace_net::peer::{Peer, PeerConfig, Repairing};
 use triblespace_net::reconcile::ReplicationMode;
+
+/// Shared node signer for sync configuration, addresses, health, and telemetry.
+pub(super) enum NodeSigner {
+    Legacy(SigningKey),
+    Keyed(Arc<Signer>),
+}
+
+impl NodeSigner {
+    fn from_loaded(path: &Path, key: LoadedKey) -> Result<(Self, SyncAuthority)> {
+        match key {
+            LoadedKey::Legacy(key) => {
+                let authority = SyncAuthority::legacy(key.verifying_key());
+                Ok((Self::Legacy(key), authority))
+            }
+            LoadedKey::Typed(signer) if signer.scheme() == SCHEME_ML_DSA_44 => {
+                let authority = SyncAuthority::keyed(&signer.public_key())
+                    .map_err(|error| anyhow!("signing-key file {}: {error}", path.display()))?;
+                Ok((Self::Keyed(Arc::new(signer)), authority))
+            }
+            LoadedKey::Typed(signer) => Err(anyhow!(
+                "signing-key file {}: scheme {} is not ML-DSA-44; sync requires an ML-DSA-44 \
+                 typed key or an untyped legacy Ed25519 key",
+                path.display(),
+                hex::encode_upper(signer.scheme().raw()),
+            )),
+        }
+    }
+}
 
 /// Open the pile, as `host` when the command publishes or reads MERGEs or ATTACHes
 /// and with no host otherwise (the rule is on
@@ -65,11 +97,6 @@ fn parse_collection(value: &str) -> Result<CollectionHandle> {
     };
     let handle = crate::cli::util::parse_blob_handle(value)?;
     Ok(CollectionHandle::new(handle.raw))
-}
-
-fn load_existing_key(path: Option<PathBuf>, pile_path: &PathBuf) -> Result<SigningKey> {
-    let path = triblespace_core::signing_key_file::resolve_path(path.as_deref(), pile_path);
-    triblespace_core::signing_key_file::load_existing(&path).map_err(Into::into)
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -397,24 +424,49 @@ fn run_select(
         .iter()
         .map(|value| parse_collection(value))
         .collect::<Result<Vec<_>>>()?;
-    let signer = load_existing_key(key_path, &pile_path)?;
-    let authority = signer.verifying_key();
-    // The daemon reads the configuration as this key, so write it as this key.
-    let mut pile = open_pile(&pile_path, Some(authority))?;
+    let resolved_key = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
+    let (signer, _) = NodeSigner::from_loaded(
+        &resolved_key,
+        load_node_key(&resolved_key, MissingKey::SuggestInit)?,
+    )?;
+    let host = match &signer {
+        NodeSigner::Legacy(key) => Some(key.verifying_key()),
+        NodeSigner::Keyed(_) => None,
+    };
+    let mut pile = open_pile(&pile_path, host)?;
     let result = (|| -> Result<()> {
-        // Registering is idempotent: the handle is a function of the name
-        // and the key, the same one `selection::config_handle` derives.
-        let config = pile.collection(CONFIG_COLLECTION_NAME, private_policy(authority))?;
         let verb = if selected { "selected" } else { "unselected" };
-        for collection in collections {
-            write_sync_selection(&mut pile, config, &signer, collection, selected)?;
-            let snapshot = pile.snapshot()?;
-            match resident_collection_name(&snapshot, collection) {
-                Some(name) => println!("{verb} {} ({name})", hex::encode(collection.raw)),
-                None => println!(
-                    "{verb} {} (no descriptor resident here yet; the selection stands and applies once it arrives)",
-                    hex::encode(collection.raw)
-                ),
+        match &signer {
+            NodeSigner::Legacy(key) => {
+                let authority = key.verifying_key();
+                let config = pile.collection(CONFIG_COLLECTION_NAME, private_policy(authority))?;
+                for collection in collections {
+                    write_sync_selection(&mut pile, config, key, collection, selected)?;
+                    let snapshot = pile.snapshot()?;
+                    match resident_collection_name(&snapshot, collection) {
+                        Some(name) => println!("{verb} {} ({name})", hex::encode(collection.raw)),
+                        None => println!(
+                            "{verb} {} (no descriptor resident here yet; the selection stands and applies once it arrives)",
+                            hex::encode(collection.raw)
+                        ),
+                    }
+                }
+            }
+            NodeSigner::Keyed(signer) => {
+                let config = pile.register_collection::<SimpleArchive>(
+                    keyed_config_descriptor(&signer.public_key())?,
+                )?;
+                for collection in collections {
+                    write_keyed_sync_selection(&mut pile, config, signer, collection, selected)?;
+                    let snapshot = pile.snapshot()?;
+                    match resident_collection_name(&snapshot, collection) {
+                        Some(name) => println!("{verb} {} ({name})", hex::encode(collection.raw)),
+                        None => println!(
+                            "{verb} {} (no descriptor resident here yet; the selection stands and applies once it arrives)",
+                            hex::encode(collection.raw)
+                        ),
+                    }
+                }
             }
         }
         Ok(())
@@ -425,18 +477,22 @@ fn run_select(
 
 /// Print the register value of every collection the configuration names.
 fn run_selection(pile_path: PathBuf, key_path: Option<PathBuf>) -> Result<()> {
-    use triblespace_core::collection::selection::{
-        config_facts, sync_collection, sync_selection, Selection,
-    };
     use triblespace_core::id::Id;
     use triblespace_core::macros::{find, pattern};
 
-    let signer = load_existing_key(key_path, &pile_path)?;
-    let authority = signer.verifying_key();
-    let mut pile = open_pile(&pile_path, Some(authority))?;
+    let resolved_key = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
+    let (signer, authority) = NodeSigner::from_loaded(
+        &resolved_key,
+        load_node_key(&resolved_key, MissingKey::SuggestInit)?,
+    )?;
+    let host = match &signer {
+        NodeSigner::Legacy(key) => Some(key.verifying_key()),
+        NodeSigner::Keyed(_) => None,
+    };
+    let mut pile = open_pile(&pile_path, host)?;
     let result = (|| -> Result<()> {
         let snapshot = pile.snapshot()?;
-        let facts = config_facts(&snapshot, authority)?;
+        let facts = authority.config_facts(&snapshot)?;
         let mut collections: Vec<CollectionHandle> = find!(
             (state: Id, collection: CollectionHandle),
             pattern!(&facts, [{ ?state @ sync_collection: ?collection }])
@@ -582,28 +638,38 @@ fn local_addresses(bound: &[std::net::SocketAddr]) -> BTreeSet<std::net::SocketA
         .collect()
 }
 
-/// Record in the configuration of the pile `key` signs for that its sync
-/// daemon, which runs as `key`, listens on `addresses`, unless it already
-/// says exactly that. Returns whether it wrote. A process that opens the
-/// pile with the key reads them to reach the daemon first
-/// (`PeerConfig::daemon`).
+/// Record in the configuration of the pile `signer` signs for that its sync
+/// daemon listens on `addresses`, unless it already says exactly that.
+/// Returns whether it wrote. A process that opens the pile with the key reads
+/// them to reach the daemon first (`PeerConfig::daemon`).
 fn record_addresses(
     pile: &mut Custody,
-    key: &SigningKey,
+    signer: &NodeSigner,
+    authority: SyncAuthority,
     addresses: &BTreeSet<std::net::SocketAddr>,
 ) -> Result<bool> {
     use triblespace_core::collection::private_policy;
-    use triblespace_core::collection::selection::{
-        sync_addresses, write_sync_addresses, CONFIG_COLLECTION_NAME,
-    };
+    use triblespace_core::collection::selection::{write_sync_addresses, CONFIG_COLLECTION_NAME};
 
-    let endpoint = key.verifying_key();
-    let facts = config_facts(&pile.snapshot()?, endpoint)?;
-    if sync_addresses(&facts, endpoint) == *addresses {
+    let facts = authority.config_facts(&pile.snapshot()?)?;
+    if authority.sync_addresses(&facts) == *addresses {
         return Ok(false);
     }
-    let config = pile.collection(CONFIG_COLLECTION_NAME, private_policy(endpoint))?;
-    write_sync_addresses(pile, config, key, endpoint, addresses.iter().copied())?;
+    match signer {
+        NodeSigner::Legacy(key) => {
+            let endpoint = key.verifying_key();
+            let config = pile.collection(CONFIG_COLLECTION_NAME, private_policy(endpoint))?;
+            write_sync_addresses(pile, config, key, endpoint, addresses.iter().copied())?;
+        }
+        NodeSigner::Keyed(signer) => {
+            let key_blob = signer.public_key();
+            let endpoint = key_blob.get_handle();
+            let config = pile.register_collection::<SimpleArchive>(
+                keyed_config_descriptor(&key_blob)?,
+            )?;
+            write_keyed_sync_addresses(pile, config, signer, endpoint, addresses.iter().copied())?;
+        }
+    }
     Ok(true)
 }
 
@@ -611,7 +677,7 @@ fn record_addresses(
 /// selects for sync.
 fn selected_collections(
     pile: &mut Custody,
-    authority: ed25519_dalek::VerifyingKey,
+    authority: SyncAuthority,
 ) -> Result<BTreeSet<CollectionHandle>> {
     selected_in(&pile.snapshot()?, authority)
 }
@@ -619,11 +685,11 @@ fn selected_collections(
 /// [`selected_collections`] as of one snapshot.
 fn selected_in(
     snapshot: &CustodySnapshot,
-    authority: ed25519_dalek::VerifyingKey,
+    authority: SyncAuthority,
 ) -> Result<BTreeSet<CollectionHandle>> {
     use triblespace_core::macros::{find, pattern};
 
-    let facts = config_facts(snapshot, authority)?;
+    let facts = authority.config_facts(snapshot)?;
     Ok(find!(
         collection: CollectionHandle,
         pattern!(&facts, [{ _?state @ sync_collection: ?collection }])
@@ -667,23 +733,16 @@ fn run_sync(
 ) -> Result<()> {
     let provider_publication_budget = config.provider_publication_budget;
     let key_path = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
-    let key = match load_node_key(&key_path, MissingKey::ReportOnly)? {
-        LoadedKey::Legacy(key) => key,
-        typed @ LoadedKey::Typed(_) => {
-            let description = describe_node_key(&key_path, &typed);
-            let endpoint = node_endpoint(&key_path, typed)
-                .map(|identity| format!("endpoint {}", identity.endpoint_id()))
-                .unwrap_or_else(|error| error.to_string());
-            return Err(anyhow!(
-                "the node key is a {description}, {endpoint}. `net sync` cannot run on it on \
-                 this line: the authority sync reads its configuration and selection under, \
-                 records its addresses under, and signs health and telemetry with is still an \
-                 Ed25519 key in triblespace-net. The keyed configuration exists in core but \
-                 sync does not use it yet. Nothing is wrong with the key file."
-            ));
+    let loaded = load_node_key(&key_path, MissingKey::ReportOnly)?;
+    let (signer, authority) = NodeSigner::from_loaded(&key_path, loaded)?;
+    let endpoint = match &signer {
+        NodeSigner::Legacy(key) => node_endpoint(&key_path, LoadedKey::Legacy(key.clone()))?,
+        NodeSigner::Keyed(key) => {
+            let expected = signing_key_file::signer_handle(key);
+            let pair = signing_key_file::load_typed_expecting(&key_path, &expected)?;
+            node_endpoint(&key_path, LoadedKey::Typed(pair))?
         }
     };
-    let endpoint = node_endpoint(&key_path, LoadedKey::Legacy(key.clone()))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -708,7 +767,6 @@ fn run_sync(
         (pile, None)
     } else {
         let mut pile = open_custody(&pile_path)?;
-        let authority = key.verifying_key();
         let climbed = runtime.block_on(async {
             tokio::select! {
                 biased;
@@ -754,15 +812,15 @@ fn run_sync(
             }
         }
     };
-    let mut selected = selected_collections(&mut pile, key.verifying_key())?;
-    let mut telemetry = telemetry::open(&mut pile, &key, telemetry_options)?;
-    let mut recorder = Recorder::new(key.verifying_key());
+    let mut selected = selected_collections(&mut pile, authority)?;
+    let mut telemetry = telemetry::open(&mut pile, &signer, telemetry_options)?;
+    let mut recorder = match &signer {
+        NodeSigner::Legacy(key) => Recorder::new(key.verifying_key()),
+        NodeSigner::Keyed(key) => Recorder::new_keyed(key.public_key().get_handle()),
+    };
     let health_collection = if health || health_collection_value.is_some() {
-        let collection = open_health_collection(
-            &mut pile,
-            key.verifying_key(),
-            health_collection_value.as_deref(),
-        )?;
+        let collection =
+            open_health_collection(&mut pile, &signer, health_collection_value.as_deref())?;
         // Local appends are deliberately permissive. This producer must not
         // silently publish reports that its selected destination cannot read.
         let admission = (|| -> Result<()> {
@@ -773,7 +831,15 @@ fn run_sync(
             if descriptor::source(&facts)?.is_some() {
                 return Err(anyhow!("health destination must be a source collection"));
             }
-            if !collection.writer_is_admitted(&snapshot, key.verifying_key())? {
+            let admitted = match &signer {
+                NodeSigner::Legacy(key) => {
+                    collection.writer_is_admitted(&snapshot, key.verifying_key())?
+                }
+                NodeSigner::Keyed(key) => {
+                    health_record::keyed_writer_is_admitted(&snapshot, collection.handle(), key)?
+                }
+            };
+            if !admitted {
                 return Err(anyhow!(
                     "node key is not admitted by the health destination"
                 ));
@@ -797,12 +863,19 @@ fn run_sync(
             }],
         )?;
         fragment += health_record::vocabulary();
-        pile.commit(collection, &key, fragment)?;
+        match &signer {
+            NodeSigner::Legacy(key) => {
+                pile.commit(collection, key, fragment)?;
+            }
+            NodeSigner::Keyed(key) => {
+                pile.commit_keyed_fragment(collection, key, fragment)?;
+            }
+        }
         Some(collection)
     } else {
         None
     };
-    let mut peer = Peer::new(pile, endpoint, key.verifying_key(), config.clone())?;
+    let mut peer = Peer::new(pile, endpoint, authority, config.clone())?;
     peer.activate_collections(selected.iter().copied());
 
     eprintln!("node: {}", peer.id());
@@ -891,7 +964,14 @@ fn run_sync(
                         triblespace_core::clock::epoch_now(),
                         health_record::measurements(&health, triblespace_core::clock::mono_now()),
                     )?;
-                    peer.store().commit(collection, &key, fragment)?;
+                    match &signer {
+                        NodeSigner::Legacy(key) => {
+                            peer.store().commit(collection, key, fragment)?;
+                        }
+                        NodeSigner::Keyed(key) => {
+                            peer.store().commit_keyed_fragment(collection, key, fragment)?;
+                        }
+                    }
                     next_health = std::time::Instant::now() + REPORT_EVERY;
                 }
             }
@@ -904,13 +984,13 @@ fn run_sync(
                     if recorded.is_some() {
                         eprintln!("{}", bound_line(&peer.bound_sockets()));
                     }
-                    record_addresses(&mut *peer.store(), &key, &listening)?;
+                    record_addresses(&mut *peer.store(), &signer, authority, &listening)?;
                     recorded = Some(listening);
                 }
                 // A selection written while the daemon runs takes effect
                 // here. An unselected collection stays active and is no
                 // longer peered.
-                let now_selected = selected_collections(&mut *peer.store(), key.verifying_key())?;
+                let now_selected = selected_collections(&mut *peer.store(), authority)?;
                 if now_selected != selected {
                     selected = now_selected;
                     peer.activate_collections(selected.iter().copied());
@@ -1095,11 +1175,11 @@ fn completed_rounds<T: Copy + Ord>(
 }
 
 /// The health collection reports go into: an explicit existing generation by
-/// handle, or the reporting key's own `swarm-health` generation (a direct
-/// policy on both sides, so the generation is a function of the key).
+/// handle, or the reporting key's own `swarm-health` generation (direct policy
+/// for legacy Ed25519; ML-DSA-44 quorum descriptor for typed keys).
 fn open_health_collection<S>(
     pile: &mut S,
-    authority: ed25519_dalek::VerifyingKey,
+    signer: &NodeSigner,
     value: Option<&str>,
 ) -> Result<Collection<SimpleArchive>>
 where
@@ -1113,13 +1193,77 @@ where
             Collection::<SimpleArchive>::open(&snapshot, handle)
                 .map_err(|error| anyhow!("open health collection {value}: {error}"))
         }
-        None => Ok(pile.collection(
-            health_record::COLLECTION_NAME,
-            CollectionPolicy::new(
-                AdmissionPolicy::direct(authority),
-                AdmissionPolicy::direct(authority),
-            ),
-        )?),
+        None => match signer {
+            NodeSigner::Legacy(key) => {
+                let authority = key.verifying_key();
+                Ok(pile.collection(
+                    health_record::COLLECTION_NAME,
+                    CollectionPolicy::new(
+                        AdmissionPolicy::direct(authority),
+                        AdmissionPolicy::direct(authority),
+                    ),
+                )?)
+            }
+            NodeSigner::Keyed(key) => Ok(pile.register_collection::<SimpleArchive>(
+                health_record::keyed_collection_descriptor(&key.public_key())?,
+            )?),
+        },
+    }
+}
+
+fn print_health_report_conditions<P>(
+    facts: &P,
+    report: triblespace_core::id::Id,
+    node: triblespace_core::id::Id,
+    session: triblespace_core::id::Id,
+) where
+    P: triblespace_core::query::TriblePattern + Sync,
+{
+    use health_record::attrs;
+    use triblespace_core::id::Id;
+    use triblespace_core::macros::{find, pattern};
+    use triblespace_core::metadata;
+
+    for (condition, component, state) in find!(
+        (condition: Id, component: Id, state: Id),
+        pattern!(facts, [
+            { report @ attrs::condition: ?condition },
+            { ?condition @ metadata::tag: &health_record::KIND_CONDITION,
+              metadata::tag: ?component, attrs::node: &node,
+              attrs::session: &session, attrs::state: ?state },
+        ])
+    ) {
+        let label = match component {
+            health_record::HOST => "host",
+            health_record::STORE => "store",
+            health_record::COLLECTION => "collection",
+            health_record::DHT => "DHT publication",
+            _ => continue,
+        };
+        let state = match state {
+            health_record::CURRENT => "current",
+            health_record::PROGRESSING => "catching up",
+            health_record::UNKNOWN => "unknown",
+            health_record::STALLED => "stalled",
+            _ => continue,
+        };
+        let collection = find!(
+            c: CollectionHandle,
+            pattern!(facts, [{ condition @ attrs::collection: ?c }])
+        )
+        .next();
+        let remote = find!(
+            peer: triblespace_core::capability::keyed::Principal,
+            pattern!(facts, [{ condition @ attrs::peer: ?peer }])
+        )
+        .next();
+        let collection = collection
+            .map(|c| format!(" {}", &hex::encode(c.raw)[..12]))
+            .unwrap_or_default();
+        let remote = remote
+            .map(|peer| format!(" ↔ {}", &hex::encode(peer.raw)[..12]))
+            .unwrap_or_default();
+        println!("  {label}{collection}{remote}: {state}");
     }
 }
 
@@ -1130,6 +1274,7 @@ fn run_health(
     max_age: u64,
 ) -> Result<()> {
     use health_record::{attrs, KIND_REPORT};
+    use std::collections::BTreeMap;
     use triblespace_core::blob::encodings::succinctarchive::{OrderedUniverse, UnionArchive};
     use triblespace_core::collection::lww_register::{register_coordinates, LwwIndex};
     use triblespace_core::collection::succinctarchive_union::simple_to_succinct;
@@ -1137,114 +1282,208 @@ fn run_health(
     use triblespace_core::metadata;
     use triblespace_core::prelude::*;
 
-    let signer = load_existing_key(key_path, &pile_path)?;
-    let authority = signer.verifying_key();
-    // This command maintains the health views and reads through their
-    // merges and attachments: the MERGEs and ATTACHes their upkeep publishes are
-    // signed with `signer`, and only a store opened as that key believes them.
-    let mut pile = open_pile(&pile_path, Some(authority))?;
-    let result = (|| -> Result<()> {
-        let source = open_health_collection(&mut pile, authority, collection_value.as_deref())?;
-        // Attached indexes name the source and their mapping and nothing
-        // else, so every reader of the same source attaches the same ones.
-        let facts = pile.attach(source, simple_to_succinct())?;
-        let latest = pile.attach(
-            source,
-            register_coordinates(attrs::node.id(), metadata::created_at.id()),
-        )?;
-        // Pile is local-only: missing report bytes cannot start acquisition.
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        runtime.block_on(async {
-            drop(pile.maintain_attached(facts, &signer).await?);
-            drop(pile.maintain_attached(latest, &signer).await?);
-            Ok::<_, anyhow::Error>(())
-        })?;
-        let now = triblespace_core::clock::epoch_now()
-            .to_tai_duration()
-            .total_nanoseconds();
-        let snapshot = pile.snapshot()?;
-        let facts = snapshot
-            .attached(facts)?
-            .view::<UnionArchive<OrderedUniverse>>()?;
-        let latest = snapshot.attached(latest)?.view::<LwwIndex>()?.query()?;
-        let mut count = 0;
-        for (report, node, session, endpoint, created) in find!(
-            (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
-             created: (i128, i128)),
-            and!(
-                pattern!(&facts, [
-                    { ?report @ metadata::tag: &KIND_REPORT, attrs::node: ?node,
-                      attrs::session: ?session,
-                      metadata::created_at: ?created },
-                    { ?node @ attrs::endpoint: ?endpoint },
-                ]),
-                latest.has(report),
-            )
-        ) {
-            count += 1;
-            let age = now.saturating_sub(created.1).max(0) / 1_000_000_000;
-            let stale_at = created
-                .1
-                .saturating_add(i128::from(max_age) * 1_000_000_000);
-            let fresh = created.1 <= now && now < stale_at;
-            println!(
-                "node {}: {} (report {age}s ago)",
-                hex::encode(endpoint.as_bytes()),
-                if now < created.1 {
-                    "UNKNOWN — report is in the future"
-                } else if fresh {
-                    "fresh observation"
-                } else {
-                    "STALE — current health unknown"
+    let resolved_key = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
+    let (node_signer, _) = NodeSigner::from_loaded(
+        &resolved_key,
+        load_node_key(&resolved_key, MissingKey::SuggestInit)?,
+    )?;
+    match node_signer {
+        NodeSigner::Legacy(signer) => {
+            let authority = signer.verifying_key();
+            // This command maintains the health views and reads through their
+            // merges and attachments: the MERGEs and ATTACHes their upkeep publishes are
+            // signed with `signer`, and only a store opened as that key believes them.
+            let mut pile = open_pile(&pile_path, Some(authority))?;
+            let result = (|| -> Result<()> {
+                let source = open_health_collection(
+                    &mut pile,
+                    &NodeSigner::Legacy(signer.clone()),
+                    collection_value.as_deref(),
+                )?;
+                // Attached indexes name the source and their mapping and nothing
+                // else, so every reader of the same source attaches the same ones.
+                let facts = pile.attach(source, simple_to_succinct())?;
+                let latest = pile.attach(
+                    source,
+                    register_coordinates(attrs::node.id(), metadata::created_at.id()),
+                )?;
+                // Pile is local-only: missing report bytes cannot start acquisition.
+                let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+                runtime.block_on(async {
+                    drop(pile.maintain_attached(facts, &signer).await?);
+                    drop(pile.maintain_attached(latest, &signer).await?);
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                let now = triblespace_core::clock::epoch_now()
+                    .to_tai_duration()
+                    .total_nanoseconds();
+                let snapshot = pile.snapshot()?;
+                let facts = snapshot
+                    .attached(facts)?
+                    .view::<UnionArchive<OrderedUniverse>>()?;
+                let latest = snapshot.attached(latest)?.view::<LwwIndex>()?.query()?;
+                let mut count = 0;
+                let mut print_report = |report: Id, node: Id, session: Id, endpoint: [u8; 32], created_end: i128| {
+                    count += 1;
+                    let age = now.saturating_sub(created_end).max(0) / 1_000_000_000;
+                    let stale_at = created_end
+                        .saturating_add(i128::from(max_age) * 1_000_000_000);
+                    let fresh = created_end <= now && now < stale_at;
+                    println!(
+                        "node {}: {} (report {age}s ago)",
+                        hex::encode(endpoint),
+                        if now < created_end {
+                            "UNKNOWN — report is in the future"
+                        } else if fresh {
+                            "fresh observation"
+                        } else {
+                            "STALE — current health unknown"
+                        }
+                    );
+                    if fresh {
+                        print_health_report_conditions(&facts, report, node, session);
+                    }
+                };
+                for (report, node, session, endpoint, created) in find!(
+                    (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
+                     created: (i128, i128)),
+                    and!(
+                        pattern!(&facts, [
+                            { ?report @ metadata::tag: &KIND_REPORT, attrs::node: ?node,
+                              attrs::session: ?session,
+                              metadata::created_at: ?created },
+                            { ?node @ attrs::endpoint: ?endpoint },
+                        ]),
+                        latest.has(report),
+                    )
+                ) {
+                    print_report(report, node, session, endpoint.to_bytes(), created.1);
                 }
-            );
-            if !fresh {
-                continue;
-            }
-            for (condition, component, state) in find!(
-                (condition: Id, component: Id, state: Id),
-                pattern!(&facts, [
-                    { report @ attrs::condition: ?condition },
-                    { ?condition @ metadata::tag: &health_record::KIND_CONDITION,
-                      metadata::tag: ?component, attrs::node: &node,
-                      attrs::session: &session, attrs::state: ?state },
-                ])
-            ) {
-                let label = match component {
-                    health_record::HOST => "host",
-                    health_record::STORE => "store",
-                    health_record::COLLECTION => "collection",
-                    health_record::DHT => "DHT publication",
-                    _ => continue,
-                };
-                let state = match state {
-                    health_record::CURRENT => "current",
-                    health_record::PROGRESSING => "catching up",
-                    health_record::UNKNOWN => "unknown",
-                    health_record::STALLED => "stalled",
-                    _ => continue,
-                };
-                let collection = find!(c: CollectionHandle, pattern!(&facts, [{ condition @ attrs::collection: ?c }])).next();
-                let remote = find!(peer: triblespace_core::capability::keyed::Principal, pattern!(&facts, [{ condition @ attrs::peer: ?peer }])).next();
-                let collection = collection
-                    .map(|c| format!(" {}", &hex::encode(c.raw)[..12]))
-                    .unwrap_or_default();
-                let remote = remote
-                    .map(|peer| format!(" ↔ {}", &hex::encode(peer.raw)[..12]))
-                    .unwrap_or_default();
-                println!("  {label}{collection}{remote}: {state}");
-            }
+                for (report, node, session, endpoint, created) in find!(
+                    (report: Id, node: Id, session: Id, endpoint: triblespace_core::capability::keyed::Principal,
+                     created: (i128, i128)),
+                    and!(
+                        pattern!(&facts, [
+                            { ?report @ metadata::tag: &KIND_REPORT, attrs::node: ?node,
+                              attrs::session: ?session,
+                              metadata::created_at: ?created },
+                            { ?node @ attrs::endpoint_key: ?endpoint },
+                        ]),
+                        latest.has(report),
+                    )
+                ) {
+                    print_report(report, node, session, endpoint.raw, created.1);
+                }
+                if count == 0 {
+                    println!("Swarm health: not observed. Enable sync --health with this node key.");
+                }
+                println!(
+                    "Scope: recent known-participant record/proof comparisons; no all-swarm or all-blob availability claim."
+                );
+                Ok(())
+            })();
+            let close = pile.close().map_err(anyhow::Error::from);
+            result.and(close)
         }
-        if count == 0 {
-            println!("Swarm health: not observed. Enable sync --health with this node key.");
+        NodeSigner::Keyed(signer) => {
+            // Direct view without keyed maintain_attached (DESIGN 4.4); reads both
+            // keyed `endpoint_key` and legacy `endpoint` observer reports.
+            let mut pile = open_pile(&pile_path, None)?;
+            let result = (|| -> Result<()> {
+                let snapshot = pile.snapshot()?;
+                let handle = match collection_value.as_deref() {
+                    Some(value) => parse_collection(value)?,
+                    None => health_record::keyed_collection_handle(&signer.public_key())?,
+                };
+                if !snapshot.contains_blob(handle)? {
+                    println!("Swarm health: not observed. Enable sync --health with this node key.");
+                    println!(
+                        "Scope: recent known-participant record/proof comparisons; no all-swarm or all-blob availability claim."
+                    );
+                    return Ok(());
+                }
+                let source = Collection::<SimpleArchive>::open(&snapshot, handle)
+                    .map_err(|error| anyhow!("open health collection {}: {error}", hex::encode(handle.raw)))?;
+                let facts: TribleSet = snapshot.collection(source)?.view()?;
+                let now = triblespace_core::clock::epoch_now()
+                    .to_tai_duration()
+                    .total_nanoseconds();
+                let mut latest_by_node: BTreeMap<Id, (i128, Id, Id, [u8; 32])> = BTreeMap::new();
+                for (report, node, session, endpoint, created) in find!(
+                    (report: Id, node: Id, session: Id, endpoint: triblespace_core::capability::keyed::Principal,
+                     created: (i128, i128)),
+                    pattern!(&facts, [
+                        { ?report @ metadata::tag: &KIND_REPORT, attrs::node: ?node,
+                          attrs::session: ?session,
+                          metadata::created_at: ?created },
+                        { ?node @ attrs::endpoint_key: ?endpoint },
+                    ])
+                ) {
+                    let entry = (created.1, report, session, endpoint.raw);
+                    latest_by_node
+                        .entry(node)
+                        .and_modify(|cur| {
+                            if (entry.0, entry.1) > (cur.0, cur.1) {
+                                *cur = entry;
+                            }
+                        })
+                        .or_insert(entry);
+                }
+                for (report, node, session, endpoint, created) in find!(
+                    (report: Id, node: Id, session: Id, endpoint: ed25519_dalek::VerifyingKey,
+                     created: (i128, i128)),
+                    pattern!(&facts, [
+                        { ?report @ metadata::tag: &KIND_REPORT, attrs::node: ?node,
+                          attrs::session: ?session,
+                          metadata::created_at: ?created },
+                        { ?node @ attrs::endpoint: ?endpoint },
+                    ])
+                ) {
+                    let entry = (created.1, report, session, endpoint.to_bytes());
+                    latest_by_node
+                        .entry(node)
+                        .and_modify(|cur| {
+                            if (entry.0, entry.1) > (cur.0, cur.1) {
+                                *cur = entry;
+                            }
+                        })
+                        .or_insert(entry);
+                }
+                let mut count = 0;
+                for (node, (created_end, report, session, endpoint)) in latest_by_node {
+                    count += 1;
+                    let age = now.saturating_sub(created_end).max(0) / 1_000_000_000;
+                    let stale_at = created_end
+                        .saturating_add(i128::from(max_age) * 1_000_000_000);
+                    let fresh = created_end <= now && now < stale_at;
+                    println!(
+                        "node {}: {} (report {age}s ago)",
+                        hex::encode(endpoint),
+                        if now < created_end {
+                            "UNKNOWN — report is in the future"
+                        } else if fresh {
+                            "fresh observation"
+                        } else {
+                            "STALE — current health unknown"
+                        }
+                    );
+                    if !fresh {
+                        continue;
+                    }
+                    print_health_report_conditions(&facts, report, node, session);
+                }
+                if count == 0 {
+                    println!("Swarm health: not observed. Enable sync --health with this node key.");
+                }
+                println!(
+                    "Scope: recent known-participant record/proof comparisons; no all-swarm or all-blob availability claim."
+                );
+                Ok(())
+            })();
+            let close = pile.close().map_err(anyhow::Error::from);
+            result.and(close)
         }
-        println!(
-            "Scope: recent known-participant record/proof comparisons; no all-swarm or all-blob availability claim."
-        );
-        Ok(())
-    })();
-    let close = pile.close().map_err(anyhow::Error::from);
-    result.and(close)
+    }
 }
 
 #[cfg(test)]
@@ -1364,9 +1603,23 @@ mod tests {
         )
         .unwrap();
         let listening = super::local_addresses(&daemon.bound_sockets());
-        assert!(super::record_addresses(&mut *daemon.store(), &key, &listening).unwrap());
+        let daemon_signer = super::NodeSigner::Legacy(key.clone());
+        let daemon_authority = triblespace_net::host::SyncAuthority::legacy(key.verifying_key());
+        assert!(super::record_addresses(
+            &mut *daemon.store(),
+            &daemon_signer,
+            daemon_authority,
+            &listening
+        )
+        .unwrap());
         assert!(
-            !super::record_addresses(&mut *daemon.store(), &key, &listening).unwrap(),
+            !super::record_addresses(
+                &mut *daemon.store(),
+                &daemon_signer,
+                daemon_authority,
+                &listening
+            )
+            .unwrap(),
             "addresses the register already holds are not written again"
         );
         // The other process's pile: the daemon's as it is now.
@@ -1384,10 +1637,10 @@ mod tests {
             triblespace_net::identity::endpoint_identity(&reader_key),
             reader_key.verifying_key(),
             PeerConfig {
-                daemon: Some(triblespace_net::host::SyncDaemon {
-                    endpoint: triblespace_net::identity::endpoint_identity(&key).endpoint_id(),
-                    authority: Some(key.verifying_key()),
-                }),
+                daemon: Some(triblespace_net::host::SyncDaemon::with_authority(
+                    triblespace_net::identity::endpoint_identity(&key).endpoint_id(),
+                    key.verifying_key(),
+                )),
                 provider_publication_budget: Some(0),
                 bind: None,
                 handle_directory: None,
@@ -1493,7 +1746,13 @@ mod tests {
                 )))
                 .unwrap();
             let listening = super::local_addresses(&neighbour.bound_sockets());
-            assert!(super::record_addresses(&mut *store, &neighbour_key, &listening).unwrap());
+            assert!(super::record_addresses(
+                &mut *store,
+                &super::NodeSigner::Legacy(neighbour_key.clone()),
+                triblespace_net::host::SyncAuthority::legacy(neighbour_key.verifying_key()),
+                &listening
+            )
+            .unwrap());
             store.flush().unwrap();
         }
         neighbour.refresh();
@@ -1531,11 +1790,10 @@ mod tests {
             triblespace_net::identity::endpoint_identity(&custody_key),
             custody_key.verifying_key(),
             PeerConfig {
-                daemon: Some(triblespace_net::host::SyncDaemon {
-                    endpoint: triblespace_net::identity::endpoint_identity(&neighbour_key)
-                        .endpoint_id(),
-                    authority: Some(neighbour_key.verifying_key()),
-                }),
+                daemon: Some(triblespace_net::host::SyncDaemon::with_authority(
+                    triblespace_net::identity::endpoint_identity(&neighbour_key).endpoint_id(),
+                    neighbour_key.verifying_key(),
+                )),
                 ..loopback()
             },
         )

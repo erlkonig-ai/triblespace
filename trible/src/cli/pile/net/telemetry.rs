@@ -2,12 +2,12 @@
 //! destination handle. The producer itself lives in
 //! `triblespace_net::telemetry::sync`, shared with native applications.
 
-use anyhow::{anyhow, Result};
-use ed25519_dalek::SigningKey;
+use std::sync::Arc;
 
+use anyhow::{anyhow, Result};
 use triblespace_net::telemetry::sync::Publisher;
 
-use super::Custody;
+use super::{Custody, NodeSigner};
 
 #[derive(clap::Args)]
 pub(crate) struct Options {
@@ -23,7 +23,7 @@ pub(crate) struct Options {
 /// Open custody's producer when `--telemetry-collection` is given.
 pub(super) fn open(
     pile: &mut Custody,
-    signer: &SigningKey,
+    signer: &NodeSigner,
     options: Options,
 ) -> Result<Option<Publisher>> {
     let Some(handle) = options.telemetry_collection else {
@@ -31,19 +31,22 @@ pub(super) fn open(
     };
     let handle = super::parse_collection(&handle)
         .map_err(|_| anyhow!("telemetry destination is not a collection handle"))?;
-    Ok(Some(Publisher::open(
-        pile,
-        signer,
-        handle,
-        &options.telemetry_worker,
-    )?))
+    let publisher = match signer {
+        NodeSigner::Legacy(key) => {
+            Publisher::open(pile, key, handle, &options.telemetry_worker)?
+        }
+        NodeSigner::Keyed(signer) => {
+            Publisher::open_keyed(pile, Arc::clone(signer), handle, &options.telemetry_worker)?
+        }
+    };
+    Ok(Some(publisher))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
-    use ed25519_dalek::VerifyingKey;
+    use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::time::Duration;
     use triblespace_core::collection::{
         AdmissionPolicy, Collection, CollectionPolicy, CollectionSnapshotExt, CollectionStoreExt,
@@ -133,7 +136,7 @@ mod tests {
         let mut pile = super::super::open_custody(&path).unwrap();
         assert!(open(
             &mut pile,
-            &signer,
+            &NodeSigner::Legacy(signer.clone()),
             Options {
                 telemetry_collection: None,
                 telemetry_worker: "sync".into(),
@@ -142,7 +145,9 @@ mod tests {
         .unwrap()
         .is_none());
         let other = SigningKey::from_bytes(&[9; 32]);
-        let error = open(&mut pile, &other, options(collection)).err().unwrap();
+        let error = open(&mut pile, &NodeSigner::Legacy(other), options(collection))
+            .err()
+            .unwrap();
         assert_eq!(
             error.to_string(),
             "telemetry reporting key is not admitted by the destination"
@@ -153,7 +158,9 @@ mod tests {
         .get_handle();
         let mut unknown = options(collection);
         unknown.telemetry_collection = Some(hex::encode(missing.raw));
-        let error = open(&mut pile, &signer, unknown).err().unwrap();
+        let error = open(&mut pile, &NodeSigner::Legacy(signer), unknown)
+            .err()
+            .unwrap();
         assert_eq!(
             error.to_string(),
             "telemetry destination is not a readable source collection"
@@ -180,7 +187,7 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let node = signer.verifying_key();
-        let publisher = open(&mut pile, &signer, options(collection))
+        let publisher = open(&mut pile, &NodeSigner::Legacy(signer.clone()), options(collection))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -291,7 +298,9 @@ mod tests {
             .writer_is_admitted(&snapshot, signer.verifying_key())
             .unwrap());
         let before = snapshot.records().unwrap().count();
-        let error = open(&mut pile, &signer, options(derived)).err().unwrap();
+        let error = open(&mut pile, &NodeSigner::Legacy(signer.clone()), options(derived))
+            .err()
+            .unwrap();
         assert_eq!(
             error.to_string(),
             "telemetry destination must be a source collection"

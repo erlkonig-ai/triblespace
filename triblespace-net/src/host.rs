@@ -26,18 +26,24 @@ use iroh_base::{EndpointAddr, EndpointId, TransportAddr};
 use tokio::io::AsyncReadExt as _;
 use tracing::{debug, warn};
 use triblespace_core::blob::Blob;
-use triblespace_core::capability::keyed::KeyedCapabilityProof;
+use triblespace_core::capability::keyed::{KeyedCapabilityProof, Principal};
 use triblespace_core::blob::encodings::UnknownBlob;
-use triblespace_core::collection::selection::{Selection, config_facts, sync_selection};
+use triblespace_core::collection::selection::{
+    Selection, config_facts, keyed_config_facts, keyed_config_handle, keyed_sync_addresses,
+    sync_addresses, sync_selection,
+};
+use triblespace_core::collection::successor::BindingError;
 use triblespace_core::collection::{
     CollectionHandle, CollectionRecordSelector, HeldBlobs, HeldRead,
 };
 use triblespace_core::inline::Inline;
 use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::patch::{Entry as PatchEntry, IdentitySchema, PATCH};
+use triblespace_core::query::TriblePattern;
 use triblespace_core::repo::{
     BlobStoreGet, ObservedStore, StoreChanges, StoreDependencies, StoreRead,
 };
+use triblespace_core::signing::SigningPublicKey;
 use triblespace_core::trible::TribleSet;
 
 use crate::bearer::{BearerLocatorIndex, blob_locator};
@@ -127,19 +133,83 @@ pub struct HandleDirectoryConfig {
     pub publish: bool,
 }
 
+/// The key under which a pile's sync configuration and selection live.
+///
+/// `Legacy` exists only as a bridge for the Ed25519 -> ML-DSA-44 cutover and
+/// goes once the colony is keyed; it is not a second permanent mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncAuthority {
+    /// Legacy Ed25519 configuration (`private_policy(key)`). Cutover bridge only.
+    Legacy(VerifyingKey),
+    /// Keyed ML-DSA-44 configuration (`keyed_config_descriptor(key)`).
+    Keyed {
+        /// Handle of the ML-DSA-44 public-key blob.
+        principal: Principal,
+        /// Derived handle of the node's keyed `config` collection.
+        config: CollectionHandle,
+    },
+}
+
+impl SyncAuthority {
+    /// Legacy Ed25519 sync authority (cutover bridge only).
+    pub fn legacy(key: VerifyingKey) -> Self {
+        Self::Legacy(key)
+    }
+
+    /// Keyed ML-DSA-44 sync authority, deriving its `config` collection handle
+    /// once from `key`. Refused unless `key` is a valid ML-DSA-44 public-key blob.
+    pub fn keyed(key: &Blob<SigningPublicKey>) -> Result<Self, BindingError> {
+        let config = keyed_config_handle(key)?;
+        Ok(Self::Keyed {
+            principal: key.get_handle(),
+            config,
+        })
+    }
+
+    /// Core's handle of this authority's typed public-key blob.
+    pub fn principal(&self) -> PeerId {
+        match self {
+            Self::Legacy(key) => crate::peer_keys::ed25519_handle(key),
+            Self::Keyed { principal, .. } => principal.raw,
+        }
+    }
+
+    /// Read this authority's configuration collection facts from `snapshot`.
+    pub fn config_facts<S: StoreRead>(&self, snapshot: &S) -> anyhow::Result<TribleSet> {
+        match self {
+            Self::Legacy(key) => config_facts(snapshot, *key).map_err(anyhow::Error::new),
+            Self::Keyed { config, .. } => {
+                keyed_config_facts(snapshot, *config).map_err(anyhow::Error::new)
+            }
+        }
+    }
+
+    /// Read this authority's recorded daemon addresses from its configuration `facts`.
+    pub fn sync_addresses<P: TriblePattern + Sync>(&self, facts: &P) -> BTreeSet<SocketAddr> {
+        match self {
+            Self::Legacy(key) => sync_addresses(facts, *key),
+            Self::Keyed { principal, .. } => keyed_sync_addresses(facts, *principal),
+        }
+    }
+}
+
+impl From<VerifyingKey> for SyncAuthority {
+    fn from(key: VerifyingKey) -> Self {
+        Self::Legacy(key)
+    }
+}
+
 /// A pile's sync daemon, as a process of that pile first dials it.
 ///
 /// Its endpoint is the handle of the daemon's ML-DSA-44 key. Its addresses,
 /// when the pile records any, are in the configuration register written under
-/// `authority`, the Ed25519 key the daemon's configuration is signed with.
-/// Nothing in the pile binds that authority to the endpoint handle yet: the
-/// caller supplies both (a v6 record could carry the binding).
+/// `authority` (legacy Ed25519 or keyed ML-DSA-44).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncDaemon {
     /// The handle the daemon's endpoint authenticates as.
     pub endpoint: EndpointId,
     /// Whose configuration records the daemon's addresses, if any.
-    pub authority: Option<VerifyingKey>,
+    pub authority: Option<SyncAuthority>,
 }
 
 impl SyncDaemon {
@@ -148,6 +218,14 @@ impl SyncDaemon {
         Self {
             endpoint,
             authority: None,
+        }
+    }
+
+    /// A daemon whose recorded addresses live in `authority`'s configuration.
+    pub fn with_authority(endpoint: EndpointId, authority: impl Into<SyncAuthority>) -> Self {
+        Self {
+            endpoint,
+            authority: Some(authority.into()),
         }
     }
 }
@@ -325,7 +403,7 @@ pub(crate) struct StoreSnapshot<R> {
     /// This node's endpoint handle.
     local: PeerId,
     /// The key this pile's configuration is written under.
-    authority: VerifyingKey,
+    authority: SyncAuthority,
     /// Core's handle of `authority`'s typed key blob, derived once.
     authority_handle: PeerId,
     /// The store snapshot itself, a copy-on-write observation.
@@ -353,7 +431,7 @@ impl<R> StoreSnapshot<R> {
         active: &ActiveCollections,
         full: &ActiveCollections,
         local: PeerId,
-        authority: VerifyingKey,
+        authority: impl Into<SyncAuthority>,
         previous_store: Option<&R>,
         previous: Option<&Self>,
         changes: StoreChanges,
@@ -361,6 +439,7 @@ impl<R> StoreSnapshot<R> {
     where
         R: StoreRead + HeldRead + KeyedProofRead + KeyedCommitRead + Clone,
     {
+        let authority = authority.into();
         let mut collections = CollectionSnapshotIndex::new();
         let bearer_locators = match (previous_store, previous) {
             (Some(_), Some(previous)) if !changes.contains(StoreChanges::BLOBS) => {
@@ -370,17 +449,23 @@ impl<R> StoreSnapshot<R> {
                 .blob_locators()
                 .map_err(|error| anyhow::anyhow!("cannot observe bearer locators: {error:?}"))?,
         };
-        // The selection lives in the configuration collection, whose writes
-        // are records.
+        // The selection lives in the configuration collection. Its commits are
+        // collection records, whose descriptors, payloads, key blobs, and
+        // signatures are blobs, and whose delegated WRITE authority can arrive
+        // as capability proofs; only WANT-only or empty changes keep the
+        // previous configuration view intact.
+        let config_may_have_changed = changes.contains(StoreChanges::COLLECTION_RECORDS)
+            || changes.contains(StoreChanges::BLOBS)
+            || changes.contains(StoreChanges::CAPABILITY_PROOFS);
         let config = match previous {
             Some(previous)
                 if previous_store.is_some()
                     && previous.authority == authority
-                    && !changes.contains(StoreChanges::COLLECTION_RECORDS) =>
+                    && !config_may_have_changed =>
             {
                 previous.config.clone()
             }
-            _ => config_facts(&snapshot, authority).unwrap_or_else(|error| {
+            _ => authority.config_facts(&snapshot).unwrap_or_else(|error| {
                 warn!(%error, "configuration unreadable; no collection is selected for sync");
                 TribleSet::new()
             }),
@@ -521,7 +606,7 @@ impl<R> StoreSnapshot<R> {
             collections,
             local,
             authority,
-            authority_handle: crate::peer_keys::ed25519_handle(&authority),
+            authority_handle: authority.principal(),
             blobs: snapshot,
             bearer_locators,
             config,
@@ -738,7 +823,7 @@ pub struct NetSender<R> {
     /// Where the store side installs the landing of what walks receive.
     lander: tokio::sync::watch::Sender<Option<Arc<dyn Land>>>,
     id: EndpointId,
-    authority: VerifyingKey,
+    authority: SyncAuthority,
     health: Health,
 }
 
@@ -749,7 +834,7 @@ impl<R> NetSender<R> {
     }
 
     /// The key this pile's configuration is written under.
-    pub fn authority(&self) -> VerifyingKey {
+    pub fn authority(&self) -> SyncAuthority {
         self.authority
     }
 
@@ -932,8 +1017,9 @@ impl<R> HostWiring<R> {
 /// as `id` and whose pile is configured under `authority`.
 pub fn wire<R>(
     id: EndpointId,
-    authority: VerifyingKey,
+    authority: impl Into<SyncAuthority>,
 ) -> (NetSender<R>, NetReceiver, HostWiring<R>) {
+    let authority = authority.into();
     let (evt_tx, evt_rx) = tokio::sync::mpsc::channel(crate::channel::MAX_ADMISSION_BRIDGE_BATCHES);
     let (snapshot_tx, snapshot) = tokio::sync::watch::channel(None);
     let (cap_tx, cap_rx) = tokio::sync::watch::channel(None);
@@ -974,7 +1060,7 @@ pub async fn run_host<T: Transport, R>(
 /// addresses [`PeerConfig::daemon`] recorded in the pile's configuration.
 pub fn spawn<R>(
     identity: iroh::MlDsa44SecretKey,
-    authority: VerifyingKey,
+    authority: impl Into<SyncAuthority>,
     config: PeerConfig,
     daemon_addresses: Vec<SocketAddr>,
 ) -> anyhow::Result<(NetSender<R>, NetReceiver, HostStarted)>
@@ -3246,6 +3332,188 @@ mod tests {
             assert!(choice.iter().filter(|peer| nearest.contains(*peer)).count() < 16);
         }
         assert_ne!(choices[0], choices[1]);
+    }
+
+    #[test]
+    fn keyed_config_reloads_when_late_blob_or_delegated_proof_arrives() {
+        use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+        use triblespace_core::blob::{Blob, IntoBlob};
+        use triblespace_core::capability::keyed::KeyedCapabilityProof;
+        use triblespace_core::capability::{CapabilityResource, capability_action};
+        use triblespace_core::collection::selection::{
+            Selection, keyed_config_descriptor, keyed_config_facts, keyed_config_handle,
+            sync_collection, sync_selected, sync_selection,
+        };
+        use triblespace_core::collection::{
+            ACTION_WRITE, CollectionHandle, CollectionStoreExt, KeyedCommit, write_capability,
+        };
+        use triblespace_core::prelude::{TribleSet, entity};
+        use triblespace_core::repo::memoryrepo::MemoryRepo;
+        use triblespace_core::repo::{
+            BlobStorePut, KeyedCommitStore, KeyedProofStore, SnapshotSource, StoreChanges,
+            StoreSnapshot as _,
+        };
+        use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+        let root = Signer::ml_dsa_44_from_seed(&[31; 32]).unwrap();
+        let delegate = Signer::ml_dsa_44_from_seed(&[32; 32]).unwrap();
+        let root_blob = root.public_key();
+        let authority = super::SyncAuthority::keyed(&root_blob).unwrap();
+        let local = root_blob.get_handle().raw;
+        let config_handle = keyed_config_handle(&root_blob).unwrap();
+
+        let mut store = MemoryRepo::default();
+        store
+            .register_collection::<SimpleArchive>(keyed_config_descriptor(&root_blob).unwrap())
+            .unwrap();
+        let empty_meta = store.put::<SimpleArchive, _>(TribleSet::new()).unwrap();
+        let active = super::ActiveCollections::new();
+
+        // Part A: keyed config COMMIT arrives before its payload blob (`StoreChanges::BLOBS` only).
+        let target_a = CollectionHandle::new(*blake3::hash(b"late-blob-config-target").as_bytes());
+        let facts_a = entity! {
+            sync_collection: target_a,
+            sync_selected: true,
+        };
+        let data_blob_a: Blob<SimpleArchive> = facts_a.facts().clone().to_blob();
+        let (commit_a, key_blob_a, sig_blob_a) = KeyedCommit::sign(
+            &root,
+            config_handle,
+            data_blob_a.get_handle().transmute(),
+            empty_meta,
+        )
+        .unwrap();
+        store.put::<SigningPublicKey, _>(key_blob_a).unwrap();
+        store.put::<SigningSignature, _>(sig_blob_a).unwrap();
+        store.insert_keyed_commit(&commit_a).unwrap();
+
+        let before_a = store.snapshot().unwrap();
+        let serving_before_a = super::StoreSnapshot::from_store_changes(
+            before_a.clone(),
+            &active,
+            &active,
+            local,
+            authority,
+            None,
+            None,
+            StoreChanges::ALL,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_before_a.config, target_a),
+            Selection::Unset,
+            "without its payload blob, the keyed selection is not yet readable"
+        );
+
+        // Now deliver ONLY the missing payload blob (no COLLECTION_RECORDS change).
+        store.put::<SimpleArchive, _>(data_blob_a).unwrap();
+        let after_a = store.snapshot().unwrap();
+        let changes_a = after_a.changes_since(&before_a);
+        assert_eq!(
+            changes_a,
+            StoreChanges::BLOBS,
+            "delivering the payload blob must produce a BLOBS-only change"
+        );
+        let cli_facts_a = keyed_config_facts(&after_a, config_handle).unwrap();
+        assert_eq!(sync_selection(&cli_facts_a, target_a), Selection::Selected);
+
+        let serving_after_a = super::StoreSnapshot::from_store_changes(
+            after_a.clone(),
+            &active,
+            &active,
+            local,
+            authority,
+            Some(&before_a),
+            Some(&serving_before_a),
+            changes_a,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_after_a.config, target_a),
+            Selection::Selected,
+            "StoreSnapshot must reload keyed config when BLOBS arrive without COLLECTION_RECORDS"
+        );
+
+        // Part B: keyed config COMMIT from a delegated writer arrives before its WRITE proof
+        // (`StoreChanges::CAPABILITY_PROOFS` only).
+        let target_b = CollectionHandle::new(*blake3::hash(b"late-proof-config-target").as_bytes());
+        let facts_b = entity! {
+            sync_collection: target_b,
+            sync_selected: true,
+        };
+        let data_blob_b: Blob<SimpleArchive> = facts_b.facts().clone().to_blob();
+        let (commit_b, key_blob_b, sig_blob_b) = KeyedCommit::sign(
+            &delegate,
+            config_handle,
+            data_blob_b.get_handle().transmute(),
+            empty_meta,
+        )
+        .unwrap();
+        let write_def_blob: Blob<SimpleArchive> = entity! { capability_action: ACTION_WRITE }
+            .facts()
+            .clone()
+            .to_blob();
+        assert_eq!(write_def_blob.get_handle(), write_capability());
+        let (proof_b, proof_sig_b) = KeyedCapabilityProof::new(
+            CapabilityResource::from(config_handle),
+            &root,
+            write_capability(),
+            delegate.public_key().get_handle(),
+        )
+        .unwrap();
+        store.put::<SimpleArchive, _>(data_blob_b).unwrap();
+        store.put::<SigningPublicKey, _>(key_blob_b).unwrap();
+        store.put::<SigningSignature, _>(sig_blob_b).unwrap();
+        store.put::<SimpleArchive, _>(write_def_blob).unwrap();
+        store.put::<SigningSignature, _>(proof_sig_b).unwrap();
+        store.insert_keyed_commit(&commit_b).unwrap();
+
+        let before_b = store.snapshot().unwrap();
+        let serving_before_b = super::StoreSnapshot::from_store_changes(
+            before_b.clone(),
+            &active,
+            &active,
+            local,
+            authority,
+            Some(&after_a),
+            Some(&serving_after_a),
+            before_b.changes_since(&after_a),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_before_b.config, target_b),
+            Selection::Unset,
+            "without its delegated WRITE proof, delegate's keyed config commit is not admitted"
+        );
+
+        // Now deliver ONLY the delegated WRITE capability proof (no COLLECTION_RECORDS change).
+        store.insert_keyed_proof(&proof_b).unwrap();
+        let after_b = store.snapshot().unwrap();
+        let changes_b = after_b.changes_since(&before_b);
+        assert_eq!(
+            changes_b,
+            StoreChanges::CAPABILITY_PROOFS,
+            "delivering the delegated WRITE proof must produce a CAPABILITY_PROOFS-only change"
+        );
+        let cli_facts_b = keyed_config_facts(&after_b, config_handle).unwrap();
+        assert_eq!(sync_selection(&cli_facts_b, target_b), Selection::Selected);
+
+        let serving_after_b = super::StoreSnapshot::from_store_changes(
+            after_b,
+            &active,
+            &active,
+            local,
+            authority,
+            Some(&before_b),
+            Some(&serving_before_b),
+            changes_b,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_selection(&serving_after_b.config, target_b),
+            Selection::Selected,
+            "StoreSnapshot must reload keyed config when CAPABILITY_PROOFS arrive without COLLECTION_RECORDS"
+        );
     }
 }
 

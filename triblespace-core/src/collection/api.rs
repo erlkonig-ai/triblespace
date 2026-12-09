@@ -2333,6 +2333,82 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
 
 impl<S> CollectionStoreExt for S where S: BlobStorePut + CollectionStore {}
 
+/// Failure to sign and store one keyed COMMIT fragment in a generic store.
+#[derive(Debug)]
+pub enum KeyedCommitWriteError<PutErr, InsertErr> {
+    /// Storing the fragment's blobs, author key, or signature failed.
+    Blob(PutErr),
+    /// Signing the keyed COMMIT failed.
+    Sign(crate::signing::SigningFailed),
+    /// Inserting the keyed COMMIT record into the store failed.
+    Insert(InsertErr),
+}
+
+impl<PutErr: fmt::Display, InsertErr: fmt::Display> fmt::Display
+    for KeyedCommitWriteError<PutErr, InsertErr>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Blob(source) => write!(formatter, "failed to store keyed commit blob: {source}"),
+            Self::Sign(source) => write!(formatter, "failed to sign keyed commit: {source}"),
+            Self::Insert(source) => {
+                write!(formatter, "failed to insert keyed commit record: {source}")
+            }
+        }
+    }
+}
+
+impl<PutErr, InsertErr> Error for KeyedCommitWriteError<PutErr, InsertErr>
+where
+    PutErr: Error + 'static,
+    InsertErr: Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Blob(source) => Some(source),
+            Self::Sign(source) => Some(source),
+            Self::Insert(source) => Some(source),
+        }
+    }
+}
+
+/// Publish one fragment as a keyed COMMIT through any store that holds blobs
+/// and keyed commits (`Pile`, `Custody`, `MemoryStore`, `Peer`).
+///
+/// The fragment's attachments, data, metadata, author public-key blob, and
+/// signature blob are stored before the keyed COMMIT record is inserted,
+/// without an implicit durability flush.
+pub trait KeyedCommitStoreExt: BlobStorePut + crate::repo::KeyedCommitStore + Sized {
+    fn commit_keyed_fragment(
+        &mut self,
+        collection: Collection<SimpleArchive>,
+        signer: &crate::signing::Signer,
+        fragment: Fragment,
+    ) -> Result<
+        crate::collection::KeyedCommit,
+        KeyedCommitWriteError<
+            <Self as BlobStorePut>::PutError,
+            <Self as crate::repo::KeyedCommitStore>::KeyedCommitInsertError,
+        >,
+    > {
+        let (data, metadata) = PreparedCollectionCommit::from_fragment(fragment)
+            .store_dependencies(self)
+            .map_err(KeyedCommitWriteError::Blob)?;
+        let (commit, key, signature) =
+            crate::collection::KeyedCommit::sign(signer, collection.handle(), data, metadata)
+                .map_err(KeyedCommitWriteError::Sign)?;
+        self.put::<crate::signing::SigningPublicKey, _>(key)
+            .map_err(KeyedCommitWriteError::Blob)?;
+        self.put::<crate::signing::SigningSignature, _>(signature)
+            .map_err(KeyedCommitWriteError::Blob)?;
+        self.insert_keyed_commit(&commit)
+            .map_err(KeyedCommitWriteError::Insert)?;
+        Ok(commit)
+    }
+}
+
+impl<S> KeyedCommitStoreExt for S where S: BlobStorePut + crate::repo::KeyedCommitStore {}
+
 #[cfg(test)]
 mod locator_cover_tests {
     use super::*;

@@ -12,6 +12,7 @@ use crate::collection::{
 };
 use crate::id::ExclusiveId;
 use crate::inline::Inline;
+use crate::repo::pile::Pile;
 use crate::repo::BlobStorePut;
 use crate::signing::Signer;
 use std::path::Path;
