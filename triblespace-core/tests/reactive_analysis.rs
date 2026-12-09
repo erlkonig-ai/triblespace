@@ -91,11 +91,12 @@ fn flat_pipeline_reconstructs_external_inputs_strata_and_backward_slice() {
         }
     );
 
-    // Backward slice of `queued_goal` captures R1 + R2 and ONLY {eligible, quota_ok} (excludes R3/ask_open).
+    // Backward slice of `queued_goal` is syntactic may-dependence at attribute granularity:
+    // captures R1 + R2 and {eligible, quota_ok} while excluding unrelated R3 / ask_open.
     let slice = analysis.backward_slice(queued_goal);
     assert_eq!(slice.rules, BTreeSet::from([r1, r2]));
     assert_eq!(
-        slice.required_external_inputs,
+        slice.external_inputs,
         BTreeSet::from([eligible, quota_ok])
     );
     assert!(!slice.rules.contains(&r3));
@@ -250,4 +251,60 @@ fn static_program_errors_match_environment_validation() {
         analyze(&facts, [bad_rev]),
         Err(Error::BoundCore { revision, term }) if revision == bad_rev && term == x
     ));
+}
+
+#[test]
+fn self_modifying_rule_writing_program_vocabulary_is_flagged_as_dynamic_program() {
+    // A rule that emits a reactive::schema attribute (e.g., r::literal) can mutate a
+    // selected revision before Environment::next_firing re-decodes it, so static
+    // weak-acyclicity must conservatively refuse to certify quiescence.
+    let mut facts = TribleSet::new();
+    let seed = *genid();
+    let r_meta = new_rule(&mut facts);
+    let [x, y] = std::array::from_fn(|_| *genid());
+    add_clause(&mut facts, r_meta, r::matches.id(), x, seed, y);
+    add_clause(&mut facts, r_meta, r::emits.id(), x, r::literal.id(), y);
+
+    let analysis = analyze(&facts, [r_meta]).unwrap();
+    assert!(!analysis.is_weakly_acyclic());
+    match &analysis.termination {
+        TerminationVerdict::DynamicProgram {
+            program_writing_rules,
+        } => {
+            assert_eq!(
+                program_writing_rules.get(&r_meta),
+                Some(&BTreeSet::from([r::literal.id()]))
+            );
+        }
+        other => panic!("expected DynamicProgram, got {other:?}"),
+    }
+}
+
+#[test]
+fn backward_slice_is_syntactic_attribute_may_dependence_over_disjunctive_producers() {
+    // Two independent rules A -> T and B -> T: either suffices semantically, and
+    // syntactic attribute-level may-dependence conservatively includes both {A, B}.
+    let mut facts = TribleSet::new();
+    let [a, b, t, unrelated_in, unrelated_out] = std::array::from_fn(|_| *genid());
+
+    let ra = new_rule(&mut facts);
+    let [xa, ya] = std::array::from_fn(|_| *genid());
+    add_clause(&mut facts, ra, r::matches.id(), xa, a, ya);
+    add_clause(&mut facts, ra, r::emits.id(), xa, t, ya);
+
+    let rb = new_rule(&mut facts);
+    let [xb, yb] = std::array::from_fn(|_| *genid());
+    add_clause(&mut facts, rb, r::matches.id(), xb, b, yb);
+    add_clause(&mut facts, rb, r::emits.id(), xb, t, yb);
+
+    let ru = new_rule(&mut facts);
+    let [xu, yu] = std::array::from_fn(|_| *genid());
+    add_clause(&mut facts, ru, r::matches.id(), xu, unrelated_in, yu);
+    add_clause(&mut facts, ru, r::emits.id(), xu, unrelated_out, yu);
+
+    let analysis = analyze(&facts, [ra, rb, ru]).unwrap();
+    let slice = analysis.backward_slice(t);
+    assert_eq!(slice.rules, BTreeSet::from([ra, rb]));
+    assert_eq!(slice.external_inputs, BTreeSet::from([a, b]));
+    assert!(!slice.rules.contains(&ru));
 }
