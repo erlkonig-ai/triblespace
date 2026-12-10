@@ -132,7 +132,7 @@ struct ExactRound {
 impl ExactRound {
     fn candidates(
         &mut self,
-        handles: &BTreeSet<RawHash>,
+        handles: &PATCH<32, IdentitySchema>,
         states: &HashMap<RawHash, WantState>,
         generation: u64,
         now: crate::clock::Mono,
@@ -140,7 +140,7 @@ impl ExactRound {
     ) -> Vec<RawHash> {
         let eligible = |round: &Self| {
             handles
-                .iter()
+                .iter_ordered()
                 .copied()
                 .filter(|handle| round.after.is_none_or(|after| *handle > after))
                 .filter(|handle| {
@@ -260,8 +260,8 @@ pub struct Hydration<T> {
     snapshot: Option<T>,
     /// The collections answered for, keyed by the handle's bytes.
     collections: PATCH<32, IdentitySchema>,
-    roots: BTreeSet<RawHash>,
-    missing: BTreeSet<RawHash>,
+    roots: PATCH<32, IdentitySchema>,
+    missing: PATCH<32, IdentitySchema>,
     counts: HydrationCounts,
 }
 
@@ -290,19 +290,19 @@ impl<T> Hydration<T> {
         Self {
             snapshot: None,
             collections: PATCH::new(),
-            roots: BTreeSet::new(),
-            missing: BTreeSet::new(),
+            roots: PATCH::new(),
+            missing: PATCH::new(),
             counts: HydrationCounts::default(),
         }
     }
 
     /// The selected direct roots of the snapshot answered.
-    pub fn roots(&self) -> &BTreeSet<RawHash> {
+    pub fn roots(&self) -> &PATCH<32, IdentitySchema> {
         &self.roots
     }
 
     /// The roots that snapshot does not hold.
-    pub fn missing(&self) -> &BTreeSet<RawHash> {
+    pub fn missing(&self) -> &PATCH<32, IdentitySchema> {
         &self.missing
     }
 
@@ -432,7 +432,8 @@ impl<T: StoreRead> Hydration<T> {
                 };
                 for view in views {
                     for handle in hydration_references(&view.to_record(), coverage) {
-                        if self.roots.insert(handle) {
+                        if self.roots.get(&handle).is_none() {
+                            self.roots.insert(&PatchEntry::new(&handle));
                             added.push(handle);
                         }
                     }
@@ -467,12 +468,16 @@ impl<T: StoreRead> Hydration<T> {
             }
             if changes.contains(StoreChanges::BLOBS) {
                 // An arrival.
-                for handle in self.missing.clone() {
+                let mut arrived_missing = PATCH::<32, IdentitySchema>::new();
+                for &handle in self.missing.clone().iter_ordered() {
                     if resident(snapshot, handle) {
-                        self.missing.remove(&handle);
+                        arrived_missing.insert(&PatchEntry::new(&handle));
                         self.counts.arrived += 1;
                     }
                     yield_after_turn(&mut turn).await;
+                }
+                if !arrived_missing.is_empty() {
+                    self.missing = self.missing.difference(&arrived_missing);
                 }
                 // What was here before and is not now; empty for an append-only pile.
                 let mut evidence: Option<BTreeSet<RawHash>> = None;
@@ -495,11 +500,11 @@ impl<T: StoreRead> Hydration<T> {
                     if evidence.contains(&handle) {
                         return Err(NotAnAppend::Reset);
                     }
-                    if self.roots.contains(&handle)
-                        && !self.missing.contains(&handle)
+                    if self.roots.get(&handle).is_some()
+                        && self.missing.get(&handle).is_none()
                         && !resident(snapshot, handle)
                     {
-                        self.missing.insert(handle);
+                        self.missing.insert(&PatchEntry::new(&handle));
                     }
                     yield_after_turn(&mut turn).await;
                 }
@@ -524,7 +529,8 @@ impl<T: StoreRead> Hydration<T> {
             yield_after_turn(&mut turn).await;
             for view in views {
                 for handle in hydration_references(&view.to_record(), coverage) {
-                    if self.roots.insert(handle) {
+                    if self.roots.get(&handle).is_none() {
+                        self.roots.insert(&PatchEntry::new(&handle));
                         added.push(handle);
                     }
                 }
@@ -538,7 +544,8 @@ impl<T: StoreRead> Hydration<T> {
         if changed || !fresh.is_empty() {
             for &collection in &lineage {
                 for handle in index.awaited_lineage_in(collection) {
-                    if self.roots.insert(handle.raw) {
+                    if self.roots.get(&handle.raw).is_none() {
+                        self.roots.insert(&PatchEntry::new(&handle.raw));
                         added.push(handle.raw);
                     }
                 }
@@ -547,7 +554,7 @@ impl<T: StoreRead> Hydration<T> {
         }
         for handle in added {
             if !resident(snapshot, handle) {
-                self.missing.insert(handle);
+                self.missing.insert(&PatchEntry::new(&handle));
             }
             yield_after_turn(&mut turn).await;
         }
@@ -762,19 +769,25 @@ impl Reconciler {
             .map(|raw| CollectionHandle::new(*raw))
     }
 
-    fn observe_missing(&mut self, wanted: &BTreeSet<RawHash>, roots: &BTreeSet<RawHash>) {
+    fn observe_missing(
+        &mut self,
+        wanted: &PATCH<32, IdentitySchema>,
+        roots: &PATCH<32, IdentitySchema>,
+    ) {
         self.observation_generation = self
             .observation_generation
             .checked_add(1)
             .expect("reconciler observation generation exhausted");
-        for handle in wanted.union(roots) {
+        let mut combined = wanted.clone();
+        combined.union(roots.clone());
+        for handle in combined.iter_ordered() {
             let state = self.states.entry(*handle).or_insert_with(WantState::new);
-            if wanted.contains(handle) {
+            if wanted.get(handle).is_some() {
                 state
                     .wanted_since
                     .get_or_insert(self.observation_generation);
             }
-            if roots.contains(handle) && state.root_since.is_none() {
+            if roots.get(handle).is_some() && state.root_since.is_none() {
                 state.root_since = Some(self.observation_generation);
                 state.first_root_attempt = true;
             }
@@ -790,8 +803,8 @@ impl Reconciler {
     /// pass before a fresh root or its descendant gets a turn.
     fn next_work(
         &mut self,
-        wanted: &BTreeSet<RawHash>,
-        roots: &BTreeSet<RawHash>,
+        wanted: &PATCH<32, IdentitySchema>,
+        roots: &PATCH<32, IdentitySchema>,
         now: crate::clock::Mono,
     ) -> Option<(ServiceTurn, Vec<RawHash>)> {
         for _ in 0..3 {
@@ -807,7 +820,7 @@ impl Reconciler {
                 ),
                 ServiceTurn::FreshRoots => {
                     let mut candidates: Vec<_> = roots
-                        .iter()
+                        .iter_ordered()
                         .copied()
                         .filter(|handle| {
                             self.states
@@ -911,7 +924,7 @@ impl Reconciler {
             .collect();
         let (roots_observed, root_count, missing_roots) = if self.mode == ReplicationMode::Demand {
             self.hydration = None;
-            (true, 0, BTreeSet::new())
+            (true, 0, PATCH::new())
         } else {
             match self.observe_roots(&*snapshot).await {
                 Ok((count, missing)) => (true, count, missing),
@@ -920,21 +933,23 @@ impl Reconciler {
                         ?error,
                         "hydration record observation failed; skipping roots"
                     );
-                    (false, 0, BTreeSet::new())
+                    (false, 0, PATCH::new())
                 }
             }
         };
         stats.replication.roots = root_count;
-        let missing_wanted: BTreeSet<_> = wanted_blob_handles
-            .iter()
-            .copied()
-            .filter(|&handle| !readable(&snapshot, handle))
-            .collect();
-        stats.missing = missing_wanted.len();
+        let mut missing_wanted = PATCH::<32, IdentitySchema>::new();
+        for &handle in &wanted_blob_handles {
+            if !readable(&snapshot, handle) {
+                missing_wanted.insert(&PatchEntry::new(&handle));
+            }
+        }
+        stats.missing = missing_wanted.len() as usize;
         // A handle keeps retry state exactly while it is wanted or a root and
         // this snapshot cannot read it.
-        self.states
-            .retain(|handle, _| missing_wanted.contains(handle) || missing_roots.contains(handle));
+        self.states.retain(|handle, _| {
+            missing_wanted.get(handle).is_some() || missing_roots.get(handle).is_some()
+        });
         self.observe_missing(&missing_wanted, &missing_roots);
         // Only this tick's completion delta; the next tick observes the actual
         // store again, including bad imports.
@@ -1004,7 +1019,7 @@ impl Reconciler {
                 if is_want {
                     stats.fulfilled += 1;
                 }
-                if missing_roots.contains(&handle) {
+                if missing_roots.get(&handle).is_some() {
                     stats.replication.acquired += 1;
                 }
             }
@@ -1017,19 +1032,18 @@ impl Reconciler {
                 self.record_unavailable(handle);
             }
         }
-        let unlanded = |handles: &BTreeSet<RawHash>| {
+        let unlanded = |handles: &PATCH<32, IdentitySchema>| {
             handles
-                .iter()
+                .iter_ordered()
                 .filter(|handle| !arrived.contains(*handle))
                 .count()
         };
         stats.pending = unlanded(&missing_wanted);
         stats.replication.pending = unlanded(&missing_roots);
         stats.pending_blobs = roots_observed.then(|| {
-            missing_wanted
-                .union(&missing_roots)
-                .filter(|handle| !arrived.contains(*handle))
-                .count()
+            let mut combined = missing_wanted.clone();
+            combined.union(missing_roots.clone());
+            unlanded(&combined)
         });
         stats
     }
@@ -1052,7 +1066,7 @@ impl Reconciler {
     async fn observe_roots<T: StoreRead>(
         &mut self,
         snapshot: &T,
-    ) -> Result<(usize, BTreeSet<RawHash>), T::RecordsError> {
+    ) -> Result<(usize, PATCH<32, IdentitySchema>), T::RecordsError> {
         let collections: Vec<_> = self.selected().collect();
         // Taken before the read: a failure leaves no memo behind.
         let previous = self
@@ -1061,7 +1075,7 @@ impl Reconciler {
             .and_then(|memo| memo.downcast::<Hydration<T>>().ok())
             .map_or_else(Hydration::new, |memo| *memo);
         let hydration = previous.advance(snapshot, &collections).await?;
-        let observed = (hydration.roots.len(), hydration.missing.clone());
+        let observed = (hydration.roots.len() as usize, hydration.missing.clone());
         self.hydration = Some(Box::new(hydration));
         Ok(observed)
     }
@@ -1105,6 +1119,14 @@ mod tests {
     use triblespace_core::repo::pile::{Pile, PileRecordContent, PileRecords};
     use triblespace_core::repo::{BlobStoreList, BlobStorePut, StorageClose};
 
+    fn hash_patch(items: impl IntoIterator<Item = RawHash>) -> PATCH<32, IdentitySchema> {
+        let mut set = PATCH::new();
+        for item in items {
+            set.insert(&PatchEntry::new(&item));
+        }
+        set
+    }
+
     std::thread_local! {
         /// Root lookups and WANT reads made by the reconciler on this thread.
         pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1136,10 +1158,8 @@ mod tests {
     #[test]
     fn fresh_missing_root_bypasses_31k_startup_roots_without_renewing_priority() {
         let mut reconciler = Reconciler::with_backoff(Duration::ZERO, Duration::ZERO);
-        let mut roots: BTreeSet<_> = (0..31_000)
-            .map(|ordinal| scheduled_handle(10, ordinal))
-            .collect();
-        let wanted = BTreeSet::new();
+        let mut roots = hash_patch((0..31_000).map(|ordinal| scheduled_handle(10, ordinal)));
+        let wanted = PATCH::new();
         reconciler.observe_missing(&wanted, &roots);
         let startup_generation = reconciler.observation_generation;
         reconciler.root_round.generation = startup_generation;
@@ -1147,7 +1167,7 @@ mod tests {
 
         // This root arrives after the startup observation, behind the cursor.
         let fresh = scheduled_handle(8, 0);
-        roots.insert(fresh);
+        roots.insert(&PatchEntry::new(&fresh));
         reconciler.observe_missing(&wanted, &roots);
         let (turn, candidates) = reconciler
             .next_work(&wanted, &roots, crate::clock::mono_now())
@@ -1180,12 +1200,8 @@ mod tests {
                 ReplicationMode::Full,
                 [Inline::new(scheduled_handle(30, 0))],
             );
-        let old_roots: BTreeSet<_> = (0..64)
-            .map(|ordinal| scheduled_handle(10, ordinal))
-            .collect();
-        let old_wants: BTreeSet<_> = (0..7)
-            .map(|ordinal| scheduled_handle(20, ordinal))
-            .collect();
+        let old_roots = hash_patch((0..64).map(|ordinal| scheduled_handle(10, ordinal)));
+        let old_wants = hash_patch((0..7).map(|ordinal| scheduled_handle(20, ordinal)));
         let mut roots = old_roots.clone();
         let mut wanted = old_wants.clone();
         reconciler.observe_missing(&wanted, &roots);
@@ -1195,8 +1211,8 @@ mod tests {
         let mut want_attempts = Vec::new();
         let mut fresh = 0;
         for quantum in 0..64 * 3 {
-            roots.insert(scheduled_handle(9, quantum));
-            wanted.insert(scheduled_handle(19, quantum));
+            roots.insert(&PatchEntry::new(&scheduled_handle(9, quantum)));
+            wanted.insert(&PatchEntry::new(&scheduled_handle(19, quantum)));
             reconciler.observe_missing(&wanted, &roots);
             let (turn, candidates) = reconciler
                 .next_work(&wanted, &roots, crate::clock::mono_now())
@@ -1219,10 +1235,13 @@ mod tests {
                 ServiceTurn::Roots => regular.push(handle),
             }
         }
-        assert_eq!(regular, old_roots.into_iter().collect::<Vec<_>>());
         assert_eq!(
-            &want_attempts[..old_wants.len()],
-            old_wants.into_iter().collect::<Vec<_>>(),
+            regular,
+            old_roots.iter_ordered().copied().collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            &want_attempts[..old_wants.len() as usize],
+            old_wants.iter_ordered().copied().collect::<Vec<_>>(),
         );
         assert_eq!(fresh, 64);
     }
@@ -1236,9 +1255,9 @@ mod tests {
                     [Inline::new(scheduled_handle(30, 0))],
                 );
         let root = scheduled_handle(10, 0);
-        let roots = BTreeSet::from([root]);
-        let wanted = BTreeSet::from([root]);
-        reconciler.observe_missing(&wanted, &BTreeSet::new());
+        let roots = hash_patch([root]);
+        let wanted = hash_patch([root]);
+        reconciler.observe_missing(&wanted, &PATCH::new());
         reconciler.begin_attempt(ServiceTurn::Wants, root);
         reconciler.record_unavailable(root);
         // The same H becomes a selected root while its WANT attempt is still
@@ -1305,7 +1324,7 @@ mod tests {
         let selected = Hydration::new().advance(&snapshot, &[collection]).await;
         assert_eq!(
             selected.unwrap().roots,
-            BTreeSet::from([collection.raw, [2; 32], [3; 32]]),
+            hash_patch([collection.raw, [2; 32], [3; 32]]),
         );
         let unknown = Hydration::new()
             .advance(&snapshot, &[Inline::new([12; 32])])
@@ -1406,12 +1425,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             hydration.roots,
-            BTreeSet::from([collection.raw, admitted_data, admitted_metadata]),
+            hash_patch([collection.raw, admitted_data, admitted_metadata]),
             "the admitted writer's blobs and the descriptor; nothing of the inert COMMIT",
         );
         assert_eq!(
             hydration.missing,
-            BTreeSet::from([admitted_data, admitted_metadata])
+            hash_patch([admitted_data, admitted_metadata])
         );
 
         store
@@ -1423,7 +1442,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             hydration.roots,
-            BTreeSet::from([
+            hash_patch([
                 collection.raw,
                 admitted_data,
                 admitted_metadata,
@@ -1434,7 +1453,7 @@ mod tests {
         );
         assert_eq!(
             hydration.missing,
-            BTreeSet::from([admitted_data, admitted_metadata, inert_data, inert_metadata])
+            hash_patch([admitted_data, admitted_metadata, inert_data, inert_metadata])
         );
     }
 
@@ -1461,7 +1480,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             hydration.roots,
-            BTreeSet::from([collection.raw, data, owner_metadata]),
+            hash_patch([collection.raw, data, owner_metadata]),
             "the shared data is owned through the owner; the second signer's metadata is not",
         );
 
@@ -1474,12 +1493,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             hydration.roots,
-            BTreeSet::from([collection.raw, data, owner_metadata, second_metadata]),
+            hash_patch([collection.raw, data, owner_metadata, second_metadata]),
             "the proof admits the second signer, whose node was already owned",
         );
         assert_eq!(
             hydration.missing,
-            BTreeSet::from([data, owner_metadata, second_metadata])
+            hash_patch([data, owner_metadata, second_metadata])
         );
     }
 
@@ -1555,10 +1574,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             hydration.roots,
-            BTreeSet::from([derived.raw, output]),
+            hash_patch([derived.raw, output]),
             "the DERIVE's output; never the colliding COMMIT's metadata",
         );
-        assert_eq!(hydration.missing, BTreeSet::from([output]));
+        assert_eq!(hydration.missing, hash_patch([output]));
     }
 
     /// Admission is read from the store, never from a list this process
@@ -1581,7 +1600,7 @@ mod tests {
             .advance(&pile.snapshot().unwrap(), &[collection])
             .await
             .unwrap();
-        assert_eq!(before.roots, BTreeSet::from([collection.raw]));
+        assert_eq!(before.roots, hash_patch([collection.raw]));
         pile.insert_proof(write_grant(&owner, &inert, collection))
             .unwrap();
         pile.close().unwrap();
@@ -1593,9 +1612,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             after.roots,
-            BTreeSet::from([collection.raw, data, metadata])
+            hash_patch([collection.raw, data, metadata])
         );
-        assert_eq!(after.missing, BTreeSet::from([data, metadata]));
+        assert_eq!(after.missing, hash_patch([data, metadata]));
         pile.close().unwrap();
     }
 
@@ -1626,8 +1645,8 @@ mod tests {
             .advance(&store.snapshot().unwrap(), &[collection])
             .await
             .unwrap();
-        assert_eq!(hydration.roots, BTreeSet::from([collection.raw]));
-        assert_eq!(hydration.missing, BTreeSet::from([collection.raw]));
+        assert_eq!(hydration.roots, hash_patch([collection.raw]));
+        assert_eq!(hydration.missing, hash_patch([collection.raw]));
 
         copy_blobs(&mut origin, &mut store);
         let hydration = hydration
@@ -1636,9 +1655,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             hydration.roots,
-            BTreeSet::from([collection.raw, data, metadata])
+            hash_patch([collection.raw, data, metadata])
         );
-        assert_eq!(hydration.missing, BTreeSet::from([data, metadata]));
+        assert_eq!(hydration.missing, hash_patch([data, metadata]));
     }
 
     /// The capability definitions a descriptor's policies name are read by
@@ -1687,8 +1706,8 @@ mod tests {
             .unwrap();
         let mut expected = awaited.clone();
         expected.insert(collection.raw);
-        assert_eq!(hydration.roots, expected);
-        assert_eq!(hydration.missing, awaited);
+        assert_eq!(hydration.roots, hash_patch(expected.iter().copied()));
+        assert_eq!(hydration.missing, hash_patch(awaited.iter().copied()));
 
         copy_blobs(&mut origin, &mut store);
         let hydration = hydration
@@ -1696,8 +1715,8 @@ mod tests {
             .await
             .unwrap();
         expected.extend([data, metadata]);
-        assert_eq!(hydration.roots, expected);
-        assert_eq!(hydration.missing, BTreeSet::from([data, metadata]));
+        assert_eq!(hydration.roots, hash_patch(expected.iter().copied()));
+        assert_eq!(hydration.missing, hash_patch([data, metadata]));
     }
 
     /// A collection that joins the selection on an unchanged snapshot asks
@@ -1743,7 +1762,7 @@ mod tests {
         );
         let fresh = Hydration::new().advance(&snapshot, &[a, b]).await.unwrap();
         assert!(
-            awaited.is_subset(&fresh.missing),
+            awaited.iter().all(|h| fresh.missing.has_prefix(h)),
             "a fresh advance asks for what admission waits on"
         );
 
@@ -1769,7 +1788,7 @@ mod tests {
     async fn fresh_answer<T: StoreRead>(
         snapshot: &T,
         selection: &[CollectionHandle],
-    ) -> (BTreeSet<RawHash>, BTreeSet<RawHash>) {
+    ) -> (PATCH<32, IdentitySchema>, PATCH<32, IdentitySchema>) {
         let fresh = Hydration::new().advance(snapshot, selection).await.unwrap();
         (fresh.roots, fresh.missing)
     }
@@ -1841,13 +1860,13 @@ mod tests {
             let selection = [collection];
             let before = Hydration::new().advance(&held, &selection).await.unwrap();
             assert!(
-                before.missing.contains(&absent_data),
+                before.missing.has_prefix(&absent_data),
                 "the believed COMMIT's absent data is requested ({name})"
             );
             let gone = before.advance(&lost, &selection).await.unwrap();
             let fresh_lost = fresh_answer(&lost, &selection).await;
             assert!(
-                !fresh_lost.1.contains(&absent_data),
+                !fresh_lost.1.has_prefix(&absent_data),
                 "without the {name} nothing admits the COMMIT"
             );
             assert_eq!(
@@ -3063,7 +3082,7 @@ mod tests {
         fn memo_of<T: StoreRead + Send + Sync + 'static>(
             reconciler: &Reconciler,
             _: &T,
-        ) -> (BTreeSet<RawHash>, BTreeSet<RawHash>) {
+        ) -> (PATCH<32, IdentitySchema>, PATCH<32, IdentitySchema>) {
             let memo = reconciler
                 .hydration
                 .as_ref()
@@ -3149,7 +3168,7 @@ mod tests {
         assert_eq!(take_counts().1, 0);
         assert_eq!(
             hydration.missing,
-            BTreeSet::from([forgotten.get_handle().raw])
+            hash_patch([forgotten.get_handle().raw])
         );
         let hydration = hydration.advance(&held, &selection).await.unwrap();
         assert!(hydration.missing.is_empty());
@@ -3302,7 +3321,7 @@ mod tests {
         );
         let hydration = hydration.advance(&snapshot, &[c, a, b]).await.unwrap();
         assert_eq!(take_counts(), (5, 0));
-        assert_eq!(hydration.missing(), &BTreeSet::from([[0xcd; 32]]));
+        assert_eq!(hydration.missing(), &hash_patch([[0xcd; 32]]));
         assert_eq!(answer(&hydration), fresh(vec![a, b, c]).await);
         assert_eq!(hydration.counts().resets, 0);
         assert_eq!(hydration.collections().len(), 3);
@@ -3317,8 +3336,8 @@ mod tests {
         );
         assert_eq!(hydration.counts().resets, 1);
         assert_eq!(answer(&hydration), fresh(vec![a, c]).await);
-        assert!(hydration.roots().contains(&descriptors[2]));
-        assert!(!hydration.roots().contains(&descriptors[1]));
+        assert!(hydration.roots().get(&descriptors[2]).is_some());
+        assert!(hydration.roots().get(&descriptors[1]).is_none());
         let hydration = hydration.advance(&snapshot, &[]).await.unwrap();
         assert_eq!(hydration.counts().resets, 2);
         assert!(hydration.roots().is_empty() && hydration.missing().is_empty());
@@ -3570,7 +3589,7 @@ mod tests {
         );
         assert_eq!(hydration.roots().len(), 7);
         // The damaged root is held; only the root no blob backs is missing.
-        assert_eq!(hydration.missing(), &BTreeSet::from([late_handle]));
+        assert_eq!(hydration.missing(), &hash_patch([late_handle]));
 
         pile.put::<UnknownBlob, _>(late).unwrap();
         let after = counted(pile.snapshot().unwrap());
@@ -3769,8 +3788,8 @@ mod tests {
         length: u64,
         collections: &[CollectionHandle],
     ) -> (
-        BTreeSet<RawHash>,
-        BTreeSet<RawHash>,
+        PATCH<32, IdentitySchema>,
+        PATCH<32, IdentitySchema>,
         Vec<Option<BTreeSet<RawHash>>>,
     ) {
         let mut fresh = Pile::open_prefix(path, length).unwrap();
@@ -3839,7 +3858,7 @@ mod tests {
         let counts = hydration.counts();
         assert_eq!((counts.advances, counts.resets), (steps, 0));
         assert_eq!(counts.arrived, 1, "the late root was missing, then arrived");
-        assert_eq!(hydration.missing, BTreeSet::from([[0xab; 32]]));
+        assert_eq!(hydration.missing, hash_patch([[0xab; 32]]));
         let (roots, missing, held) = read_at_once(path.path(), length, &collections).await;
         assert_eq!((&hydration.roots, &hydration.missing), (&roots, &missing));
         assert!(held.iter().all(Option::is_some), "every held set is known");
@@ -3874,7 +3893,7 @@ mod tests {
         );
         assert_eq!(
             (stats.replication.roots, stats.replication.pending),
-            (roots.len(), 1)
+            (roots.len() as usize, 1)
         );
         peer.into_store().close().unwrap();
     }
@@ -3957,14 +3976,14 @@ mod tests {
         let with = store.snapshot().unwrap();
         let without = without.snapshot().unwrap();
         let hydration = Hydration::new().advance(&with, &selection).await.unwrap();
-        assert!(hydration.roots.contains(&removed));
+        assert!(hydration.roots.get(&removed).is_some());
         take_counts();
         let hydration = hydration.advance(&without, &selection).await.unwrap();
         assert_eq!(RESETS.get(), 1);
         assert_eq!(take_counts(), (3, 1), "reset, then every root read again");
         assert_eq!(
             hydration.roots,
-            BTreeSet::from([descriptor, metadata, kept]),
+            hash_patch([descriptor, metadata, kept]),
             "a root only the removed record named is gone"
         );
         assert_eq!(hydration.counts().resets, 1);
@@ -3995,8 +4014,12 @@ mod tests {
             .await
             .unwrap();
         let (reads, _) = take_counts();
-        assert_eq!(reads, 2 * fresh.roots.len(), "the reset reread every root");
-        assert!(hydration.roots.contains(&extra));
+        assert_eq!(
+            reads,
+            2 * (fresh.roots.len() as usize),
+            "the reset reread every root"
+        );
+        assert!(hydration.roots.get(&extra).is_some());
         assert_eq!(
             (&hydration.roots, &hydration.missing),
             (&fresh.roots, &fresh.missing)
