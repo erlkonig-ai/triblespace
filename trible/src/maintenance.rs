@@ -20,7 +20,8 @@ use triblespace_core::blob::{Blob, TryFromBlob};
 use triblespace_core::collection::records::{CollectionHandle, CollectionRecord};
 use triblespace_core::collection::CollectionRead;
 use triblespace_core::collection::{
-    descriptor, Collection, CollectionRecordSelector, CollectionStoreExt, Mappings,
+    descriptor, AttachmentLimit, CanonicalAttachment, Collection, CollectionRecordSelector,
+    CollectionStoreExt, Mappings,
 };
 #[cfg(test)]
 use triblespace_core::collection::{grant_collection_read, AdmissionPolicy, CollectionPolicy};
@@ -222,6 +223,7 @@ pub struct Driver<R, M = ()> {
     registered: M,
     dependencies: bool,
     backend: SuccinctBackend,
+    attachment_limit: AttachmentLimit,
     state: MaintenanceState<R>,
     baseline: Option<R>,
     catch_up: bool,
@@ -267,6 +269,7 @@ impl<R: StoreSnapshot> Driver<R> {
             dependencies,
             backend,
             registered: (),
+            attachment_limit: AttachmentLimit::SourceBytes(8 * 1024 * 1024),
             state: MaintenanceState::default(),
             baseline: None,
             catch_up: true,
@@ -290,6 +293,7 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             registered: (self.registered, registered),
             dependencies: self.dependencies,
             backend: self.backend,
+            attachment_limit: self.attachment_limit,
             state: self.state,
             baseline: self.baseline,
             catch_up: self.catch_up,
@@ -297,6 +301,15 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             passes: self.passes,
             telemetry: self.telemetry,
         }
+    }
+
+    /// Input bytes allowed per attached target per tick. The default is 8 MiB.
+    /// A target spends its own allowance, then the pass visits other targets;
+    /// completed ATTACHes make the next tick continue the remaining backlog.
+    pub fn with_attachment_limit(mut self, limit: AttachmentLimit) -> Self {
+        self.attachment_limit = limit;
+        self.catch_up = true;
+        self
     }
 
     /// The registered mappings.
@@ -309,12 +322,8 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
     /// pass even if no input changed; an unchanged one changes nothing.
     pub fn retarget(&mut self, targets: impl IntoIterator<Item = Target>) {
         let references: Vec<Reference> = targets.into_iter().map(Reference::Native).collect();
-        let label = |references: &[Reference]| {
-            references
-                .iter()
-                .map(Reference::label)
-                .collect::<Vec<_>>()
-        };
+        let label =
+            |references: &[Reference]| references.iter().map(Reference::label).collect::<Vec<_>>();
         if label(&references) != label(&self.references) {
             self.references = references;
             self.catch_up = true;
@@ -370,6 +379,7 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             signer,
             self.dependencies,
             self.backend,
+            self.attachment_limit,
             &self.registered,
             &mut self.state,
             self.telemetry.as_mut(),
@@ -437,6 +447,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
     attached: bool,
     signer: &SigningKey,
     succinct_backend: SuccinctBackend,
+    attachment_limit: AttachmentLimit,
     registered: &M,
 ) -> Result<S::Snapshot> {
     use triblespace_core::collection::latest::LatestBlob;
@@ -449,6 +460,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
         snapshot: &S::Snapshot,
         handle: CollectionHandle,
         signer: &SigningKey,
+        limit: AttachmentLimit,
     ) -> Result<S::Snapshot>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
@@ -457,7 +469,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
     {
         let collection: Collection<T> = Collection::open(snapshot, handle)
             .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
-        pile.maintain_attached(collection, signer)
+        pile.maintain_attached_limited_with::<CanonicalAttachment<T>>(collection, signer, limit)
             .await
             .map_err(|error| anyhow!("maintain attached collection: {error}"))
     }
@@ -466,7 +478,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
     // representation's canonical one, which would refuse it.
     if let Some(algorithm) = algorithm.filter(|algorithm| registered.runs(*algorithm)) {
         return registered
-            .maintain(pile, snapshot, handle, algorithm, signer)
+            .maintain_limited(pile, snapshot, handle, algorithm, signer, attachment_limit)
             .await
             .map_err(|error| anyhow!("maintain registered collection: {error}"));
     }
@@ -477,27 +489,43 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
                 let collection = Collection::<SuccinctArchiveBlob>::open(snapshot, handle)
                     .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
                 return pile
-                    .maintain_attached_with::<triblespace_gpu::CudaSuccinctMapping>(
-                        collection, signer,
+                    .maintain_attached_limited_with::<triblespace_gpu::CudaSuccinctMapping>(
+                        collection,
+                        signer,
+                        attachment_limit,
                     )
                     .await
                     .map_err(|error| anyhow!("maintain CUDA Succinct attachments: {error}"));
             }
             #[cfg(not(feature = "succinct-cuda"))]
             succinct_backend.check_available()?;
-            attach::<S, SuccinctArchiveBlob>(pile, snapshot, handle, signer).await
+            attach::<S, SuccinctArchiveBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id() {
-            attach::<S, Rank9AcceleratedSuccinctArchiveBlob>(pile, snapshot, handle, signer).await
+            attach::<S, Rank9AcceleratedSuccinctArchiveBlob>(
+                pile,
+                snapshot,
+                handle,
+                signer,
+                attachment_limit,
+            )
+            .await
         } else if representation == <EntityIdSetBlob as MetaDescribe>::id() {
-            attach::<S, EntityIdSetBlob>(pile, snapshot, handle, signer).await
+            attach::<S, EntityIdSetBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <LatestBlob as MetaDescribe>::id() {
-            attach::<S, LatestBlob>(pile, snapshot, handle, signer).await
+            attach::<S, LatestBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <LwwRegisterBlob as MetaDescribe>::id() {
-            attach::<S, LwwRegisterBlob>(pile, snapshot, handle, signer).await
+            attach::<S, LwwRegisterBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <triblespace_paths::PathSummaryBlob as MetaDescribe>::id() {
-            attach::<S, triblespace_paths::PathSummaryBlob>(pile, snapshot, handle, signer).await
+            attach::<S, triblespace_paths::PathSummaryBlob>(
+                pile,
+                snapshot,
+                handle,
+                signer,
+                attachment_limit,
+            )
+            .await
         } else if representation == <PortableBM25Blob as MetaDescribe>::id() {
-            attach::<S, PortableBM25Blob>(pile, snapshot, handle, signer).await
+            attach::<S, PortableBM25Blob>(pile, snapshot, handle, signer, attachment_limit).await
         } else {
             Err(anyhow!(
                 "attached representation {representation:X} is not implemented by this binary; \
@@ -787,6 +815,7 @@ async fn maintenance_pass_observed<S: Store + AsyncBlobStoreAcquire + Send>(
         signer,
         dependencies,
         succinct_backend,
+        AttachmentLimit::SourceBytes(8 * 1024 * 1024),
         &(),
         state,
         telemetry,
@@ -801,6 +830,7 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
     signer: &SigningKey,
     dependencies: bool,
     succinct_backend: SuccinctBackend,
+    attachment_limit: AttachmentLimit,
     registered: &impl Mappings,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
@@ -815,6 +845,7 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
         signer,
         dependencies,
         succinct_backend,
+        attachment_limit,
         registered,
         state,
         telemetry.as_deref_mut(),
@@ -837,6 +868,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
     signer: &SigningKey,
     dependencies: bool,
     succinct_backend: SuccinctBackend,
+    attachment_limit: AttachmentLimit,
     registered: &impl Mappings,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
@@ -979,6 +1011,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     attached,
                     signer,
                     succinct_backend,
+                    attachment_limit,
                     registered,
                 )
                 .await?;

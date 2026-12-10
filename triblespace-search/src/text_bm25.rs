@@ -49,7 +49,7 @@ use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::inline::{Inline, IntoInline, RawInline};
 use triblespace_core::macros::{attributes, entity};
 use triblespace_core::metadata::{self, MetaDescribe};
-use triblespace_core::repo::StoreRead;
+use triblespace_core::repo::{BlobStoreGet, BlobStoreMeta, StoreRead};
 use triblespace_core::trible::{Fragment, A_START, TRIBLE_LEN, V_START};
 
 use crate::portable_bm25::{PortableBM25Blob, PortableBM25Index};
@@ -175,6 +175,54 @@ fn fatal(message: impl Into<String>) -> CollectionOperationError {
     CollectionOperationError::Fatal(message.into())
 }
 
+/// Input cost for a text projection, measured before tokenizing. Uses metadata
+/// when resident; otherwise an exact-byte read lets acquiring readers provide
+/// a length without changing their frozen residency observation. Counts each
+/// selected payload once and stops once the allowance is exceeded. Missing text
+/// remains a dependency, never a zero-byte document. The ordinary text index
+/// and Archive's payload index share this pricing.
+pub fn text_input_bytes<R: BlobStoreMeta + BlobStoreGet>(
+    source: &Blob<SimpleArchive>,
+    attribute: Id,
+    reader: &R,
+    maximum: u64,
+) -> Result<u64, CollectionOperationError> {
+    let mut bytes = source.bytes.len() as u64;
+    let mut seen = BTreeSet::new();
+    for row in source.bytes.as_ref().chunks_exact(TRIBLE_LEN) {
+        if bytes > maximum {
+            break;
+        }
+        if row[A_START..V_START] != attribute[..] {
+            continue;
+        }
+        let raw: RawInline = row[V_START..].try_into().expect("32-byte value");
+        if !seen.insert(raw) {
+            continue;
+        }
+        let handle = Inline::<Handle<UTF8String>>::new(raw);
+        let length = match reader
+            .metadata(handle)
+            .map_err(|error| fatal(error.to_string()))?
+        {
+            Some(metadata) => metadata.length,
+            None => match reader.get::<Blob<UTF8String>, _>(handle) {
+                Ok(blob) => blob.bytes.len() as u64,
+                Err(error) if triblespace_core::repo::is_missing_blob(&error) => {
+                    return Err(CollectionOperationError::MissingDependency(Handle::<
+                        UTF8String,
+                    >::to_hash(
+                        handle
+                    )));
+                }
+                Err(error) => return Err(fatal(error.to_string())),
+            },
+        };
+        bytes = bytes.saturating_add(length);
+    }
+    Ok(bytes)
+}
+
 impl CollectionAttachment for PortableBM25Blob {
     type Argument = TextAttributeToBm25;
 
@@ -216,6 +264,16 @@ impl CollectionAttachment for PortableBM25Blob {
             attribute,
             tokenizer,
         })
+    }
+
+    fn input_bytes<R: StoreRead>(
+        argument: &Self::Argument,
+        node: &Blob<SimpleArchive>,
+        _siblings: &[CollectionData],
+        reader: &R,
+        maximum: u64,
+    ) -> Result<u64, CollectionOperationError> {
+        text_input_bytes(node, argument.attribute, reader, maximum)
     }
 
     fn map<R>(
@@ -334,6 +392,18 @@ impl AttachMapping for TextAttributeToBm25 {
         <PortableBM25Blob as CollectionAttachment>::bind(parent, attached)
     }
 
+    fn input_bytes<R: StoreRead>(
+        &self,
+        node: &Blob<SimpleArchive>,
+        siblings: &[CollectionData],
+        reader: &R,
+        maximum: u64,
+    ) -> Result<u64, CollectionOperationError> {
+        <PortableBM25Blob as CollectionAttachment>::input_bytes(
+            self, node, siblings, reader, maximum,
+        )
+    }
+
     fn map<R>(
         &self,
         node: &Blob<SimpleArchive>,
@@ -369,6 +439,58 @@ mod tests {
             facts.insert(&Trible::force(&entity, &attribute, &text));
         }
         facts
+    }
+
+    #[test]
+    fn input_cost_reads_exact_bytes_without_residency_metadata() {
+        use triblespace_core::blob::BlobEncoding;
+        use triblespace_core::inline::InlineEncoding;
+        use triblespace_core::repo::memoryrepo::MemoryRepoSnapshot;
+        use triblespace_core::repo::BlobMetadata;
+
+        // The acquiring-reader contract: residency is frozen, but an exact
+        // byte request can succeed. Pricing must not turn absence of metadata
+        // into a refusal to ask for those bytes.
+        struct Unadvertised(MemoryRepoSnapshot);
+        impl BlobStoreMeta for Unadvertised {
+            type MetaError = std::convert::Infallible;
+            fn metadata<E>(
+                &self,
+                _: Inline<Handle<E>>,
+            ) -> Result<Option<BlobMetadata>, Self::MetaError>
+            where
+                E: BlobEncoding + 'static,
+                Handle<E>: InlineEncoding,
+            {
+                Ok(None)
+            }
+        }
+        impl BlobStoreGet for Unadvertised {
+            type GetError<E: std::error::Error + Send + Sync + 'static> =
+                <MemoryRepoSnapshot as BlobStoreGet>::GetError<E>;
+            fn get<T, E>(&self, handle: Inline<Handle<E>>) -> Result<T, Self::GetError<T::Error>>
+            where
+                E: BlobEncoding + 'static,
+                T: TryFromBlob<E>,
+                Handle<E>: InlineEncoding,
+            {
+                self.0.get(handle)
+            }
+        }
+        let mut store = MemoryRepo::default();
+        let text = "long payload ".repeat(1024);
+        let handle = store.put::<UTF8String, _>(text.clone()).unwrap();
+        let attribute = metadata::description.id();
+        let source: Blob<SimpleArchive> =
+            text_facts(attribute, [(1, handle), (2, handle)]).to_blob();
+        let reader = Unadvertised(store.snapshot().unwrap());
+        let expected = source.bytes.len() as u64 + text.len() as u64;
+        assert_eq!(
+            text_input_bytes(&source, attribute, &reader, u64::MAX).unwrap(),
+            expected
+        );
+        assert!(text_input_bytes(&source, attribute, &reader, 1024).unwrap() > 1024);
+        assert!(reader.metadata(handle).unwrap().is_none());
     }
 
     #[test]

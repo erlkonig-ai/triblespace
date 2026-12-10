@@ -1996,6 +1996,28 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Self: Store + AsyncBlobStoreAcquire + Send,
         Handle<M::Target>: InlineEncoding,
     {
+        self.maintain_attached_limited_with::<M>(
+            attached,
+            signing_key,
+            super::AttachmentLimit::Full,
+        )
+    }
+
+    /// Maintain an attached collection with a fresh input-byte allowance.
+    /// Oversized merge nodes are descended, while one oversized foundation
+    /// can always progress. Earlier images are published before continuing.
+    /// The limit applies to attachments; parent compaction uses ordinary upkeep.
+    fn maintain_attached_limited_with<'a, M>(
+        &'a mut self,
+        attached: Collection<M::Target>,
+        signing_key: &'a SigningKey,
+        limit: super::AttachmentLimit,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        M: AttachMapping,
+        Self: Store + AsyncBlobStoreAcquire + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
         async move {
             super::exact_derived::acquire_attached_lineage(self, attached).await?;
             let snapshot = self.snapshot().map_err(|error| {
@@ -2008,7 +2030,7 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
                 self,
                 attached,
                 signing_key,
-                super::AttachmentLimit::Full,
+                limit,
             )
             .await?;
             self.snapshot().map_err(|error| {

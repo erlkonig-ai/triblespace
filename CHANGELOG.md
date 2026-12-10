@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Maintenance drivers spend a separate 8 MiB input allowance on each attached
+  target per tick, then visit the other targets. Cold indexes descend oversized
+  merged source nodes and resume from published ATTACHes on subsequent ticks.
+  One oversized indivisible foundation can still make progress. Text BM25 and
+  trigram mappings include referenced UTF-8 payload sizes in that allowance,
+  before tokenizing the texts. Explicit full maintenance remains
+  available; the allowance bounds input work, not heap usage or elapsed time.
+
 - `Peer::subscribe_snapshots()` streams the latest frozen backing-store
   snapshot to local consumers, including publications from incoming landing.
 

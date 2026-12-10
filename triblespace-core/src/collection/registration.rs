@@ -88,6 +88,23 @@ pub trait Mappings: Send + Sync {
     where
         S: Store + AsyncBlobStoreAcquire + Send;
 
+    /// Maintain with a per-target attachment allowance. Derived registrations
+    /// retain their own scheduling; attached registrations honor this limit.
+    fn maintain_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        algorithm: Id,
+        signer: &'a SigningKey,
+        _limit: super::AttachmentLimit,
+    ) -> Maintenance<'a, S>
+    where
+        S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        self.maintain(pile, snapshot, handle, algorithm, signer)
+    }
+
     /// When work these deferred (a bind that failed, a model that waits for
     /// the next pass) is due again, if any: a maintainer passes then even if
     /// the store has not changed.
@@ -181,6 +198,27 @@ impl<A: Mappings, B: Mappings> Mappings for (A, B) {
         }
     }
 
+    fn maintain_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        algorithm: Id,
+        signer: &'a SigningKey,
+        limit: super::AttachmentLimit,
+    ) -> Maintenance<'a, S>
+    where
+        S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        if self.0.runs(algorithm) {
+            self.0
+                .maintain_limited(pile, snapshot, handle, algorithm, signer, limit)
+        } else {
+            self.1
+                .maintain_limited(pile, snapshot, handle, algorithm, signer, limit)
+        }
+    }
+
     fn due(&self) -> Option<Instant> {
         match (self.0.due(), self.1.due()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -266,6 +304,25 @@ where
         let attached = Collection::<M::Target>::open(snapshot, handle)
             .map_err(|error| resolution("open attached collection descriptor", error));
         Box::pin(async move { pile.maintain_attached_with::<M>(attached?, signer).await })
+    }
+    fn maintain_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        _algorithm: Id,
+        signer: &'a SigningKey,
+        limit: super::AttachmentLimit,
+    ) -> Maintenance<'a, S>
+    where
+        S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        let attached = Collection::<M::Target>::open(snapshot, handle)
+            .map_err(|error| resolution("open attached collection descriptor", error));
+        Box::pin(async move {
+            pile.maintain_attached_limited_with::<M>(attached?, signer, limit)
+                .await
+        })
     }
 }
 

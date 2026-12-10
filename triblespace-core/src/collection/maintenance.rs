@@ -76,9 +76,10 @@ use super::{
 pub const MERGE_FAN_IN: usize = super::records::MERGE_INPUTS;
 
 /// Work allowed in one attachment upkeep operation, across acquisition retries.
-/// This bounds successful source bytes, not allocations or dependency/output
-/// bytes. An oversized merged node is descended; one oversized leaf may make
-/// progress when no image has yet succeeded. Failed mappings spend nothing.
+/// This bounds successful input bytes, including dependencies priced by the
+/// mapping, not allocations or output bytes. An oversized merged node is
+/// descended; one oversized leaf may progress when no image has yet succeeded.
+/// Failed mappings spend nothing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AttachmentLimit {
     #[default]
@@ -150,8 +151,25 @@ where
     let input: Blob<SimpleArchive> = reader.get(handle).map_err(|error| {
         CollectionRealizationError::storage("load a parent node to attach", error)
     })?;
+    let bytes = match budget.limit {
+        AttachmentLimit::Full => metadata.length,
+        AttachmentLimit::SourceBytes(maximum) => {
+            match mapping.input_bytes(
+                &input,
+                siblings,
+                reader,
+                maximum.saturating_sub(budget.spent),
+            ) {
+                Ok(bytes) => bytes.max(metadata.length),
+                Err(error) => return Ok(AttachmentImage::Rejected(error)),
+            }
+        }
+    };
+    if !budget.permits(bytes, has_finer) {
+        return Ok(AttachmentImage::Deferred);
+    }
     Ok(match mapping.map(&input, siblings, reader) {
-        Ok(image) => AttachmentImage::Ready(metadata.length, image),
+        Ok(image) => AttachmentImage::Ready(bytes, image),
         Err(error) => AttachmentImage::Rejected(error),
     })
 }
