@@ -1,0 +1,186 @@
+//! How much work one resumable call may do, and whether it left any.
+//!
+//! Pile replay ([`PileFile::refresh_step`](crate::repo::pile::PileFile::refresh_step)),
+//! attachment upkeep
+//! ([`CollectionStoreExt::ensure_attached_limited`](crate::collection::CollectionStoreExt::ensure_attached_limited))
+//! and derived upkeep
+//! ([`CollectionStoreExt::maintain_limited_with`](crate::collection::CollectionStoreExt::maintain_limited_with))
+//! each do their work in whole units: a pile record, an attachment image, a
+//! derived leaf. Each takes a [`Budget`] and returns a [`Progress`]. The
+//! caller chooses how much to do; the result says whether a later call has
+//! useful work left.
+//!
+//! One rule holds for all of them: the first unit of a call always runs, so a
+//! call with work to do makes progress. After that a unit starts only while
+//! the budget allows it. A budget is checked before each unit, never inside
+//! one, so one large unit can take longer than a time budget.
+
+use std::time::Duration;
+
+use crate::clock::{mono_now, Mono};
+
+/// How much work one resumable call may do.
+///
+/// The first unit of a call always runs. After it:
+/// - `Full` runs every unit.
+/// - `SourceBytes(n)` starts a unit only if its source bytes fit in what is
+///   left of `n`. A unit that does not fit is skipped; a smaller one may
+///   still run. Source bytes are what the work reads (pile bytes replayed,
+///   input bytes mapped), not memory and not bytes written.
+/// - `Time(d)` starts a unit only while less than `d` has passed since the
+///   call started ([`crate::clock`] time). Once it stops a call, it stops it
+///   for the rest of it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Budget {
+    /// Do all the work.
+    #[default]
+    Full,
+    /// Bound the source bytes of the units after the first.
+    SourceBytes(u64),
+    /// Bound the time spent, checked before each unit after the first.
+    Time(Duration),
+}
+
+/// Whether a bounded call left useful work for a later one.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    /// Nothing this operation can do is left.
+    Complete,
+    /// The budget stopped the call with work left; call again to continue.
+    Partial,
+}
+
+impl Progress {
+    /// Whether nothing is left.
+    pub fn is_complete(self) -> bool {
+        self == Self::Complete
+    }
+}
+
+/// One call's budget and what it has spent. Kept across the passes of one
+/// call: an acquisition retry is the same call.
+pub(crate) struct Meter {
+    budget: Budget,
+    started: Option<Mono>,
+    source_bytes: u64,
+    units: u64,
+    stopped: bool,
+    deferred: bool,
+}
+
+impl Meter {
+    pub(crate) fn new(budget: Budget) -> Self {
+        Self {
+            budget,
+            // Only a time budget reads the clock, through the clock seam so
+            // a simulation's virtual time drives it.
+            started: matches!(budget, Budget::Time(_)).then(mono_now),
+            source_bytes: 0,
+            units: 0,
+            stopped: false,
+            deferred: false,
+        }
+    }
+
+    /// May a unit of `bytes` source bytes start? `has_finer`: smaller units
+    /// cover the same work, so declining this one defers nothing (the caller
+    /// descends to them), and under a byte budget the first-unit exception
+    /// does not apply to it.
+    pub(crate) fn permits(&mut self, bytes: u64, has_finer: bool) -> bool {
+        let first = self.units == 0;
+        let permitted = match self.budget {
+            Budget::Full => true,
+            Budget::SourceBytes(maximum) => {
+                bytes <= maximum.saturating_sub(self.source_bytes) || (first && !has_finer)
+            }
+            Budget::Time(limit) => {
+                if !first && !self.stopped {
+                    self.stopped = self
+                        .started
+                        .is_some_and(|started| started.elapsed() >= limit);
+                }
+                first || !self.stopped
+            }
+        };
+        if !permitted && !has_finer {
+            self.deferred = true;
+        }
+        permitted
+    }
+
+    /// Record one completed unit of `bytes` source bytes.
+    pub(crate) fn spend(&mut self, bytes: u64) {
+        self.source_bytes = self.source_bytes.saturating_add(bytes);
+        self.units += 1;
+    }
+
+    /// Whether a unit the budget declined is left for a later call.
+    pub(crate) fn progress(&self) -> Progress {
+        if self.deferred {
+            Progress::Partial
+        } else {
+            Progress::Complete
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_unit_always_runs() {
+        for budget in [Budget::SourceBytes(0), Budget::Time(Duration::ZERO)] {
+            let mut meter = Meter::new(budget);
+            assert!(meter.permits(100, false), "{budget:?}");
+            meter.spend(100);
+            assert!(!meter.permits(1, false), "{budget:?}");
+            assert_eq!(meter.progress(), Progress::Partial, "{budget:?}");
+        }
+    }
+
+    #[test]
+    fn source_bytes_skip_what_does_not_fit_and_take_what_does() {
+        let mut meter = Meter::new(Budget::SourceBytes(10));
+        assert!(meter.permits(6, false));
+        meter.spend(6);
+        assert!(!meter.permits(5, false));
+        assert!(meter.permits(4, false));
+        meter.spend(4);
+        assert_eq!(meter.progress(), Progress::Partial);
+    }
+
+    #[test]
+    fn a_unit_with_finer_alternatives_descends_and_defers_nothing() {
+        let mut meter = Meter::new(Budget::SourceBytes(10));
+        assert!(!meter.permits(11, true), "no first-unit exception");
+        assert_eq!(meter.progress(), Progress::Complete);
+    }
+
+    #[test]
+    fn time_stays_stopped_once_it_stops() {
+        let mut meter = Meter::new(Budget::Time(Duration::from_secs(3600)));
+        assert!(meter.permits(1, false));
+        meter.spend(1);
+        assert!(meter.permits(1, false));
+        meter.spend(1);
+        assert_eq!(meter.progress(), Progress::Complete);
+        let mut meter = Meter::new(Budget::Time(Duration::ZERO));
+        assert!(meter.permits(1, false));
+        meter.spend(1);
+        assert!(!meter.permits(1, false));
+        assert!(!meter.permits(1, false));
+        assert_eq!(meter.progress(), Progress::Partial);
+    }
+
+    #[test]
+    fn full_runs_everything_and_completes() {
+        let mut meter = Meter::new(Budget::Full);
+        for _ in 0..3 {
+            assert!(meter.permits(u64::MAX, false));
+            meter.spend(u64::MAX);
+        }
+        assert_eq!(meter.progress(), Progress::Complete);
+    }
+}

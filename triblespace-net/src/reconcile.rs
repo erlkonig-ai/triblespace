@@ -17,6 +17,7 @@ use std::time::Duration;
 use anybytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
 use triblespace_core::blob::encodings::UnknownBlob;
+use triblespace_core::budget::{Budget, Progress};
 use triblespace_core::collection::coverage::Coverage;
 use triblespace_core::collection::covered::{Covered, CoveredSnapshot};
 use triblespace_core::collection::held::HeldSource;
@@ -586,13 +587,13 @@ fn hydration_references(
     references.into_iter()
 }
 
-/// Bytes of pile replayed per [`climb`] step at a daemon's startup. Replay
+/// Pile replayed per [`climb`] step at a daemon's startup. Replay
 /// does not read blob payloads, so a step's replay is short; what the step
 /// then reads for hydration is about the payload of the roots its own records
 /// name, which in file order sit in the same step or an earlier one.
-pub const CLIMB_STEP_BYTES: u64 = 1 << 30;
+pub const CLIMB_STEP: Budget = Budget::SourceBytes(1 << 30);
 
-/// Replay `pile` to the end of its file in steps of about `step_bytes`, and
+/// Replay `pile` to the end of its file in steps within `step`, and
 /// advance one [`Hydration`] from empty through a snapshot of every prefix,
 /// each with the collections `selection` names in it.
 ///
@@ -613,9 +614,9 @@ pub const CLIMB_STEP_BYTES: u64 = 1 << 30;
 /// `Covered<Repairing<PileFile>>` ([`Repairing`](crate::peer::Repairing)).
 pub async fn climb<S, E>(
     pile: &mut Covered<S>,
-    step_bytes: u64,
+    step: Budget,
     mut selection: impl FnMut(&CoveredSnapshot<S::Snapshot>) -> Result<Vec<CollectionHandle>, E>,
-    mut on_step: impl FnMut(&Hydration<CoveredSnapshot<S::Snapshot>>, bool),
+    mut on_step: impl FnMut(&Hydration<CoveredSnapshot<S::Snapshot>>, Progress),
 ) -> anyhow::Result<Hydration<CoveredSnapshot<S::Snapshot>>>
 where
     S: SnapshotStep,
@@ -625,11 +626,11 @@ where
 {
     let mut hydration = Hydration::new();
     loop {
-        let (snapshot, reached_end) = pile.snapshot_step(step_bytes)?;
+        let (snapshot, progress) = pile.snapshot_step(step)?;
         let collections = selection(&snapshot).map_err(Into::into)?;
         hydration = hydration.advance(&snapshot, &collections).await?;
-        on_step(&hydration, reached_end);
-        if reached_end {
+        on_step(&hydration, progress);
+        if progress.is_complete() {
             return Ok(hydration);
         }
         tokio::task::yield_now().await;
@@ -3821,7 +3822,8 @@ mod tests {
         let mut hydration = Hydration::new();
         let mut steps = 0;
         loop {
-            let (snapshot, reached_end) = pile.snapshot_step(700).unwrap();
+            let (snapshot, progress) = pile.snapshot_step(Budget::SourceBytes(700)).unwrap();
+            let reached_end = progress.is_complete();
             steps += 1;
             hydration = hydration
                 .advance(&snapshot, &written(&snapshot, &collections))
@@ -3869,7 +3871,7 @@ mod tests {
         let mut pile = Pile::open(path.path()).unwrap();
         let climbed = climb(
             &mut pile,
-            700,
+            Budget::SourceBytes(700),
             |snapshot| Ok::<_, std::convert::Infallible>(written(snapshot, &collections)),
             |_, _| {},
         )
@@ -3930,7 +3932,8 @@ mod tests {
         let mut known_before_end = Vec::new();
         let held = loop {
             // One record per step.
-            let (snapshot, reached_end) = pile.snapshot_step(1).unwrap();
+            let (snapshot, progress) = pile.snapshot_step(Budget::SourceBytes(1)).unwrap();
+            let reached_end = progress.is_complete();
             steps += 1;
             let held = held_sets(&snapshot, &collections);
             if reached_end {
@@ -3993,7 +3996,7 @@ mod tests {
         let mut pile = Pile::open(path.path()).unwrap();
         let hydration = climb(
             &mut pile,
-            1 << 20,
+            Budget::SourceBytes(1 << 20),
             |_| Ok::<_, std::convert::Infallible>(collections.clone()),
             |_, _| {},
         )

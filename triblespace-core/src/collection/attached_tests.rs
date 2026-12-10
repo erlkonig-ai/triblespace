@@ -50,6 +50,22 @@ fn upkeep_with<M: super::AttachMapping>(
     key: &SigningKey,
     bytes: u64,
 ) -> Result<usize, CollectionRealizationError> {
+    budgeted::<M>(
+        store,
+        target,
+        key,
+        crate::budget::Budget::SourceBytes(bytes),
+    )
+    .map(|(added, _)| added)
+}
+
+/// Durable ATTACH additions of one bounded call, and what it says is left.
+fn budgeted<M: super::AttachMapping>(
+    store: &mut MemoryRepo,
+    target: Collection<M::Target>,
+    key: &SigningKey,
+    budget: crate::budget::Budget,
+) -> Result<(usize, crate::budget::Progress), CollectionRealizationError> {
     let maps = |store: &mut MemoryRepo| {
         store
             .snapshot()
@@ -60,12 +76,8 @@ fn upkeep_with<M: super::AttachMapping>(
             .count()
     };
     let before = maps(store);
-    block_on(store.ensure_attached_limited_with::<M>(
-        target,
-        key,
-        super::AttachmentLimit::SourceBytes(bytes),
-    ))?;
-    Ok(maps(store) - before)
+    let (_, progress) = block_on(store.ensure_attached_limited_with::<M>(target, key, budget))?;
+    Ok((maps(store) - before, progress))
 }
 
 fn upkeep<T: CollectionAttachment>(
@@ -1828,6 +1840,52 @@ fn bounded_upkeep_is_the_next_reads_cover() {
     );
 }
 
+/// A time budget on attachment upkeep: the first image of a call always
+/// runs, a spent budget defers the rest, and the call says so.
+#[test]
+fn a_time_budget_attaches_one_image_per_call_once_spent() {
+    use crate::budget::{Budget, Progress};
+    let (mut store, root, attached) = succinct_root("time-bounded");
+    for n in 1..=3 {
+        commit(&mut store, root, row(n, 1, 1));
+    }
+    let spent = Budget::Time(std::time::Duration::ZERO);
+    for (left, progress) in [
+        (2, Progress::Partial),
+        (1, Progress::Partial),
+        (0, Progress::Complete),
+    ] {
+        assert_eq!(
+            budgeted::<super::CanonicalAttachment<SuccinctArchiveBlob>>(
+                &mut store,
+                attached,
+                &host(),
+                spent
+            )
+            .unwrap(),
+            (1, progress)
+        );
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.attached(attached).unwrap().residual().len(), left);
+    }
+
+    let (mut store, root, attached) = succinct_root("time-ample");
+    for n in 1..=3 {
+        commit(&mut store, root, row(n, 1, 1));
+    }
+    let ample = Budget::Time(std::time::Duration::from_secs(3600));
+    assert_eq!(
+        budgeted::<super::CanonicalAttachment<SuccinctArchiveBlob>>(
+            &mut store,
+            attached,
+            &host(),
+            ample
+        )
+        .unwrap(),
+        (3, Progress::Complete)
+    );
+}
+
 #[test]
 fn bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves() {
     let (mut store, root, attached) = succinct_root("bounded-frontier");
@@ -1840,10 +1898,25 @@ fn bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves() {
     let merged: Vec<_> = coverage.frontier(root.handle()).collect();
     assert_eq!(merged.len(), 1);
     assert!(!foundations.contains(&merged[0]));
+    let zero = crate::budget::Budget::SourceBytes(0);
     for left in (0..8).rev() {
         // Even at zero bytes, one leaf advances; the oversized merge itself
         // is never built under this policy, including after all leaves exist.
-        assert_eq!(upkeep(&mut store, attached, &host(), 0).unwrap(), 1);
+        // Its finer nodes cover it, so it is not reported as work left.
+        let (added, progress) = budgeted::<super::CanonicalAttachment<SuccinctArchiveBlob>>(
+            &mut store,
+            attached,
+            &host(),
+            zero,
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        let left_over = if left > 0 {
+            crate::budget::Progress::Partial
+        } else {
+            crate::budget::Progress::Complete
+        };
+        assert_eq!(progress, left_over, "{left} leaves left");
         let snapshot = store.snapshot().unwrap();
         assert_eq!(snapshot.attached(attached).unwrap().residual().len(), left);
         for record in snapshot.records().unwrap() {
@@ -1852,7 +1925,16 @@ fn bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves() {
             }
         }
     }
-    assert_eq!(upkeep(&mut store, attached, &host(), 0).unwrap(), 0);
+    assert_eq!(
+        budgeted::<super::CanonicalAttachment<SuccinctArchiveBlob>>(
+            &mut store,
+            attached,
+            &host(),
+            zero
+        )
+        .unwrap(),
+        (0, crate::budget::Progress::Complete)
+    );
     assert_eq!(before.attached(attached).unwrap().residual().len(), 8);
     // The unchanged default still maps the frontier when explicitly asked.
     let full = block_on(store.ensure_attached(attached, &host())).unwrap();
@@ -1873,7 +1955,7 @@ fn staged_upkeep_requires_publication_and_preserves_scope() {
             &snapshot,
             attached,
             &host(),
-            super::AttachmentLimit::SourceBytes(0),
+            crate::budget::Budget::SourceBytes(0),
         )
         .unwrap()
     };

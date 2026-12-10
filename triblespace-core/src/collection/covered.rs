@@ -661,12 +661,13 @@ where
     S: SnapshotStep,
     S::Snapshot: HeldSource,
 {
-    /// One step of a climb: replay at most about `max_bytes` more of the
-    /// store ([`SnapshotStep`]; for a pile,
+    /// One step of a climb: replay more of the store within `budget`
+    /// ([`SnapshotStep`]; for a pile,
     /// [`PileFile::refresh_step`](crate::repo::pile::PileFile::refresh_step))
     /// and hand out a snapshot of exactly that prefix, as
-    /// [`SnapshotSource::snapshot`] would hand out the whole file. The flag
-    /// says whether this step reached the end of the file it observed.
+    /// [`SnapshotSource::snapshot`] would hand out the whole file.
+    /// [`Progress::Complete`](crate::budget::Progress::Complete) says this
+    /// step reached the end of the file it observed.
     ///
     /// Every step is an ordinary snapshot of one lineage: the coverage memo
     /// catches up by difference, as between any two snapshots. The held sets
@@ -679,10 +680,10 @@ where
     /// because of them, nor the closures the held sets compute.
     pub fn snapshot_step(
         &mut self,
-        max_bytes: u64,
-    ) -> Result<(CoveredSnapshot<S::Snapshot>, bool), S::SnapshotError> {
-        let (now, reached_end) = self.inner.snapshot_step(max_bytes)?;
-        Ok((self.observe(now, reached_end), reached_end))
+        budget: crate::budget::Budget,
+    ) -> Result<(CoveredSnapshot<S::Snapshot>, crate::budget::Progress), S::SnapshotError> {
+        let (now, progress) = self.inner.snapshot_step(budget)?;
+        Ok((self.observe(now, progress.is_complete()), progress))
     }
 }
 

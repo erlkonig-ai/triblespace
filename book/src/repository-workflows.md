@@ -666,8 +666,12 @@ encoding with a different algorithm. Keep the handle returned by registration
 to select the attachment cover from a snapshot.
 
 Foreground writers use the existing `ensure_attached` operation, or its
-`ensure_attached_limited` / `ensure_attached_limited_with` forms with an
-`AttachmentLimit`. The original calls default to `Full`. `SourceBytes(n)`
+`ensure_attached_limited` / `ensure_attached_limited_with` forms with a
+`budget::Budget`. They return the snapshot and a `budget::Progress`:
+`Partial` when the budget left an image to build, `Complete` otherwise. The
+same `Budget` bounds pile replay (`PileFile::refresh_step`) and derived upkeep
+(`maintain_limited_with`). The original calls use `Full`. `Time(d)` starts no
+image after `d` has passed since the call began. `SourceBytes(n)`
 counts successfully mapped source bytes across acquisition retries, not failed
 attempts. An oversized merged node is descended to finer nodes. One first
 successful leaf may exceed the limit, including a zero limit, so it cannot

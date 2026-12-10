@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- One bounded-work interface: `budget::Budget` (`Full`, `SourceBytes(n)`,
+  `Time(d)`) and `budget::Progress` (`Complete`, `Partial`). Pile replay
+  (`PileFile::refresh_step`, `SnapshotStep::snapshot_step`), attachment upkeep
+  (`ensure_attached_limited(_with)`, `prepare_attached(_with)`) and derived
+  upkeep (`maintain_limited_with`) take a `Budget` and report a `Progress`.
+  The first unit of a call always runs; a byte budget counts source bytes and
+  is asked before each unit with its size. Removed: `AttachmentLimit`,
+  `refresh_step(max_bytes) -> bool`, `maintain_until_with`'s stop closure
+  (renamed `maintain_limited_with`), and `CLIMB_STEP_BYTES` (now
+  `CLIMB_STEP: Budget`). `refresh_step(SourceBytes(0))` now replays one
+  record instead of none.
+
 - `Peer::subscribe_snapshots()` streams the latest frozen backing-store
   snapshot to local consumers, including publications from incoming landing.
 

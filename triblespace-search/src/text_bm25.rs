@@ -1027,10 +1027,10 @@ mod tests {
         let view = attached.view::<TextView>().unwrap();
         assert_eq!(view.query().unwrap().doc_count(), 0);
 
-        let pending = futures::executor::block_on(store.ensure_attached_limited(
+        let (pending, _) = futures::executor::block_on(store.ensure_attached_limited(
             target,
             &key,
-            triblespace_core::collection::AttachmentLimit::SourceBytes(0),
+            triblespace_core::budget::Budget::SourceBytes(0),
         ))
         .unwrap();
         assert_eq!(pending.attached(target).unwrap().residual().len(), 1);
@@ -1043,12 +1043,13 @@ mod tests {
         );
         let view = arrived.view::<TextView>().unwrap();
         assert_eq!(view.query().unwrap().doc_count(), 0);
-        futures::executor::block_on(store.ensure_attached_limited(
+        let (_, progress) = futures::executor::block_on(store.ensure_attached_limited(
             target,
             &key,
-            triblespace_core::collection::AttachmentLimit::SourceBytes(0),
+            triblespace_core::budget::Budget::SourceBytes(0),
         ))
         .unwrap();
+        assert!(progress.is_complete());
         let after = store.snapshot().unwrap();
         assert!(
             !attached.is_current(&after),

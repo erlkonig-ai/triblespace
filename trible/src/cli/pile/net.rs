@@ -586,7 +586,7 @@ fn run_sync(
                 stopped = &mut stop => stopped.map(|()| None).map_err(anyhow::Error::from),
                 climbed = triblespace_net::reconcile::climb(
                     &mut pile,
-                    triblespace_net::reconcile::CLIMB_STEP_BYTES,
+                    triblespace_net::reconcile::CLIMB_STEP,
                     |snapshot| {
                         selected_in(snapshot, authority)
                             .map(|selected| selected.into_iter().collect())
@@ -1290,7 +1290,7 @@ mod tests {
         use triblespace_core::repo::pile::{PileRecordContent, PileRecords};
         use triblespace_core::repo::{BlobStoreGet, BlobStorePut, StorageFlush};
         use triblespace_net::peer::{Peer, PeerConfig};
-        use triblespace_net::reconcile::{climb, ReplicationMode, CLIMB_STEP_BYTES};
+        use triblespace_net::reconcile::{climb, ReplicationMode, CLIMB_STEP};
 
         let blob = |bytes: Vec<u8>| Blob::<UnknownBlob>::new(Bytes::from_source(bytes));
         // More than a snapshot reads of a building collection itself
@@ -1377,7 +1377,7 @@ mod tests {
         let climbed = runtime
             .block_on(climb(
                 &mut custody,
-                CLIMB_STEP_BYTES,
+                CLIMB_STEP,
                 |_| Ok::<_, std::convert::Infallible>(vec![collection]),
                 |_, _| {},
             ))

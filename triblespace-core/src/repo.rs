@@ -649,15 +649,16 @@ pub trait SnapshotSource {
 /// Each step hands out an ordinary snapshot, an append to the previous one,
 /// so a consumer that advances by snapshot difference reaches the same
 /// answer as from one [`SnapshotSource::snapshot`] of the end, without any
-/// one step replaying more than about `max_bytes`.
+/// one step replaying more than its [`Budget`](crate::budget::Budget)
+/// allows.
 pub trait SnapshotStep: SnapshotSource {
-    /// Reobserve at most about `max_bytes` more and freeze exactly that
-    /// prefix. The flag says whether this step reached the end the store
-    /// observed.
+    /// Reobserve more within `budget` and freeze exactly that prefix.
+    /// [`Progress::Complete`](crate::budget::Progress::Complete) says this
+    /// step reached the end the store observed.
     fn snapshot_step(
         &mut self,
-        max_bytes: u64,
-    ) -> Result<(Self::Snapshot, bool), Self::SnapshotError>;
+        budget: crate::budget::Budget,
+    ) -> Result<(Self::Snapshot, crate::budget::Progress), Self::SnapshotError>;
 }
 
 /// Immutable snapshot type produced by `S`.

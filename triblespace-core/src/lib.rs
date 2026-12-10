@@ -22,6 +22,8 @@ pub mod attestation;
 pub mod attribute;
 /// Blob storage, schemas, and conversion traits.
 pub mod blob;
+/// How much work one resumable call may do, and whether it left any.
+pub mod budget;
 /// Store-independent, blob-native capability claims and proofs.
 pub mod capability;
 /// Attribute definition and usage metadata.
