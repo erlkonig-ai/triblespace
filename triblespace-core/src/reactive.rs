@@ -68,7 +68,6 @@ use crate::prelude::inlineencodings::Handle;
 use crate::prelude::*;
 use crate::query::equalityconstraint::EqualityConstraint;
 use crate::query::register::{resolve, ObservationOrder};
-use crate::query::unionconstraint::UnionConstraint;
 use crate::query::{Constraint, Query};
 use crate::trible::{build_intrinsic_entity, Fragment, IntrinsicEntityRow, Trible, TribleSet};
 
@@ -610,7 +609,10 @@ struct Execution {
 
 struct Batch {
     snapshot: TribleSet,
-    query: Option<NativeQuery>,
+    /// Per-branch queries stored in reverse order so `last_mut`/`pop` drains
+    /// them in clause order while giving every active delta branch its own
+    /// cardinality-guided join plan instead of summing estimates across a union.
+    queries: Vec<NativeQuery>,
     rule: Arc<CachedRule>,
     pending: Option<Binding>,
     #[cfg(test)]
@@ -811,9 +813,7 @@ impl Environment {
                 let batch = Batch::new(rule, self.facts.clone(), changed.as_ref());
                 #[cfg(test)]
                 {
-                    if batch.query.is_some() {
-                        self.batches_built += 1;
-                    }
+                    self.batches_built += 1;
                     self.delta_branches_built += batch.delta_branches;
                 }
                 execution.batch = Some(batch);
@@ -822,51 +822,60 @@ impl Environment {
             loop {
                 let binding = if let Some(binding) = batch.pending.take() {
                     Some(binding)
-                } else if let Some(query) = batch.query.as_mut() {
-                    let rule = &batch.rule;
-                    query.try_next_where(|binding| -> Result<bool, ReadAdvanceError<E>> {
-                        if rule.content.is_empty() {
-                            return Ok(true);
-                        }
-                        let complete: Binding = rule
-                            .projection
-                            .iter()
-                            .map(|&(term, slot)| {
-                                (term, *binding.get(slot).expect("bound by constraint"))
-                            })
-                            .collect();
-                        // A completed firing does not need its content again,
-                        // even if this delta rediscovers it after blob eviction.
-                        if self.fired.contains(&(revision, complete)) {
-                            return Ok(false);
-                        }
-                        for content in &rule.content {
-                            let reader = reader.ok_or(Error::MissingContentReader {
-                                revision,
-                                constraint: content.id,
-                            })?;
-                            let read = |term, slot| {
-                                let handle = Inline::<Handle<UTF8String>>::new(
-                                    *binding.get(slot).expect("checked bound term"),
-                                );
-                                reader(handle).map_err(|source| ReadAdvanceError::Content {
-                                    revision,
-                                    constraint: content.id,
-                                    term,
-                                    handle,
-                                    source,
-                                })
-                            };
-                            let container = read(content.container, content.container_slot)?;
-                            let needle = read(content.needle, content.needle_slot)?;
-                            if !container.contains(&*needle) {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    })?
                 } else {
-                    None
+                    let rule = &batch.rule;
+                    let mut found = None;
+                    while let Some(query) = batch.queries.last_mut() {
+                        if let Some(binding) =
+                            query.try_next_where(|binding| -> Result<bool, ReadAdvanceError<E>> {
+                                if rule.content.is_empty() {
+                                    return Ok(true);
+                                }
+                                let complete: Binding = rule
+                                    .projection
+                                    .iter()
+                                    .map(|&(term, slot)| {
+                                        (term, *binding.get(slot).expect("bound by constraint"))
+                                    })
+                                    .collect();
+                                // A completed firing does not need its content again,
+                                // even if this delta rediscovers it after blob eviction.
+                                if self.fired.contains(&(revision, complete)) {
+                                    return Ok(false);
+                                }
+                                for content in &rule.content {
+                                    let reader = reader.ok_or(Error::MissingContentReader {
+                                        revision,
+                                        constraint: content.id,
+                                    })?;
+                                    let read = |term, slot| {
+                                        let handle = Inline::<Handle<UTF8String>>::new(
+                                            *binding.get(slot).expect("checked bound term"),
+                                        );
+                                        reader(handle).map_err(|source| ReadAdvanceError::Content {
+                                            revision,
+                                            constraint: content.id,
+                                            term,
+                                            handle,
+                                            source,
+                                        })
+                                    };
+                                    let container =
+                                        read(content.container, content.container_slot)?;
+                                    let needle = read(content.needle, content.needle_slot)?;
+                                    if !container.contains(&*needle) {
+                                        return Ok(false);
+                                    }
+                                }
+                                Ok(true)
+                            })?
+                        {
+                            found = Some(binding);
+                            break;
+                        }
+                        batch.queries.pop();
+                    }
+                    found
                 };
                 #[cfg(test)]
                 if binding.is_some() {
@@ -895,25 +904,64 @@ impl Environment {
 
 impl Batch {
     fn new(rule: Arc<CachedRule>, snapshot: TribleSet, changed: Option<&TribleSet>) -> Self {
-        let mut constraints: Vec<Box<dyn Constraint<'static>>> = Vec::new();
-        for &(s, o) in &rule.equalities {
-            constraints.push(Box::new(EqualityConstraint::new(s, o)));
-        }
-        for &(term, slot) in &rule.literal_terms {
-            let t: Inline<GenId> = term.to_inline();
-            constraints.push(Box::new(snapshot.pattern(
-                t,
-                schema::literal.id().to_inline(),
-                Variable::<UnknownInline>::new(slot),
-            )));
-        }
-        // This is the dynamic-clause lowering used by pattern_changes!: one
-        // native conjunction per active delta position, combined by native union.
-        // Equality helpers and immutable literal constraints sit outside it.
-        // Union deduplicates identical complete bindings across delta branches.
+        let build_query = |position: Option<usize>| -> NativeQuery {
+            let mut constraints: Vec<Box<dyn Constraint<'static>>> = Vec::new();
+            for &(s, o) in &rule.equalities {
+                constraints.push(Box::new(EqualityConstraint::new(s, o)));
+            }
+            for &(term, slot) in &rule.literal_terms {
+                let t: Inline<GenId> = term.to_inline();
+                constraints.push(Box::new(snapshot.pattern(
+                    t,
+                    schema::literal.id().to_inline(),
+                    Variable::<UnknownInline>::new(slot),
+                )));
+            }
+            for (index, &(s, predicate, o)) in rule.inputs.iter().enumerate() {
+                let source = if position == Some(index) {
+                    changed.expect("delta position")
+                } else {
+                    &snapshot
+                };
+                constraints.push(Box::new(source.pattern(
+                    Variable::<GenId>::new(s),
+                    predicate.to_inline(),
+                    Variable::<UnknownInline>::new(o),
+                )));
+            }
+            let projection_rule = Arc::clone(&rule);
+            Query::new(
+                IntersectionConstraint::new(constraints),
+                Box::new(move |binding: &crate::query::Binding<'_>| {
+                    Some(
+                        projection_rule
+                            .projection
+                            .iter()
+                            .map(|&(term, slot)| {
+                                (term, *binding.get(slot).expect("bound by constraint"))
+                            })
+                            .collect::<Binding>(),
+                    )
+                }) as Box<dyn Fn(&crate::query::Binding<'_>) -> Option<Binding>>,
+            )
+            .with_frontier_width(1)
+        };
+
+        // Run each active delta position as its own independent native query
+        // rather than combining them under a UnionConstraint. Summing branch
+        // cardinalities across a union destroys each branch's small delta anchor
+        // when multiple input predicates change in one batch; Environment::fired
+        // already deduplicates complete bindings across branches.
+        let mut queries = Vec::new();
+        #[cfg(test)]
         let mut delta_branches = 0usize;
-        let mut empty_delta = false;
-        if !rule.inputs.is_empty() {
+        if rule.inputs.is_empty() {
+            if changed.is_none() {
+                // Empty-body/literal-only rules depend solely on the immutable
+                // program. There is no data delta position after the initial seed.
+                queries.push(build_query(None));
+            }
+        } else {
             let positions: Vec<Option<usize>> = match changed {
                 Some(delta) => rule
                     .inputs
@@ -925,81 +973,16 @@ impl Batch {
                     .collect(),
                 None => vec![None],
             };
+            #[cfg(test)]
             if changed.is_some() {
                 delta_branches = positions.len();
-                empty_delta = positions.is_empty();
             }
-            if positions.len() == 1 {
-                let position = positions[0];
-                for (index, &(s, predicate, o)) in rule.inputs.iter().enumerate() {
-                    let source = if position == Some(index) {
-                        changed.expect("delta position")
-                    } else {
-                        &snapshot
-                    };
-                    constraints.push(Box::new(source.pattern(
-                        Variable::<GenId>::new(s),
-                        predicate.to_inline(),
-                        Variable::<UnknownInline>::new(o),
-                    )));
-                }
-            } else if !positions.is_empty() {
-                let variants: Vec<_> = positions
-                    .into_iter()
-                    .map(|position| {
-                        let clauses: Vec<Box<dyn Constraint<'static>>> = rule
-                            .inputs
-                            .iter()
-                            .enumerate()
-                            .map(|(index, &(s, predicate, o))| {
-                                let source = if position == Some(index) {
-                                    changed.expect("delta position")
-                                } else {
-                                    &snapshot
-                                };
-                                Box::new(source.pattern(
-                                    Variable::<GenId>::new(s),
-                                    predicate.to_inline(),
-                                    Variable::<UnknownInline>::new(o),
-                                )) as Box<dyn Constraint<'static>>
-                            })
-                            .collect();
-                        IntersectionConstraint::new(clauses)
-                    })
-                    .collect();
-                constraints.push(Box::new(UnionConstraint::new(variants)));
-            }
+            queries.extend(positions.into_iter().rev().map(build_query));
         }
-        let query: Option<NativeQuery> = if (changed.is_some() && rule.inputs.is_empty())
-            || empty_delta
-        {
-            // Empty-body/literal-only rules depend solely on the immutable
-            // program. There is no data delta position after the initial seed.
-            None
-        } else {
-            let projection_rule = Arc::clone(&rule);
-            Some(
-                Query::new(
-                    IntersectionConstraint::new(constraints),
-                    Box::new(move |binding: &crate::query::Binding<'_>| {
-                        Some(
-                            projection_rule
-                                .projection
-                                .iter()
-                                .map(|&(term, slot)| {
-                                    (term, *binding.get(slot).expect("bound by constraint"))
-                                })
-                                .collect::<Binding>(),
-                        )
-                    })
-                        as Box<dyn Fn(&crate::query::Binding<'_>) -> Option<Binding>>,
-                )
-                .with_frontier_width(1),
-            )
-        };
+
         Self {
             snapshot,
-            query,
+            queries,
             rule,
             pending: None,
             #[cfg(test)]
