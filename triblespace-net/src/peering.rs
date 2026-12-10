@@ -62,6 +62,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use rand::seq::SliceRandom as _;
 use triblespace_core::capability::{CapabilityHandle, CapabilityProof, QuorumOutcome};
 use triblespace_core::collection::CollectionHandle;
+use triblespace_core::patch::{Entry, IdentitySchema, PATCH};
 use triblespace_core::repo::BlobStoreGet;
 
 use crate::channel::NetEventBatch;
@@ -172,7 +173,7 @@ struct Mesh {
     peerings: HashMap<u64, Peering>,
     order: Order,
     /// Candidates being dialled, to be asked once connected.
-    dialling: BTreeSet<PeerId>,
+    dialling: PATCH<32, IdentitySchema>,
     /// The latest DHT providers of the collection's locator.
     providers: Vec<PeerId>,
     /// A lookup of those providers is running.
@@ -606,7 +607,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             }
             // Neither the reserved slot's holder nor a swap's candidate is
             // one of the asked-for set.
-            let mut asked = mesh.dialling.len()
+            let mut asked = mesh.dialling.len() as usize
                 + mesh
                     .peerings
                     .values()
@@ -1130,7 +1131,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
         let Some(mesh) = self.meshes.get_mut(&collection.raw) else {
             return;
         };
-        mesh.dialling.clear();
+        mesh.dialling = PATCH::new();
         for (id, peering) in &mut mesh.peerings {
             if !matches!(peering.side, Side::Idle)
                 && let Some(link) = self.links.get(id)
@@ -1247,7 +1248,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             || self
                 .meshes
                 .get(&collection.raw)
-                .is_some_and(|mesh| mesh.dialling.contains(&peer))
+                .is_some_and(|mesh| mesh.dialling.has_prefix(&peer))
     }
 
     /// End the peering for C on connection `id`.
@@ -1334,7 +1335,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                             .is_some_and(|next| next.id() == link.id())
             })
             .map(|(link, _)| link.peer())
-            .chain(mesh.dialling.iter().copied())
+            .chain(mesh.dialling.iter_ordered().copied())
             .chain(
                 self.links
                     .values()
@@ -1401,7 +1402,7 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                     .entry(collection.raw)
                     .or_default()
                     .dialling
-                    .insert(peer);
+                    .insert(&Entry::new(&peer));
                 dials.push(peer);
             }
         }
@@ -1416,9 +1417,13 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
             .meshes
             .iter_mut()
             .filter_map(|(raw, mesh)| {
-                mesh.dialling
-                    .remove(&peer)
-                    .then_some(CollectionHandle::new(*raw))
+                let was_dialling = mesh.dialling.has_prefix(&peer);
+                if was_dialling {
+                    mesh.dialling.remove(&peer);
+                    Some(CollectionHandle::new(*raw))
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>();
         for collection in waiting {
@@ -2474,7 +2479,7 @@ mod tests {
             .iter()
             .filter(|(_, peering)| peering.asked())
             .map(|(id, _)| node.peerings.links[id].peer())
-            .chain(mesh.dialling.iter().copied())
+            .chain(mesh.dialling.iter_ordered().copied())
             .collect()
     }
 
