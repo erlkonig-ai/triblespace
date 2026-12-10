@@ -1319,6 +1319,10 @@ mod delta_tests {
             unstrat.full_diffs, 0,
             "in-environment firing emissions must route via pending_delta with zero full TribleSet::difference calls"
         );
+        assert_eq!(
+            unstrat.batches_built, 5,
+            "weakly-acyclic 5-stage pipeline must open exactly one batch per stage instead of partial-delta thrashing"
+        );
 
         // Compare byte-for-byte with stratified execution.
         let mut strat = Environment::new();
@@ -1329,6 +1333,117 @@ mod delta_tests {
             assert_eq!(strat.advance(5_000).unwrap().progress, Progress::Quiescent);
         }
         assert_eq!(unstrat.facts(), strat.facts());
+    }
+
+    #[test]
+    fn wave_scheduling_converges_cyclic_scc_before_downstream_and_handles_incremental_budget_pauses()
+    {
+        // Copy-only transitive closure (cyclic SCC in wave 0/1) feeding a downstream
+        // terminal rule: downstream must see the converged closure in ONE batch.
+        let [edge_a, reach_a, done_a] = std::array::from_fn(|_| *genid());
+        let mut program = TribleSet::new();
+        let r_base = test_copy_rule(&mut program, edge_a, reach_a);
+        let r_step = *genid();
+        {
+            let [x, y, z] = std::array::from_fn(|_| *genid());
+            test_edge(&mut program, r_step, schema::operation.id(), schema::POSITIVE);
+            test_clause(&mut program, r_step, schema::matches.id(), x, reach_a, y);
+            test_clause(&mut program, r_step, schema::matches.id(), y, edge_a, z);
+            test_clause(&mut program, r_step, schema::emits.id(), x, reach_a, z);
+        }
+        let r_done = test_copy_rule(&mut program, reach_a, done_a);
+
+        // Chain of 8 nodes -> 7 edges -> 28 reachability pairs.
+        let nodes: [Id; 8] = std::array::from_fn(|_| *genid());
+        let mut data = TribleSet::new();
+        for i in 0..7 {
+            test_edge(&mut data, nodes[i], edge_a, nodes[i + 1]);
+        }
+
+        let mut env = Environment::new();
+        env.extend(&program);
+        env.extend(&data);
+        env.select([r_done, r_step, r_base]);
+        // Step with small budgets to prove mid-wave pauses resume cleanly.
+        let mut total = 0usize;
+        loop {
+            let step = env.advance(3).unwrap();
+            total += step.firings.len();
+            if step.progress == Progress::Quiescent {
+                break;
+            }
+        }
+        assert_eq!(total, 28 + 28, "28 reach firings + 28 downstream done firings");
+        assert!(exists!(env.facts().pattern::<GenId>(
+            nodes[0].to_inline(),
+            done_a.to_inline(),
+            nodes[7].to_inline()
+        )));
+        let r_done_pos = env
+            .executions
+            .iter()
+            .position(|(id, _)| *id == r_done)
+            .unwrap();
+        let batches_before_ext = env.batches_built;
+        // Wave 0 = {r_base}, wave 1 = {r_step}, wave 2 = {r_done}.
+        // r_done only opens after r_base and r_step have converged completely.
+        // Expected batches: r_base(1) + r_step(<= 8 rounds) + r_done(1) <= 10.
+        assert!(
+            batches_before_ext <= 10,
+            "cyclic SCC + downstream should converge in <= 10 batches, got {batches_before_ext}"
+        );
+        assert!(env.executions[r_done_pos].1.frontier.is_some());
+
+        // Incremental wave-0 extension after quiescence must re-arm wave 0 -> 1 -> 2.
+        let node8 = *genid();
+        let mut ext = TribleSet::new();
+        test_edge(&mut ext, nodes[7], edge_a, node8);
+        env.extend(&ext);
+        let inc = env.advance(100).unwrap();
+        assert_eq!(inc.progress, Progress::Quiescent);
+        assert!(exists!(env.facts().pattern::<GenId>(
+            nodes[0].to_inline(),
+            done_a.to_inline(),
+            node8.to_inline()
+        )));
+    }
+
+    #[test]
+    fn divergent_program_falls_back_to_flat_round_robin_without_starving_siblings() {
+        let [seed_a, step_a, tag_a, c_a, d_a] = std::array::from_fn(|_| *genid());
+        let mut program = TribleSet::new();
+        // Divergent core-constructing rule: (?x @step ?y) -> core(?z @tag ?x), (?z @step ?y)
+        let r_div = *genid();
+        {
+            let [x, y, z] = std::array::from_fn(|_| *genid());
+            test_edge(&mut program, r_div, schema::operation.id(), schema::POSITIVE);
+            test_clause(&mut program, r_div, schema::matches.id(), x, step_a, y);
+            test_clause(&mut program, r_div, schema::core.id(), z, tag_a, x);
+            test_clause(&mut program, r_div, schema::emits.id(), z, step_a, y);
+        }
+        // Downstream consumer of `step_a` AND independent rule `c_a -> d_a`.
+        let r_downstream = test_copy_rule(&mut program, step_a, seed_a);
+        let r_indep = test_copy_rule(&mut program, c_a, d_a);
+
+        let [x0, y0, cx, cy] = std::array::from_fn(|_| *genid());
+        let mut data = TribleSet::new();
+        test_edge(&mut data, x0, step_a, y0);
+        test_edge(&mut data, cx, c_a, cy);
+
+        let mut env = Environment::new();
+        env.extend(&program);
+        env.extend(&data);
+        env.select([r_div, r_downstream, r_indep]);
+        let run = env.advance(6).unwrap();
+        assert_eq!(run.progress, Progress::Pending);
+        assert!(
+            run.firings.iter().any(|f| f.revision == r_downstream),
+            "divergent upstream rule must not starve downstream consumer under finite budget"
+        );
+        assert!(
+            run.firings.iter().any(|f| f.revision == r_indep),
+            "divergent rule must not starve independent sibling under finite budget"
+        );
     }
 
     #[test]
