@@ -266,6 +266,8 @@ pub struct Environment {
     fired: BTreeSet<(Id, Vec<(Id, RawInline)>)>,
     cursor: usize,
     executions: BTreeMap<Id, Execution>,
+    fact_epoch: u64,
+    external_epoch: u64,
     #[cfg(test)]
     enumerated: usize,
     #[cfg(test)]
@@ -274,6 +276,8 @@ pub struct Environment {
     rules_decoded: usize,
     #[cfg(test)]
     delta_branches_built: usize,
+    #[cfg(test)]
+    full_diffs: usize,
 }
 
 type Binding = Vec<(Id, RawInline)>;
@@ -600,6 +604,8 @@ struct Execution {
     frontier: Option<TribleSet>,
     cached: Option<Arc<CachedRule>>,
     batch: Option<Batch>,
+    checked_epoch: u64,
+    pending_delta: Option<TribleSet>,
 }
 
 struct Batch {
@@ -619,7 +625,12 @@ impl Environment {
     /// Add observations, programs, annotations or register edges. Duplicate
     /// facts are harmless; selection does not mutate the supplied programs.
     pub fn extend(&mut self, facts: &TribleSet) {
+        let before = self.facts.len();
         self.facts += facts.clone();
+        if self.facts.len() != before {
+            self.fact_epoch += 1;
+            self.external_epoch = self.fact_epoch;
+        }
     }
 
     pub fn facts(&self) -> &TribleSet {
@@ -702,7 +713,34 @@ impl Environment {
                 firing.revision,
                 firing.binding.iter().map(|(k, v)| (*k, *v)).collect(),
             ));
-            self.facts += firing.emitted.facts().clone();
+            let mut added = TribleSet::new();
+            for trible in firing.emitted.facts().iter() {
+                if !self.facts.contains(trible) {
+                    self.facts.insert(trible);
+                    added.insert(trible);
+                }
+            }
+            if !added.is_empty() {
+                self.fact_epoch += 1;
+                if touches_program_vocabulary(&added) {
+                    self.external_epoch = self.fact_epoch;
+                } else {
+                    for execution in self.executions.values_mut() {
+                        if (execution.frontier.is_some() || execution.batch.is_some())
+                            && execution.checked_epoch >= self.external_epoch
+                            && execution
+                                .cached
+                                .as_ref()
+                                .is_some_and(|rule| rule.matches_any_predicate(&added))
+                        {
+                            match &mut execution.pending_delta {
+                                Some(pending) => *pending += added.clone(),
+                                None => execution.pending_delta = Some(added.clone()),
+                            }
+                        }
+                    }
+                }
+            }
             firings.push(firing);
         }
         Ok(Advance {
@@ -719,13 +757,38 @@ impl Environment {
         let execution = self.executions.entry(revision).or_default();
         loop {
             if execution.batch.is_none() {
-                let changed = execution
-                    .frontier
-                    .as_ref()
-                    .map(|previous| self.facts.difference(previous));
-                if changed.as_ref().is_some_and(TribleSet::is_empty) {
-                    return Ok(None);
-                }
+                let changed = if let Some(previous) = execution.frontier.as_ref() {
+                    if execution.checked_epoch == self.fact_epoch {
+                        return Ok(None);
+                    }
+                    if execution.checked_epoch >= self.external_epoch && execution.cached.is_some()
+                    {
+                        let pending = execution.pending_delta.take();
+                        execution.checked_epoch = self.fact_epoch;
+                        match pending {
+                            Some(delta) if !delta.is_empty() => Some(delta),
+                            _ => {
+                                execution.frontier = Some(self.facts.clone());
+                                return Ok(None);
+                            }
+                        }
+                    } else {
+                        execution.pending_delta = None;
+                        #[cfg(test)]
+                        {
+                            self.full_diffs += 1;
+                        }
+                        let diff = self.facts.difference(previous);
+                        if diff.is_empty() {
+                            execution.checked_epoch = self.fact_epoch;
+                            return Ok(None);
+                        }
+                        Some(diff)
+                    }
+                } else {
+                    execution.pending_delta = None;
+                    None
+                };
                 let need_decode = execution.cached.is_none()
                     || changed.as_ref().is_some_and(touches_program_vocabulary);
                 if need_decode {
@@ -737,6 +800,7 @@ impl Environment {
                     }
                     execution.cached = Some(Arc::new(CachedRule::from_decoded(decoded)));
                 }
+                execution.checked_epoch = self.fact_epoch;
                 let rule = Arc::clone(execution.cached.as_ref().expect("cached rule"));
                 if let Some(delta) = changed.as_ref() {
                     if rule.inputs.is_empty() || !rule.matches_any_predicate(delta) {
@@ -1220,6 +1284,10 @@ mod delta_tests {
         assert_eq!(
             unstrat.rules_decoded, 5,
             "5-rule pipeline must decode each rule once, not once per firing"
+        );
+        assert_eq!(
+            unstrat.full_diffs, 0,
+            "in-environment firing emissions must route via pending_delta with zero full TribleSet::difference calls"
         );
 
         // Compare byte-for-byte with stratified execution.
