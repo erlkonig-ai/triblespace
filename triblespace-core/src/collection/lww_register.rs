@@ -57,7 +57,7 @@
 //! [`RegisterOrder`] utility remains available separately; it does not promise
 //! positive membership for candidates it has never observed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -73,6 +73,7 @@ use crate::inline::Inline;
 use crate::macros::entity;
 use crate::metadata;
 use crate::metadata::MetaDescribe;
+use crate::patch::{Entry, IdentitySchema, PATCH};
 use crate::query::register::{register_identity, register_orders, RegisterOrder};
 use crate::query::{
     Binding, Candidates, Constraint, ContainsConstraint, Frontier, ProposalBuffer, Variable,
@@ -637,7 +638,7 @@ impl LwwIndex {
     pub fn query(&self) -> Result<LwwQuery, LwwRegisterError> {
         let mut identities = self.identity_rows().peekable();
         let mut orders = self.order_rows().peekable();
-        let mut winners = BTreeMap::<RawId, (RawKey, RawId)>::new();
+        let mut winners = PATCH::<ID_LEN, IdentitySchema, (RawKey, RawId)>::new();
         let mut complete = 0;
         let mut unresolved = 0;
         loop {
@@ -681,10 +682,10 @@ impl LwwIndex {
             }
             complete += 1;
             let candidate = (key, state);
-            winners
-                .entry(register)
-                .and_modify(|winner| *winner = (*winner).max(candidate))
-                .or_insert(candidate);
+            match winners.get(&register) {
+                Some(&existing) if existing >= candidate => {}
+                _ => winners.replace(&Entry::with_value(&register, candidate)),
+            }
         }
         Ok(LwwQuery {
             index: self.clone(),
@@ -707,7 +708,7 @@ impl Eq for LwwIndex {}
 #[derive(Clone, Debug, Default)]
 pub struct LwwQuery {
     index: LwwIndex,
-    winners: BTreeMap<RawId, (RawKey, RawId)>,
+    winners: PATCH<ID_LEN, IdentitySchema, (RawKey, RawId)>,
     complete: usize,
     unresolved: usize,
 }
@@ -725,7 +726,7 @@ impl LwwQuery {
 
     /// Number of registers with at least one complete state.
     pub fn register_count(&self) -> usize {
-        self.winners.len()
+        self.winners.len() as usize
     }
 
     /// Number of projected states missing either identity or order.
@@ -770,6 +771,10 @@ impl PartialEq for LwwQuery {
         self.complete == other.complete
             && self.unresolved == other.unresolved
             && self.winners == other.winners
+            && self
+                .winners
+                .iter_entries_ordered()
+                .eq(other.winners.iter_entries_ordered())
             && self.coordinates().eq(other.coordinates())
     }
 }
@@ -812,7 +817,7 @@ impl<'a> Constraint<'a> for LwwConstraint<'a> {
         if self.variable.index == variable {
             for row in 0..frontier.len() {
                 proposals.open(row as u32);
-                proposals.extend(self.index.winners.values().map(|(_, state)| {
+                proposals.extend(self.index.winners.iter_entries_ordered().map(|(_, (_, state))| {
                     let value: Inline<GenId> = state.to_inline();
                     value.raw
                 }));
@@ -1588,5 +1593,37 @@ mod tests {
             validate_element(&overflowing),
             Err(LwwRegisterError::CountOverflow)
         );
+    }
+
+    #[test]
+    fn lww_query_equality_distinguishes_winner_values_for_same_register_key() {
+        let register = [7u8; ID_LEN];
+        let state_a = [1u8; ID_LEN];
+        let state_b = [2u8; ID_LEN];
+        let key_a: RawKey = [0u8; 32];
+        let mut key_b: RawKey = [0u8; 32];
+        key_b[31] = 1;
+
+        let mut winners_a = PATCH::<ID_LEN, IdentitySchema, (RawKey, super::RawId)>::new();
+        winners_a.replace(&Entry::with_value(&register, (key_a, state_a)));
+        let mut winners_b = PATCH::<ID_LEN, IdentitySchema, (RawKey, super::RawId)>::new();
+        winners_b.replace(&Entry::with_value(&register, (key_b, state_b)));
+        // PATCH::PartialEq compares keys only; LwwQuery::eq must compare winner values too.
+        assert_eq!(winners_a, winners_b);
+
+        let q_a = LwwQuery {
+            index: LwwIndex::default(),
+            winners: winners_a,
+            complete: 1,
+            unresolved: 0,
+        };
+        let q_b = LwwQuery {
+            index: LwwIndex::default(),
+            winners: winners_b,
+            complete: 1,
+            unresolved: 0,
+        };
+        assert_ne!(q_a, q_b);
+        assert_eq!(q_a, q_a.clone());
     }
 }
