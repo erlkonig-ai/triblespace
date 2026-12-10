@@ -1536,6 +1536,7 @@ pub(super) fn maintain_derived<S, M>(
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
     carry_target: bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store,
@@ -1551,6 +1552,7 @@ where
         wanted,
         frontier,
         carry_target,
+        stop,
     )?;
     let carried = if carry_target {
         carry(store, target, signing_key, frontier, |images, reader| {
@@ -1703,6 +1705,7 @@ fn derive_leaves<S, M>(
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
     maintain: bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<Derivation, CollectionRealizationError>
 where
     S: Store,
@@ -1829,7 +1832,11 @@ where
     }
 
     let mut derivation = Derivation::default();
+    let mut mapped = 0usize;
     for (foundation, locator, existing, own) in owed {
+        if mapped > 0 && stop() {
+            break;
+        }
         match derive_leaf(
             store,
             frontier,
@@ -1841,7 +1848,10 @@ where
             &existing,
             true,
         )? {
-            Mapped::Done | Mapped::Overtaken => {}
+            Mapped::Done => {
+                mapped += 1;
+            }
+            Mapped::Overtaken => {}
             // Resident when selected; nothing is fetched for another owner,
             // and whatever the mapping cannot do with another owner's
             // foundation is not this key's failure.

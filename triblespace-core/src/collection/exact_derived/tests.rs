@@ -2636,6 +2636,58 @@ fn optional_target_dependency_keeps_the_finer_cover() {
 }
 
 #[test]
+fn maintain_until_with_derives_one_leaf_per_yield_and_converges() {
+    let (mut store, root, first, _second) = collections();
+    let expected: BTreeSet<_> = (1u8..=5)
+        .map(|member| {
+            let payload = archive(member, member);
+            publish_root(&mut store, root, &payload, 31);
+            first_image(&payload)
+        })
+        .collect();
+    let signer = equation_signer();
+
+    for step in 1..=5 {
+        reset_mapping_calls();
+        let snapshot = block_on(store.maintain_until_with::<CanonicalDerivation<FirstEncoding>>(
+            first,
+            &signer,
+            || true,
+        ))
+        .unwrap();
+        assert_eq!(
+            FIRST_MAP_CALLS.get(),
+            1,
+            "step {step} must derive exactly one leaf before yielding"
+        );
+        assert_eq!(
+            snapshot.collection(first).unwrap().cover().len(),
+            step,
+            "step {step} derived leaf must be immediately readable"
+        );
+    }
+
+    // One more step with no backlog remaining derives zero leaves.
+    reset_mapping_calls();
+    let final_snap = block_on(store.maintain_until_with::<CanonicalDerivation<FirstEncoding>>(
+        first,
+        &signer,
+        || true,
+    ))
+    .unwrap();
+    assert_eq!(FIRST_MAP_CALLS.get(), 0);
+    assert_eq!(
+        final_snap
+            .collection(first)
+            .unwrap()
+            .cover()
+            .data_members()
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn target_maintenance_publishes_only_horizontal_target_merges() {
     let (mut store, root, first, second) = collections();
     carried_chain(

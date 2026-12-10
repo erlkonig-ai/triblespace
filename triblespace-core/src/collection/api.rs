@@ -2236,10 +2236,37 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Self: Store + AsyncBlobStoreAcquire + Send,
         Handle<M::Target>: InlineEncoding,
     {
+        self.maintain_until_with::<M>(target, signing_key, || false)
+    }
+
+    /// Maintain one derived collection for the key through one explicit
+    /// mapping, stopping cleanly before starting another leaf once at least
+    /// one leaf has been derived and `stop()` returns `true`.
+    ///
+    /// Leaves already derived in this call are carried into the target before
+    /// returning so readers see incremental progress and callers can interleave
+    /// latency-sensitive work (such as serving live queries) during a long
+    /// backfill.
+    fn maintain_until_with<'a, M>(
+        &'a mut self,
+        target: Collection<M::Target>,
+        signing_key: &'a SigningKey,
+        stop: impl FnMut() -> bool + Send + 'a,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        M: DeriveMapping,
+        Self: Store + AsyncBlobStoreAcquire + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
         async move {
             super::exact_derived::acquire_authority(self, target).await?;
-            super::exact_derived::maintain_acquiring_with::<Self, M>(self, target, signing_key)
-                .await?;
+            super::exact_derived::maintain_acquiring_with::<Self, M>(
+                self,
+                target,
+                signing_key,
+                stop,
+            )
+            .await?;
             self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("freeze post-maintenance snapshot", error)
             })

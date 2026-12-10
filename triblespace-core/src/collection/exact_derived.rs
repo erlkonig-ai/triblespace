@@ -501,6 +501,7 @@ where
         wanted,
         frontier,
         false,
+        &mut || false,
     )
 }
 
@@ -551,6 +552,7 @@ fn maintain_resident_in_frontier_with<S, M>(
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store,
@@ -564,6 +566,7 @@ where
         wanted,
         frontier,
         true,
+        stop,
     )
 }
 
@@ -964,6 +967,7 @@ pub(crate) async fn maintain_acquiring_with<S, M>(
     store: &mut S,
     target: Collection<M::Target>,
     signing_key: &SigningKey,
+    mut stop: impl FnMut() -> bool,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store + AsyncBlobStoreAcquire,
@@ -977,6 +981,7 @@ where
             unfetched,
             wanted,
             frontier,
+            &mut stop,
         )
     })
     .await
