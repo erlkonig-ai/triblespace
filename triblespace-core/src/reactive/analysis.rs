@@ -33,26 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::id::Id;
 use crate::trible::TribleSet;
 
-use super::{schema, DecodedRule, Error};
-
-/// Every `reactive::schema` attribute read by [`DecodedRule::decode`]. A rule
-/// writing any of these can mutate selected program definitions in a live
-/// [`super::Environment`].
-fn program_vocabulary_attributes() -> [Id; 11] {
-    [
-        schema::operation.id(),
-        schema::matches.id(),
-        schema::emits.id(),
-        schema::core.id(),
-        schema::subject.id(),
-        schema::predicate.id(),
-        schema::object.id(),
-        schema::literal.id(),
-        schema::constraints.id(),
-        schema::container.id(),
-        schema::needle.id(),
-    ]
-}
+use super::{program_vocabulary_attributes, DecodedRule, Error};
 
 /// Position of a value inside a trible `(Subject, attribute, Object)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

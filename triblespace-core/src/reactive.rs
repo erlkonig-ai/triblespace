@@ -57,6 +57,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use crate::id::Id;
 use crate::inline::encodings::{genid::GenId, UnknownInline};
@@ -119,6 +120,31 @@ pub mod schema {
     pub const STRING_CONTAINS: Id = crate::id_hex!("8EF54F3AA52E28F3D9CBCAB4D3C177E9");
     /// The positive conjunction / fact-emission operation.
     pub const POSITIVE: Id = crate::id_hex!("92BE7FE5E9579770A96E8C67316434EA");
+}
+
+/// Every `reactive::schema` attribute read by [`DecodedRule::decode`]. A delta
+/// containing any of these can mutate selected rule definitions in a live
+/// [`Environment`].
+pub(crate) fn program_vocabulary_attributes() -> [Id; 11] {
+    [
+        schema::operation.id(),
+        schema::matches.id(),
+        schema::emits.id(),
+        schema::core.id(),
+        schema::subject.id(),
+        schema::predicate.id(),
+        schema::object.id(),
+        schema::literal.id(),
+        schema::constraints.id(),
+        schema::container.id(),
+        schema::needle.id(),
+    ]
+}
+
+fn touches_program_vocabulary(set: &TribleSet) -> bool {
+    program_vocabulary_attributes()
+        .into_iter()
+        .any(|attr| set.contains_attribute(attr))
 }
 
 /// A selected program problem, not a rejection of the surrounding store.
@@ -458,21 +484,129 @@ impl DecodedRule {
     }
 }
 
+#[derive(Clone)]
+struct CachedContentConstraint {
+    id: Id,
+    container: Id,
+    container_slot: usize,
+    needle: Id,
+    needle_slot: usize,
+}
+
+type CorePlan = Vec<(Id, usize, Vec<(Id, usize)>)>;
+
+struct CachedRule {
+    inputs: Vec<(usize, Id, usize)>,
+    input_predicates: Vec<Id>,
+    equalities: Vec<(usize, usize)>,
+    literal_terms: Vec<(Id, usize)>,
+    projection: Vec<(Id, usize)>,
+    content: Vec<CachedContentConstraint>,
+    core_order: Result<CorePlan, Error>,
+    templates: Vec<(Id, usize, Id, usize)>,
+    num_terms: usize,
+}
+
+impl CachedRule {
+    fn from_decoded(decoded: DecodedRule) -> Self {
+        let num_terms = decoded.slots.len();
+        let mut slot_count = num_terms;
+        let mut inputs = Vec::with_capacity(decoded.body.len());
+        let mut equalities = Vec::new();
+        let mut input_predicates = Vec::with_capacity(decoded.body.len());
+        for &(subject, predicate, object) in &decoded.body {
+            let s = decoded.slots[&subject];
+            let mut o = decoded.slots[&object];
+            // Like pattern!, desugar same-term subject/value to native equality:
+            // TribleSetConstraint requires distinct variables per position.
+            if s == o {
+                o = slot_count;
+                slot_count += 1;
+                equalities.push((s, o));
+            }
+            inputs.push((s, predicate, o));
+            input_predicates.push(predicate);
+        }
+        input_predicates.sort_unstable();
+        input_predicates.dedup();
+
+        let literal_terms = decoded
+            .literal_terms
+            .iter()
+            .map(|&term| (term, decoded.slots[&term]))
+            .collect();
+        let projection = decoded
+            .bound
+            .iter()
+            .map(|&term| (term, decoded.slots[&term]))
+            .collect();
+        let content = decoded
+            .content
+            .iter()
+            .map(|c| CachedContentConstraint {
+                id: c.id,
+                container: c.container,
+                container_slot: decoded.slots[&c.container],
+                needle: c.needle,
+                needle_slot: decoded.slots[&c.needle],
+            })
+            .collect();
+        let core_order = decoded.resolve_cores().map(|order| {
+            order
+                .into_iter()
+                .map(|term| {
+                    let fields = decoded.cores[&term]
+                        .iter()
+                        .map(|&(attribute, object)| (attribute, decoded.slots[&object]))
+                        .collect();
+                    (term, decoded.slots[&term], fields)
+                })
+                .collect()
+        });
+        let templates = decoded
+            .templates
+            .iter()
+            .map(|&(subject, predicate, object)| {
+                (
+                    subject,
+                    decoded.slots[&subject],
+                    predicate,
+                    decoded.slots[&object],
+                )
+            })
+            .collect();
+        Self {
+            inputs,
+            input_predicates,
+            equalities,
+            literal_terms,
+            projection,
+            content,
+            core_order,
+            templates,
+            num_terms,
+        }
+    }
+
+    fn matches_any_predicate(&self, delta: &TribleSet) -> bool {
+        self.input_predicates
+            .iter()
+            .any(|&predicate| delta.contains_attribute(predicate))
+    }
+}
+
 #[derive(Default)]
 struct Execution {
     frontier: Option<TribleSet>,
+    cached: Option<Arc<CachedRule>>,
     batch: Option<Batch>,
 }
 
 struct Batch {
     snapshot: TribleSet,
     query: Option<NativeQuery>,
-    content: Vec<ContentConstraint>,
+    rule: Arc<CachedRule>,
     pending: Option<Binding>,
-    slots: BTreeMap<Id, usize>,
-    bound: BTreeSet<Id>,
-    cores: BTreeMap<Id, Vec<(Id, Id)>>,
-    templates: Vec<(Id, Id, Id)>,
     #[cfg(test)]
     delta_branches: usize,
 }
@@ -592,10 +726,27 @@ impl Environment {
                 if changed.as_ref().is_some_and(TribleSet::is_empty) {
                     return Ok(None);
                 }
-                let batch = Batch::new(revision, self.facts.clone(), changed.as_ref())?;
+                let need_decode = execution.cached.is_none()
+                    || changed.as_ref().is_some_and(touches_program_vocabulary);
+                if need_decode {
+                    execution.cached = None;
+                    let decoded = DecodedRule::decode(&self.facts, revision)?;
+                    #[cfg(test)]
+                    {
+                        self.rules_decoded += 1;
+                    }
+                    execution.cached = Some(Arc::new(CachedRule::from_decoded(decoded)));
+                }
+                let rule = Arc::clone(execution.cached.as_ref().expect("cached rule"));
+                if let Some(delta) = changed.as_ref() {
+                    if rule.inputs.is_empty() || !rule.matches_any_predicate(delta) {
+                        execution.frontier = Some(self.facts.clone());
+                        return Ok(None);
+                    }
+                }
+                let batch = Batch::new(rule, self.facts.clone(), changed.as_ref());
                 #[cfg(test)]
                 {
-                    self.rules_decoded += 1;
                     if batch.query.is_some() {
                         self.batches_built += 1;
                     }
@@ -608,18 +759,16 @@ impl Environment {
                 let binding = if let Some(binding) = batch.pending.take() {
                     Some(binding)
                 } else if let Some(query) = batch.query.as_mut() {
+                    let rule = &batch.rule;
                     query.try_next_where(|binding| -> Result<bool, ReadAdvanceError<E>> {
-                        if batch.content.is_empty() {
+                        if rule.content.is_empty() {
                             return Ok(true);
                         }
-                        let complete: Binding = batch
-                            .bound
+                        let complete: Binding = rule
+                            .projection
                             .iter()
-                            .map(|term| {
-                                (
-                                    *term,
-                                    *binding.get(batch.slots[term]).expect("bound by constraint"),
-                                )
+                            .map(|&(term, slot)| {
+                                (term, *binding.get(slot).expect("bound by constraint"))
                             })
                             .collect();
                         // A completed firing does not need its content again,
@@ -627,14 +776,14 @@ impl Environment {
                         if self.fired.contains(&(revision, complete)) {
                             return Ok(false);
                         }
-                        for content in &batch.content {
+                        for content in &rule.content {
                             let reader = reader.ok_or(Error::MissingContentReader {
                                 revision,
                                 constraint: content.id,
                             })?;
-                            let read = |term| {
+                            let read = |term, slot| {
                                 let handle = Inline::<Handle<UTF8String>>::new(
-                                    *binding.get(batch.slots[&term]).expect("checked bound term"),
+                                    *binding.get(slot).expect("checked bound term"),
                                 );
                                 reader(handle).map_err(|source| ReadAdvanceError::Content {
                                     revision,
@@ -644,8 +793,8 @@ impl Environment {
                                     source,
                                 })
                             };
-                            let container = read(content.container)?;
-                            let needle = read(content.needle)?;
+                            let container = read(content.container, content.container_slot)?;
+                            let needle = read(content.needle, content.needle_slot)?;
                             if !container.contains(&*needle) {
                                 return Ok(false);
                             }
@@ -681,90 +830,97 @@ impl Environment {
 }
 
 impl Batch {
-    fn new(revision: Id, snapshot: TribleSet, changed: Option<&TribleSet>) -> Result<Self, Error> {
-        let DecodedRule {
-            slots,
-            body,
-            templates,
-            cores,
-            content,
-            literal_terms,
-            bound,
-            ..
-        } = DecodedRule::decode(&snapshot, revision)?;
-
+    fn new(rule: Arc<CachedRule>, snapshot: TribleSet, changed: Option<&TribleSet>) -> Self {
         let mut constraints: Vec<Box<dyn Constraint<'static>>> = Vec::new();
-        let mut slot_count = slots.len();
-        let mut inputs = Vec::new();
-        for (subject, predicate, object) in body {
-            let s = slots[&subject];
-            let mut o = slots[&object];
-            // Like pattern!, desugar same-term subject/value to native equality:
-            // TribleSetConstraint requires distinct variables per position.
-            if s == o {
-                o = slot_count;
-                slot_count += 1;
-                constraints.push(Box::new(EqualityConstraint::new(s, o)));
-            }
-            inputs.push((s, predicate, o));
+        for &(s, o) in &rule.equalities {
+            constraints.push(Box::new(EqualityConstraint::new(s, o)));
         }
-        for &term in &literal_terms {
+        for &(term, slot) in &rule.literal_terms {
             let t: Inline<GenId> = term.to_inline();
             constraints.push(Box::new(snapshot.pattern(
                 t,
                 schema::literal.id().to_inline(),
-                Variable::<UnknownInline>::new(slots[&term]),
+                Variable::<UnknownInline>::new(slot),
             )));
         }
         // This is the dynamic-clause lowering used by pattern_changes!: one
-        // native conjunction per delta position, combined by native union.
+        // native conjunction per active delta position, combined by native union.
         // Equality helpers and immutable literal constraints sit outside it.
         // Union deduplicates identical complete bindings across delta branches.
         let mut delta_branches = 0usize;
-        if !inputs.is_empty() {
-            let positions: Vec<_> = match changed {
-                Some(_) => (0..inputs.len()).map(Some).collect(),
+        let mut empty_delta = false;
+        if !rule.inputs.is_empty() {
+            let positions: Vec<Option<usize>> = match changed {
+                Some(delta) => rule
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &(_, predicate, _))| {
+                        delta.contains_attribute(predicate).then_some(Some(index))
+                    })
+                    .collect(),
                 None => vec![None],
             };
             if changed.is_some() {
                 delta_branches = positions.len();
+                empty_delta = positions.is_empty();
             }
-            let variants: Vec<_> = positions
-                .into_iter()
-                .map(|position| {
-                    let clauses: Vec<Box<dyn Constraint<'static>>> = inputs
-                        .iter()
-                        .enumerate()
-                        .map(|(index, &(s, predicate, o))| {
-                            let source = if position == Some(index) {
-                                changed.expect("delta position")
-                            } else {
-                                &snapshot
-                            };
-                            Box::new(source.pattern(
-                                Variable::<GenId>::new(s),
-                                predicate.to_inline(),
-                                Variable::<UnknownInline>::new(o),
-                            )) as Box<dyn Constraint<'static>>
-                        })
-                        .collect();
-                    IntersectionConstraint::new(clauses)
-                })
-                .collect();
-            constraints.push(Box::new(UnionConstraint::new(variants)));
+            if positions.len() == 1 {
+                let position = positions[0];
+                for (index, &(s, predicate, o)) in rule.inputs.iter().enumerate() {
+                    let source = if position == Some(index) {
+                        changed.expect("delta position")
+                    } else {
+                        &snapshot
+                    };
+                    constraints.push(Box::new(source.pattern(
+                        Variable::<GenId>::new(s),
+                        predicate.to_inline(),
+                        Variable::<UnknownInline>::new(o),
+                    )));
+                }
+            } else if !positions.is_empty() {
+                let variants: Vec<_> = positions
+                    .into_iter()
+                    .map(|position| {
+                        let clauses: Vec<Box<dyn Constraint<'static>>> = rule
+                            .inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &(s, predicate, o))| {
+                                let source = if position == Some(index) {
+                                    changed.expect("delta position")
+                                } else {
+                                    &snapshot
+                                };
+                                Box::new(source.pattern(
+                                    Variable::<GenId>::new(s),
+                                    predicate.to_inline(),
+                                    Variable::<UnknownInline>::new(o),
+                                )) as Box<dyn Constraint<'static>>
+                            })
+                            .collect();
+                        IntersectionConstraint::new(clauses)
+                    })
+                    .collect();
+                constraints.push(Box::new(UnionConstraint::new(variants)));
+            }
         }
-        let projection: Vec<_> = bound.iter().map(|term| (*term, slots[term])).collect();
-        let query: Option<NativeQuery> = if changed.is_some() && inputs.is_empty() {
+        let query: Option<NativeQuery> = if (changed.is_some() && rule.inputs.is_empty())
+            || empty_delta
+        {
             // Empty-body/literal-only rules depend solely on the immutable
             // program. There is no data delta position after the initial seed.
             None
         } else {
+            let projection_rule = Arc::clone(&rule);
             Some(
                 Query::new(
                     IntersectionConstraint::new(constraints),
                     Box::new(move |binding: &crate::query::Binding<'_>| {
                         Some(
-                            projection
+                            projection_rule
+                                .projection
                                 .iter()
                                 .map(|&(term, slot)| {
                                     (term, *binding.get(slot).expect("bound by constraint"))
@@ -777,48 +933,45 @@ impl Batch {
                 .with_frontier_width(1),
             )
         };
-        Ok(Self {
+        Self {
             snapshot,
             query,
-            content,
+            rule,
             pending: None,
-            slots,
-            bound,
-            cores,
-            templates,
             #[cfg(test)]
             delta_branches,
-        })
+        }
     }
 
     fn fire(&self, revision: Id, binding: &Binding) -> Result<Firing, Error> {
-        let Self {
-            slots,
-            bound,
-            cores,
-            templates,
-            ..
-        } = self;
-        let binding: BTreeMap<_, _> = binding.iter().copied().collect();
-        let mut values = binding.clone();
+        let core_order = self.rule.core_order.as_ref().map_err(Clone::clone)?;
+        debug_assert_eq!(self.rule.projection.len(), binding.len());
+        let mut values = vec![[0u8; 32]; self.rule.num_terms];
+        let mut binding_map = BTreeMap::new();
+        for (&(p_term, slot), &(b_term, raw)) in
+            self.rule.projection.iter().zip(binding.iter())
+        {
+            debug_assert_eq!(p_term, b_term);
+            values[slot] = raw;
+            binding_map.insert(b_term, raw);
+        }
         let mut constructed = BTreeMap::new();
         let mut emitted = TribleSet::new();
-        let core_order = resolve_core_order(revision, slots, bound, cores)?;
-        for term in core_order {
-            let fields = &cores[&term];
+        for (term, term_slot, fields) in core_order {
             let rows = fields
                 .iter()
-                .map(|(attribute, object)| IntrinsicEntityRow::new(*attribute, values[object]))
+                .map(|&(attribute, object_slot)| {
+                    IntrinsicEntityRow::new(attribute, values[object_slot])
+                })
                 .collect();
             let (root, facts) = build_intrinsic_entity(rows);
             emitted += facts;
             let root_value: Inline<GenId> = root.to_inline();
-            values.insert(term, root_value.raw);
-            constructed.insert(term, root);
+            values[*term_slot] = root_value.raw;
+            constructed.insert(*term, root);
         }
-        let value = |term: Id| -> RawInline { values[&term] };
-        for &(subject, predicate, object) in templates {
-            let raw = Inline::<GenId>::new(value(subject));
+        for &(subject, subject_slot, predicate, object_slot) in &self.rule.templates {
+            let raw = Inline::<GenId>::new(values[subject_slot]);
             let subject_id = Id::try_from_inline(&raw).map_err(|_| Error::InvalidSubject {
                 revision,
                 term: subject,
@@ -826,12 +979,12 @@ impl Batch {
             emitted.insert(&Trible::force(
                 &subject_id,
                 &predicate,
-                &Inline::<UnknownInline>::new(value(object)),
+                &Inline::<UnknownInline>::new(values[object_slot]),
             ));
         }
         Ok(Firing {
             revision,
-            binding,
+            binding: binding_map,
             constructed,
             emitted: emitted.into(),
         })
