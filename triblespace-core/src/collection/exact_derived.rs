@@ -529,6 +529,7 @@ where
         &Unfetched::default(),
         &mut Vec::new(),
         &mut frontier,
+        &mut || false,
     )
 }
 
