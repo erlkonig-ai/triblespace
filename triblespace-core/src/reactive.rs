@@ -60,9 +60,10 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use crate::id::Id;
-use crate::inline::encodings::{genid::GenId, UnknownInline};
+use crate::inline::encodings::{genid::GenId, hash::Blake3, UnknownInline};
 use crate::inline::{Inline, IntoInline, RawInline, TryFromInline};
 use crate::metadata;
+use crate::patch::{Entry, IdentitySchema, PATCH};
 use crate::prelude::blobencodings::UTF8String;
 use crate::prelude::inlineencodings::Handle;
 use crate::prelude::*;
@@ -261,10 +262,9 @@ pub struct Advance {
 #[derive(Default)]
 pub struct Environment {
     facts: TribleSet,
-    selected: Vec<Id>,
-    fired: BTreeSet<(Id, Vec<(Id, RawInline)>)>,
+    fired: PATCH<32, IdentitySchema, ()>,
     cursor: usize,
-    executions: BTreeMap<Id, Execution>,
+    executions: Vec<(Id, Execution)>,
     fact_epoch: u64,
     external_epoch: u64,
     #[cfg(test)]
@@ -277,6 +277,32 @@ pub struct Environment {
     delta_branches_built: usize,
     #[cfg(test)]
     full_diffs: usize,
+}
+
+fn firing_key(revision: Id, binding: &[(Id, RawInline)]) -> [u8; 32] {
+    let mut hasher = Blake3::new();
+    hasher.update(&revision[..]);
+    hasher.update(&(binding.len() as u64).to_le_bytes());
+    for &(term, raw) in binding {
+        hasher.update(&term[..]);
+        hasher.update(&raw);
+    }
+    hasher.finalize()
+}
+
+fn firing_key_from_query(
+    revision: Id,
+    projection: &[(Id, usize)],
+    binding: &crate::query::Binding<'_>,
+) -> [u8; 32] {
+    let mut hasher = Blake3::new();
+    hasher.update(&revision[..]);
+    hasher.update(&(projection.len() as u64).to_le_bytes());
+    for &(term, slot) in projection {
+        hasher.update(&term[..]);
+        hasher.update(binding.get(slot).expect("bound by constraint"));
+    }
+    hasher.finalize()
 }
 
 type Binding = Vec<(Id, RawInline)>;
@@ -645,13 +671,22 @@ impl Environment {
     /// that revision's cursor/frontier; reselecting seeds again, while the
     /// environment's complete-binding memo suppresses already completed firings.
     pub fn select(&mut self, revisions: impl IntoIterator<Item = Id>) {
-        self.selected = revisions
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        self.executions
-            .retain(|revision, _| self.selected.contains(revision));
+        let mut wanted: Vec<Id> = revisions.into_iter().collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut old = std::mem::take(&mut self.executions).into_iter().peekable();
+        let mut merged = Vec::with_capacity(wanted.len());
+        for revision in wanted {
+            while old.peek().is_some_and(|(id, _)| *id < revision) {
+                old.next();
+            }
+            if let Some((_, existing)) = old.next_if(|(id, _)| *id == revision) {
+                merged.push((revision, existing));
+            } else {
+                merged.push((revision, Execution::default()));
+            }
+        }
+        self.executions = merged;
         self.cursor = 0;
     }
 
@@ -697,24 +732,22 @@ impl Environment {
         let mut firings = Vec::new();
         while firings.len() < budget {
             let mut next = None;
-            for _ in 0..self.selected.len() {
-                let revision = self.selected[self.cursor];
-                self.cursor = (self.cursor + 1) % self.selected.len();
-                if let Some(firing) = self.next_firing(revision, reader)? {
+            let count = self.executions.len();
+            for _ in 0..count {
+                let index = self.cursor;
+                self.cursor = (self.cursor + 1) % count;
+                if let Some(firing) = self.next_firing(index, reader)? {
                     next = Some(firing);
                     break;
                 }
             }
-            let Some(firing) = next else {
+            let Some((firing, fired_key)) = next else {
                 return Ok(Advance {
                     progress: Progress::Quiescent,
                     firings,
                 });
             };
-            self.fired.insert((
-                firing.revision,
-                firing.binding.iter().map(|(k, v)| (*k, *v)).collect(),
-            ));
+            self.fired.insert(&Entry::new(&fired_key));
             let mut added = TribleSet::new();
             for trible in firing.emitted.facts().iter() {
                 if !self.facts.contains(trible) {
@@ -727,7 +760,7 @@ impl Environment {
                 if touches_program_vocabulary(&added) {
                     self.external_epoch = self.fact_epoch;
                 } else {
-                    for execution in self.executions.values_mut() {
+                    for (_, execution) in &mut self.executions {
                         if (execution.frontier.is_some() || execution.batch.is_some())
                             && execution.checked_epoch >= self.external_epoch
                             && execution
@@ -753,10 +786,11 @@ impl Environment {
 
     fn next_firing<E>(
         &mut self,
-        revision: Id,
+        index: usize,
         reader: Option<&StringReader<'_, E>>,
-    ) -> Result<Option<Firing>, ReadAdvanceError<E>> {
-        let execution = self.executions.entry(revision).or_default();
+    ) -> Result<Option<(Firing, [u8; 32])>, ReadAdvanceError<E>> {
+        let (revision, execution) = &mut self.executions[index];
+        let revision = *revision;
         loop {
             if execution.batch.is_none() {
                 let changed = if let Some(previous) = execution.frontier.as_ref() {
@@ -831,16 +865,10 @@ impl Environment {
                                 if rule.content.is_empty() {
                                     return Ok(true);
                                 }
-                                let complete: Binding = rule
-                                    .projection
-                                    .iter()
-                                    .map(|&(term, slot)| {
-                                        (term, *binding.get(slot).expect("bound by constraint"))
-                                    })
-                                    .collect();
+                                let key = firing_key_from_query(revision, &rule.projection, binding);
                                 // A completed firing does not need its content again,
                                 // even if this delta rediscovers it after blob eviction.
-                                if self.fired.contains(&(revision, complete)) {
+                                if self.fired.has_prefix(&key) {
                                     return Ok(false);
                                 }
                                 for content in &rule.content {
@@ -884,11 +912,12 @@ impl Environment {
                 let Some(binding) = binding else {
                     break;
                 };
-                if self.fired.contains(&(revision, binding.clone())) {
+                let key = firing_key(revision, &binding);
+                if self.fired.has_prefix(&key) {
                     continue;
                 }
                 match batch.fire(revision, &binding) {
-                    Ok(firing) => return Ok(Some(firing)),
+                    Ok(firing) => return Ok(Some((firing, key))),
                     Err(error) => {
                         // A failed output is not consumed, even though Query::next
                         // has moved. Retry reports it again without partial output.
@@ -1079,13 +1108,31 @@ mod delta_tests {
                 "no old rows and no repeated prefix on resume"
             );
             assert_eq!(
-                env.executions[&revision].frontier.as_ref().unwrap().len(),
+                env.executions
+                    .iter()
+                    .find(|(id, _)| *id == revision)
+                    .unwrap()
+                    .1
+                    .frontier
+                    .as_ref()
+                    .unwrap()
+                    .len(),
                 105,
                 "frontier cannot pass unconsumed bindings"
             );
         }
         assert_eq!(env.advance(1).unwrap().progress, Progress::Quiescent);
-        assert_eq!(env.executions[&revision].frontier.as_ref().unwrap(), &facts);
+        assert_eq!(
+            env.executions
+                .iter()
+                .find(|(id, _)| *id == revision)
+                .unwrap()
+                .1
+                .frontier
+                .as_ref()
+                .unwrap(),
+            &facts
+        );
         env.extend(&facts);
         assert_eq!(env.advance(1).unwrap().progress, Progress::Quiescent);
         assert_eq!(
@@ -1282,5 +1329,46 @@ mod delta_tests {
             assert_eq!(strat.advance(5_000).unwrap().progress, Progress::Quiescent);
         }
         assert_eq!(unstrat.facts(), strat.facts());
+    }
+
+    #[test]
+    fn patch_fired_memo_distinguishes_revisions_and_select_retains_surviving_frontiers() {
+        let [a, b, c, d, x, y] = std::array::from_fn(|_| *genid());
+        let mut facts = TribleSet::new();
+        // Share the exact same term IDs (x, y) across r1 and r2 so only
+        // `revision` distinguishes their complete bindings in `self.fired`.
+        let r1 = *genid();
+        test_edge(&mut facts, r1, schema::operation.id(), schema::POSITIVE);
+        test_clause(&mut facts, r1, schema::matches.id(), x, a, y);
+        test_clause(&mut facts, r1, schema::emits.id(), x, b, y);
+        let r2 = *genid();
+        test_edge(&mut facts, r2, schema::operation.id(), schema::POSITIVE);
+        test_clause(&mut facts, r2, schema::matches.id(), x, a, y);
+        test_clause(&mut facts, r2, schema::emits.id(), x, c, y);
+        let r3 = test_copy_rule(&mut facts, d, b);
+        let [e0, v0] = std::array::from_fn(|_| *genid());
+        test_edge(&mut facts, e0, a, v0);
+
+        let mut env = Environment::new();
+        env.extend(&facts);
+        env.select([r1, r2, r3]);
+        let first = env.advance(10).unwrap();
+        assert_eq!(first.progress, Progress::Quiescent);
+        assert_eq!(first.firings.len(), 2);
+        assert_eq!(env.rules_decoded, 3);
+        assert_eq!(env.fired.len(), 2);
+
+        // Deselect r2, keep r1 and r3: r1 and r3 must retain their decoded rules and frontiers.
+        env.select([r3, r1]);
+        assert_eq!(env.advance(10).unwrap().progress, Progress::Quiescent);
+        assert_eq!(env.rules_decoded, 3, "surviving rules must retain cached decode");
+        assert_eq!(env.batches_built, 3, "surviving rules must retain frontier without re-seeding");
+
+        // Reselect r2: seeds fresh, but PATCH fired memo suppresses re-firing (e0, v0).
+        env.select([r1, r2, r3]);
+        let rerun = env.advance(10).unwrap();
+        assert_eq!(rerun.progress, Progress::Quiescent);
+        assert_eq!(rerun.firings.len(), 0);
+        assert_eq!(env.fired.len(), 2);
     }
 }

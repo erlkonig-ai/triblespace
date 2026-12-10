@@ -2,7 +2,7 @@
 // This keeps the lean integration closure independent of unrelated library
 // unit modules that require optional proptest, without adding a public metric.
 pub use triblespace_core::{
-    collection, id, id_hex, import, inline, macros, metadata, prelude, query, repo, trible,
+    collection, id, id_hex, import, inline, macros, metadata, patch, prelude, query, repo, trible,
 };
 #[path = "../src/reactive.rs"]
 #[allow(dead_code)]
