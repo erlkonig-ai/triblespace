@@ -242,6 +242,12 @@ pub struct Environment {
     executions: BTreeMap<Id, Execution>,
     #[cfg(test)]
     enumerated: usize,
+    #[cfg(test)]
+    batches_built: usize,
+    #[cfg(test)]
+    rules_decoded: usize,
+    #[cfg(test)]
+    delta_branches_built: usize,
 }
 
 type Binding = Vec<(Id, RawInline)>;
@@ -467,6 +473,8 @@ struct Batch {
     bound: BTreeSet<Id>,
     cores: BTreeMap<Id, Vec<(Id, Id)>>,
     templates: Vec<(Id, Id, Id)>,
+    #[cfg(test)]
+    delta_branches: usize,
 }
 
 impl Environment {
@@ -584,7 +592,16 @@ impl Environment {
                 if changed.as_ref().is_some_and(TribleSet::is_empty) {
                     return Ok(None);
                 }
-                execution.batch = Some(Batch::new(revision, self.facts.clone(), changed.as_ref())?);
+                let batch = Batch::new(revision, self.facts.clone(), changed.as_ref())?;
+                #[cfg(test)]
+                {
+                    self.rules_decoded += 1;
+                    if batch.query.is_some() {
+                        self.batches_built += 1;
+                    }
+                    self.delta_branches_built += batch.delta_branches;
+                }
+                execution.batch = Some(batch);
             }
             let batch = execution.batch.as_mut().expect("batch prepared");
             loop {
@@ -703,11 +720,15 @@ impl Batch {
         // native conjunction per delta position, combined by native union.
         // Equality helpers and immutable literal constraints sit outside it.
         // Union deduplicates identical complete bindings across delta branches.
+        let mut delta_branches = 0usize;
         if !inputs.is_empty() {
             let positions: Vec<_> = match changed {
                 Some(_) => (0..inputs.len()).map(Some).collect(),
                 None => vec![None],
             };
+            if changed.is_some() {
+                delta_branches = positions.len();
+            }
             let variants: Vec<_> = positions
                 .into_iter()
                 .map(|position| {
@@ -765,6 +786,8 @@ impl Batch {
             bound,
             cores,
             templates,
+            #[cfg(test)]
+            delta_branches,
         })
     }
 
@@ -869,5 +892,191 @@ mod delta_tests {
             env.enumerated, 103,
             "duplicate-only extension does no query work"
         );
+    }
+
+    fn test_edge(facts: &mut TribleSet, e: Id, a: Id, v: Id) {
+        let v: Inline<GenId> = v.to_inline();
+        facts.insert(&Trible::force(&e, &a, &v));
+    }
+
+    fn test_clause(facts: &mut TribleSet, rule: Id, rel: Id, s: Id, a: Id, o: Id) {
+        let c = *genid();
+        test_edge(facts, rule, rel, c);
+        test_edge(facts, c, schema::subject.id(), s);
+        test_edge(facts, c, schema::predicate.id(), a);
+        test_edge(facts, c, schema::object.id(), o);
+    }
+
+    fn test_copy_rule(facts: &mut TribleSet, input: Id, output: Id) -> Id {
+        let rev = *genid();
+        test_edge(facts, rev, schema::operation.id(), schema::POSITIVE);
+        let (x, y) = (*genid(), *genid());
+        test_clause(facts, rev, schema::matches.id(), x, input, y);
+        test_clause(facts, rev, schema::emits.id(), x, output, y);
+        rev
+    }
+
+    #[test]
+    fn unrelated_delta_skips_batch_build_and_rule_decode_in_constant_time() {
+        let [a, b, c, d, e, f] = std::array::from_fn(|_| *genid());
+        let mut facts = TribleSet::new();
+        let r1 = test_copy_rule(&mut facts, a, b);
+        let r2 = test_copy_rule(&mut facts, c, d);
+        let r3 = test_copy_rule(&mut facts, e, f);
+
+        let mut env = Environment::new();
+        env.extend(&facts);
+        env.select([r1, r2, r3]);
+        assert_eq!(env.advance(20).unwrap().progress, Progress::Quiescent);
+        assert_eq!(env.rules_decoded, 3);
+        assert_eq!(env.batches_built, 3);
+
+        let mut delta = TribleSet::new();
+        for _ in 0..50 {
+            test_edge(&mut delta, *genid(), a, *genid());
+        }
+        env.extend(&delta);
+        let run = env.advance(200).unwrap();
+        assert_eq!(run.progress, Progress::Quiescent);
+        assert_eq!(run.firings.len(), 50);
+        assert_eq!(
+            env.rules_decoded, 3,
+            "unrelated deltas must not re-decode unchanged rules"
+        );
+        assert_eq!(
+            env.batches_built, 4,
+            "only r1 should build a delta batch; r2 and r3 must skip in O(1)"
+        );
+    }
+
+    #[test]
+    fn active_delta_builds_only_matching_predicate_branches_and_reuses_decoded_rule() {
+        let [a, b, c, d, out] = std::array::from_fn(|_| *genid());
+        let [x, y, z, w, u] = std::array::from_fn(|_| *genid());
+        let mut facts = TribleSet::new();
+        let rev = *genid();
+        test_edge(&mut facts, rev, schema::operation.id(), schema::POSITIVE);
+        test_clause(&mut facts, rev, schema::matches.id(), x, a, y);
+        test_clause(&mut facts, rev, schema::matches.id(), y, b, z);
+        test_clause(&mut facts, rev, schema::matches.id(), z, c, w);
+        test_clause(&mut facts, rev, schema::matches.id(), w, d, u);
+        test_clause(&mut facts, rev, schema::emits.id(), x, out, u);
+
+        let [x0, y0, z0, w0, u0, u1] = std::array::from_fn(|_| *genid());
+        test_edge(&mut facts, x0, a, y0);
+        test_edge(&mut facts, y0, b, z0);
+        test_edge(&mut facts, z0, c, w0);
+        test_edge(&mut facts, w0, d, u0);
+
+        let mut env = Environment::new();
+        env.extend(&facts);
+        env.select([rev]);
+        let seed = env.advance(10).unwrap();
+        assert_eq!(seed.progress, Progress::Quiescent);
+        assert_eq!(seed.firings.len(), 1);
+        assert_eq!(env.rules_decoded, 1);
+
+        let mut delta = TribleSet::new();
+        test_edge(&mut delta, w0, d, u1);
+        env.extend(&delta);
+        let run = env.advance(10).unwrap();
+        assert_eq!(run.progress, Progress::Quiescent);
+        assert_eq!(run.firings.len(), 1);
+        assert!(exists!(env.facts().pattern::<GenId>(
+            x0.to_inline(),
+            out.to_inline(),
+            u1.to_inline()
+        )));
+        assert_eq!(
+            env.rules_decoded, 1,
+            "data-only delta must reuse the cached decoded rule"
+        );
+        assert_eq!(
+            env.delta_branches_built, 1,
+            "4-clause join with only predicate `d` in delta must build 1 branch, not 4"
+        );
+    }
+
+    #[test]
+    fn program_schema_delta_invalidates_cached_rule_and_preserves_dynamic_updates() {
+        let [a, out1, out2, unrelated] = std::array::from_fn(|_| *genid());
+        let [x, y] = std::array::from_fn(|_| *genid());
+        let mut facts = TribleSet::new();
+        let rev = *genid();
+        test_edge(&mut facts, rev, schema::operation.id(), schema::POSITIVE);
+        test_clause(&mut facts, rev, schema::matches.id(), x, a, y);
+        test_clause(&mut facts, rev, schema::emits.id(), x, out1, y);
+
+        let mut env = Environment::new();
+        env.extend(&facts);
+        env.select([rev]);
+        assert_eq!(env.advance(10).unwrap().progress, Progress::Quiescent);
+        assert_eq!(env.rules_decoded, 1);
+
+        // Unrelated data does not invalidate the cached rule.
+        let mut noise = TribleSet::new();
+        test_edge(&mut noise, *genid(), unrelated, *genid());
+        env.extend(&noise);
+        assert_eq!(env.advance(10).unwrap().progress, Progress::Quiescent);
+        assert_eq!(env.rules_decoded, 1);
+
+        // Dynamically adding a second emits clause on `rev` + a new `a` fact
+        // must invalidate the cache and emit both `out1` and `out2`.
+        let mut dyn_update = TribleSet::new();
+        test_clause(&mut dyn_update, rev, schema::emits.id(), x, out2, y);
+        let [e1, v1] = std::array::from_fn(|_| *genid());
+        test_edge(&mut dyn_update, e1, a, v1);
+        env.extend(&dyn_update);
+        let run = env.advance(10).unwrap();
+        assert_eq!(run.progress, Progress::Quiescent);
+        assert_eq!(run.firings.len(), 1);
+        assert_eq!(env.rules_decoded, 2);
+        assert!(exists!(env.facts().pattern::<GenId>(
+            e1.to_inline(),
+            out1.to_inline(),
+            v1.to_inline()
+        )));
+        assert!(exists!(env.facts().pattern::<GenId>(
+            e1.to_inline(),
+            out2.to_inline(),
+            v1.to_inline()
+        )));
+    }
+
+    #[test]
+    fn unstratified_multi_stratum_pipeline_matches_stratified_with_linear_decodes() {
+        let preds: [Id; 6] = std::array::from_fn(|_| *genid());
+        let mut program = TribleSet::new();
+        let mut rules = Vec::new();
+        for i in 0..5 {
+            rules.push(test_copy_rule(&mut program, preds[i], preds[i + 1]));
+        }
+        let mut data = TribleSet::new();
+        for _ in 0..200 {
+            test_edge(&mut data, *genid(), preds[0], *genid());
+        }
+
+        // Unstratified round-robin across all 5 rules.
+        let mut unstrat = Environment::new();
+        unstrat.extend(&program);
+        unstrat.extend(&data);
+        unstrat.select(rules.iter().copied());
+        let run = unstrat.advance(5_000).unwrap();
+        assert_eq!(run.progress, Progress::Quiescent);
+        assert_eq!(run.firings.len(), 1_000);
+        assert_eq!(
+            unstrat.rules_decoded, 5,
+            "5-rule pipeline must decode each rule once, not once per firing"
+        );
+
+        // Compare byte-for-byte with stratified execution.
+        let mut strat = Environment::new();
+        strat.extend(&program);
+        strat.extend(&data);
+        for &r in &rules {
+            strat.select([r]);
+            assert_eq!(strat.advance(5_000).unwrap().progress, Progress::Quiescent);
+        }
+        assert_eq!(unstrat.facts(), strat.facts());
     }
 }
