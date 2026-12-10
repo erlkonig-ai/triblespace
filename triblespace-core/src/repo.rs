@@ -1049,8 +1049,8 @@ pub trait BlobStoreKeep {
 /// resident blob any 32 bytes of it name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RetentionRoots {
-    direct: BTreeSet<[u8; INLINE_LEN]>,
-    recursive: BTreeSet<[u8; INLINE_LEN]>,
+    direct: PATCH<INLINE_LEN, IdentitySchema>,
+    recursive: PATCH<INLINE_LEN, IdentitySchema>,
 }
 
 impl RetentionRoots {
@@ -1066,7 +1066,7 @@ impl RetentionRoots {
         S: BlobEncoding + 'static,
         Handle<S>: InlineEncoding,
     {
-        self.direct.insert(handle.raw);
+        self.direct.insert(&Entry::new(&handle.raw));
     }
 
     /// Retain `handle` and every resident descendant reached through the
@@ -1076,19 +1076,19 @@ impl RetentionRoots {
         S: BlobEncoding + 'static,
         Handle<S>: InlineEncoding,
     {
-        self.recursive.insert(handle.raw);
+        self.recursive.insert(&Entry::new(&handle.raw));
     }
 
     /// Merge another policy result into this one.
     pub fn union(&mut self, other: Self) {
-        self.direct.extend(other.direct);
-        self.recursive.extend(other.recursive);
+        self.direct.union(other.direct);
+        self.recursive.union(other.recursive);
     }
 
     /// Direct roots in deterministic handle order.
     pub fn direct(&self) -> impl ExactSizeIterator<Item = Inline<Handle<UnknownBlob>>> + '_ {
         self.direct
-            .iter()
+            .iter_ordered()
             .copied()
             .map(Inline::<Handle<UnknownBlob>>::new)
     }
@@ -1096,7 +1096,7 @@ impl RetentionRoots {
     /// Recursive roots in deterministic handle order.
     pub fn recursive(&self) -> impl ExactSizeIterator<Item = Inline<Handle<UnknownBlob>>> + '_ {
         self.recursive
-            .iter()
+            .iter_ordered()
             .copied()
             .map(Inline::<Handle<UnknownBlob>>::new)
     }
@@ -1571,4 +1571,47 @@ pub fn potential_handles<'a>(
         value.copy_from_slice(&raw[V_START..=V_END]);
         Inline::<Handle<UnknownBlob>>::new(value)
     })
+}
+
+#[cfg(test)]
+mod retention_roots_tests {
+    use super::*;
+
+    #[test]
+    fn retention_roots_union_and_ordered_iteration_match_lexicographic_order() {
+        let h1 = Inline::<Handle<UnknownBlob>>::new([0x01; INLINE_LEN]);
+        let h2 = Inline::<Handle<UnknownBlob>>::new([0x02; INLINE_LEN]);
+        let h3 = Inline::<Handle<UnknownBlob>>::new([0x03; INLINE_LEN]);
+        let h4 = Inline::<Handle<UnknownBlob>>::new([0x04; INLINE_LEN]);
+
+        let mut left = RetentionRoots::new();
+        assert!(left.is_empty());
+        left.retain_direct(h3);
+        left.retain_direct(h1);
+        left.retain_recursive(h4);
+
+        let mut right = RetentionRoots::new();
+        right.retain_direct(h2);
+        right.retain_direct(h1);
+        right.retain_recursive(h2);
+
+        left.union(right);
+        assert!(!left.is_empty());
+
+        let direct: Vec<_> = left.direct().collect();
+        let recursive: Vec<_> = left.recursive().collect();
+        assert_eq!(left.direct().len(), 3);
+        assert_eq!(direct, vec![h1, h2, h3]);
+        assert_eq!(left.recursive().len(), 2);
+        assert_eq!(recursive, vec![h2, h4]);
+
+        let mut same = RetentionRoots::new();
+        for h in [h2, h3, h1] {
+            same.retain_direct(h);
+        }
+        for h in [h4, h2] {
+            same.retain_recursive(h);
+        }
+        assert_eq!(left, same);
+    }
 }
