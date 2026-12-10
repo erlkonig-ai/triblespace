@@ -257,16 +257,26 @@ pub struct Advance {
     pub firings: Vec<Firing>,
 }
 
+#[derive(Clone, Debug)]
+struct Wave {
+    rules: Vec<usize>,
+    cursor: usize,
+}
+
 /// A continuing native fact environment. See module documentation for restart
 /// and immutable revision semantics.
 #[derive(Default)]
 pub struct Environment {
     facts: TribleSet,
     fired: PATCH<32, IdentitySchema, ()>,
-    cursor: usize,
     executions: Vec<(Id, Execution)>,
     fact_epoch: u64,
     external_epoch: u64,
+    program_epoch: u64,
+    /// Cached condensation-DAG waves `(program_epoch, waves)`.
+    schedule: Option<(u64, Vec<Wave>)>,
+    /// Lowest wave index that may still have pending firings.
+    active_wave: usize,
     #[cfg(test)]
     enumerated: usize,
     #[cfg(test)]
@@ -658,6 +668,11 @@ impl Environment {
         if self.facts.len() != before {
             self.fact_epoch += 1;
             self.external_epoch = self.fact_epoch;
+            if touches_program_vocabulary(facts) {
+                self.program_epoch = self.fact_epoch;
+                self.schedule = None;
+            }
+            self.active_wave = 0;
         }
     }
 
@@ -687,7 +702,88 @@ impl Environment {
             }
         }
         self.executions = merged;
-        self.cursor = 0;
+        self.schedule = None;
+        self.active_wave = 0;
+    }
+
+    fn ensure_schedule(&mut self) {
+        if self
+            .schedule
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch == self.program_epoch)
+        {
+            return;
+        }
+        let waves = self.compute_waves();
+        self.schedule = Some((self.program_epoch, waves));
+        self.active_wave = 0;
+    }
+
+    /// Partition selected rules into topological condensation-DAG waves when
+    /// `analysis::analyze` proves the program `WeaklyAcyclic`.
+    ///
+    /// Independent strata share wave 0 (preserving 1-for-1 round-robin fairness),
+    /// while dependent strata wait for every upstream stratum to converge so
+    /// downstream joins open one batch over the converged delta instead of
+    /// thrashing on 1-fact partial deltas. Potentially divergent, program-writing,
+    /// or malformed programs fall back to a single flat round-robin wave.
+    fn compute_waves(&self) -> Vec<Wave> {
+        let count = self.executions.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        if count == 1 {
+            return vec![Wave {
+                rules: vec![0],
+                cursor: 0,
+            }];
+        }
+        let flat = || {
+            vec![Wave {
+                rules: (0..count).collect(),
+                cursor: 0,
+            }]
+        };
+        let Ok(report) = analysis::analyze(&self.facts, self.executions.iter().map(|(id, _)| *id))
+        else {
+            return flat();
+        };
+        if !report.is_weakly_acyclic() {
+            return flat();
+        }
+        let mut rule_to_stratum: BTreeMap<Id, usize> = BTreeMap::new();
+        for (stratum_idx, stratum) in report.strata.iter().enumerate() {
+            for &rule in &stratum.rules {
+                rule_to_stratum.insert(rule, stratum_idx);
+            }
+        }
+        let mut depth = vec![0usize; report.strata.len()];
+        for (u_stratum, stratum) in report.strata.iter().enumerate() {
+            for &rule in &stratum.rules {
+                if let Some(targets) = report.rule_activations.get(&rule) {
+                    for &target in targets {
+                        let v_stratum = rule_to_stratum[&target];
+                        if v_stratum != u_stratum {
+                            depth[v_stratum] = depth[v_stratum].max(depth[u_stratum] + 1);
+                        }
+                    }
+                }
+            }
+        }
+        let max_depth = depth.iter().copied().max().unwrap_or(0);
+        let mut waves = vec![
+            Wave {
+                rules: Vec::new(),
+                cursor: 0,
+            };
+            max_depth + 1
+        ];
+        for (exec_idx, &(revision, _)) in self.executions.iter().enumerate() {
+            let d = depth[rule_to_stratum[&revision]];
+            waves[d].rules.push(exec_idx);
+        }
+        waves.retain(|w| !w.rules.is_empty());
+        waves
     }
 
     /// Every incomparable revision in this frame, using the existing DAG
@@ -729,17 +825,27 @@ impl Environment {
         budget: usize,
         reader: Option<&StringReader<'_, E>>,
     ) -> Result<Advance, ReadAdvanceError<E>> {
+        self.ensure_schedule();
         let mut firings = Vec::new();
         while firings.len() < budget {
             let mut next = None;
-            let count = self.executions.len();
-            for _ in 0..count {
-                let index = self.cursor;
-                self.cursor = (self.cursor + 1) % count;
-                if let Some(firing) = self.next_firing(index, reader)? {
-                    next = Some(firing);
-                    break;
+            let wave_count = self.schedule.as_ref().map_or(0, |(_, waves)| waves.len());
+            'search: while self.active_wave < wave_count {
+                let w = self.active_wave;
+                let rule_count = self.schedule.as_ref().expect("schedule").1[w].rules.len();
+                for _ in 0..rule_count {
+                    let index = {
+                        let wave = &mut self.schedule.as_mut().expect("schedule").1[w];
+                        let idx = wave.rules[wave.cursor];
+                        wave.cursor = (wave.cursor + 1) % rule_count;
+                        idx
+                    };
+                    if let Some(firing) = self.next_firing(index, reader)? {
+                        next = Some(firing);
+                        break 'search;
+                    }
                 }
+                self.active_wave += 1;
             }
             let Some((firing, fired_key)) = next else {
                 return Ok(Advance {
@@ -759,6 +865,10 @@ impl Environment {
                 self.fact_epoch += 1;
                 if touches_program_vocabulary(&added) {
                     self.external_epoch = self.fact_epoch;
+                    self.program_epoch = self.fact_epoch;
+                    self.schedule = None;
+                    self.active_wave = 0;
+                    self.ensure_schedule();
                 } else {
                     for (_, execution) in &mut self.executions {
                         if (execution.frontier.is_some() || execution.batch.is_some())
