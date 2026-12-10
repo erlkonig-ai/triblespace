@@ -138,12 +138,19 @@ fn euid() -> u32 {
 }
 
 /// The directory this user's owner sockets live in. Nothing is created.
+///
+/// Without `/run/user/<uid>` (macOS) it is `/tmp/triblespace-<uid>`, not
+/// `$TMPDIR`: launchd gives a GUI app a per-session `/var/folders/.../T/`
+/// while an ssh shell or `env -i` gets `/tmp`, so the two would look in
+/// different places and a running owner would read as unavailable.
+/// [`check_private_dir`] still refuses a directory that isn't this user's,
+/// private, and real.
 pub fn socket_dir() -> PathBuf {
     let uid = euid();
     let run = PathBuf::from(format!("/run/user/{uid}"));
     match std::fs::symlink_metadata(&run) {
         Ok(meta) if meta.is_dir() && meta.uid() == uid => run.join("triblespace"),
-        _ => std::env::temp_dir().join(format!("triblespace-{uid}")),
+        _ => PathBuf::from("/tmp").join(format!("triblespace-{uid}")),
     }
 }
 
