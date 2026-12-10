@@ -356,18 +356,59 @@ mod tests {
             Err(CollectionOperationError::Fatal(_))
         ));
     }
+
+    #[test]
+    fn read_attached_error_preserves_typed_try_from_cover_source() {
+        use crate::collection::{Collection, CollectionHandle, Support};
+        use crate::inline::Inline;
+
+        let mut store = MemoryRepo::default();
+        let snapshot = store.snapshot().unwrap();
+        let handle = CollectionHandle::new([0xAB; 32]);
+        let target: Collection<Rank9AcceleratedSuccinctArchiveBlob> =
+            Collection::from_handle(handle);
+        let parent: Collection<SimpleArchive> =
+            Collection::from_handle(Inline::new([0xCD; 32]));
+        let attached = AttachedSnapshot::new(
+            snapshot,
+            Cover::from_data(target, std::iter::empty()),
+            Support::from_data(parent, std::iter::empty()),
+            Support::from_data(parent, std::iter::empty()),
+            Default::default(),
+        );
+        let err = read_attached(&attached)
+            .err()
+            .expect("missing descriptor must fail");
+        let source = err
+            .source()
+            .expect("ReadAttachedError must expose its typed TryFromCoverError source");
+        assert!(
+            matches!(
+                source.downcast_ref::<TryFromCoverError<
+                    <<MemoryRepo as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>,
+                    Rank9AcceleratedViewError,
+                >>(),
+                Some(TryFromCoverError::DescriptorGet { collection, .. }) if *collection == handle
+            ),
+            "expected typed TryFromCoverError::DescriptorGet source, got: {err}"
+        );
+    }
 }
 
 /// Failure to read the stored attached Succinct or Rank9 cover.
 #[derive(Debug)]
-pub struct ReadAttachedError(String);
+pub struct ReadAttachedError(Box<dyn Error + Send + Sync + 'static>);
 
 impl fmt::Display for ReadAttachedError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "read the attached cover: {}", self.0)
     }
 }
-impl Error for ReadAttachedError {}
+impl Error for ReadAttachedError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 /// Read persisted Succinct or Rank9 attachments only. Every uncovered
 /// foundation is named in `unread`, even when its source bytes are resident.
@@ -379,11 +420,11 @@ where
     R: StoreRead,
     E: CollectionEncoding,
     UnionArchive<OrderedUniverse>: TryFromCover<E>,
-    <UnionArchive<OrderedUniverse> as TryFromCover<E>>::Error: fmt::Display,
+    <UnionArchive<OrderedUniverse> as TryFromCover<E>>::Error: Error + Send + Sync + 'static,
 {
     let cover = attached
         .view()
-        .map_err(|error| ReadAttachedError(error.to_string()))?;
+        .map_err(|error| ReadAttachedError(Box::new(error)))?;
     Ok(AttachedRead::new(cover, attached.residual().clone()))
 }
 
@@ -396,7 +437,7 @@ where
     R: StoreRead,
     E: CollectionEncoding,
     UnionArchive<OrderedUniverse>: TryFromCover<E>,
-    <UnionArchive<OrderedUniverse> as TryFromCover<E>>::Error: fmt::Display,
+    <UnionArchive<OrderedUniverse> as TryFromCover<E>>::Error: Error + Send + Sync + 'static,
 {
     read_attached(attached)
 }
