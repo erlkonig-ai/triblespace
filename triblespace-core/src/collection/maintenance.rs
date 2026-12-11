@@ -2274,4 +2274,64 @@ mod tests {
         assert_eq!(tier(511), 2);
         assert_eq!(tier(512), 3);
     }
+
+    /// Once a time budget stops a call, the attachment walk stops with it:
+    /// it does not go on to offer every finer node beneath the declined
+    /// merge, which on a long-lived collection is every historical leaf.
+    #[test]
+    fn a_stopped_time_budget_ends_the_attachment_walk() {
+        use crate::blob::encodings::succinctarchive::SuccinctArchiveBlob;
+        use crate::collection::succinctarchive_union::simple_to_succinct;
+        use crate::collection::{
+            AdmissionPolicy, CanonicalAttachment, CollectionPolicy, CollectionStore,
+            CollectionStoreExt,
+        };
+        use crate::repo::memoryrepo::MemoryRepo;
+        use crate::repo::SnapshotSource;
+        use crate::trible::{Fragment, Trible, TribleSet, TRIBLE_LEN};
+        use futures::executor::block_on;
+
+        let host = SigningKey::from_bytes(&[7; 32]);
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::direct(host.verifying_key()),
+            AdmissionPolicy::direct(host.verifying_key()),
+        );
+        let mut store = MemoryRepo::for_host(host.verifying_key());
+        let root = store.collection("stopped-walk", policy).unwrap();
+        let attached = store.attach(root, simple_to_succinct()).unwrap();
+        for batch in 0..2u8 {
+            for n in 1..=8u8 {
+                let mut data = [1u8; TRIBLE_LEN];
+                data[..16].fill(batch * 8 + n);
+                data[16..32].fill(1);
+                let facts: TribleSet = [Trible::force_raw(data).unwrap()].into_iter().collect();
+                store.commit(root, &host, Fragment::from(facts)).unwrap();
+            }
+            block_on(store.maintain(root, &host)).unwrap();
+        }
+        let planning = store.snapshot().unwrap();
+        // Two merges of eight unattached foundations each: the first merge
+        // is the call's first unit; the time budget then stops the call.
+        let mut offered = 0;
+        let mut meter = Meter::new(Budget::Time(std::time::Duration::ZERO));
+        visit_attachments::<_, CanonicalAttachment<SuccinctArchiveBlob>, _>(
+            &planning,
+            attached,
+            AttachSigner::Legacy(&host),
+            &Unfetched::default(),
+            &mut Vec::new(),
+            &mut meter,
+            |_, _, _, has_finer, budget| {
+                offered += 1;
+                Ok(if budget.permits(1, has_finer) {
+                    AttachmentStep::Completed(1)
+                } else {
+                    AttachmentStep::Deferred
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(offered, 2, "the first merge, then the one the budget declined");
+        assert_eq!(meter.progress(), Progress::Partial);
+    }
 }

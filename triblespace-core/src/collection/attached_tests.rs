@@ -1945,6 +1945,91 @@ fn bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves() {
 /// No query value exists between preparing writer work and publishing it.
 /// Concurrent arrivals stay pending; replay is idempotent and the host is
 /// checked again at publication, before any bytes or ATTACHes are stored.
+/// Two merges on the root's frontier, each over eight foundations whose own
+/// Succinct attachments are already there, and neither merge attached. Their
+/// lengths come back with them.
+fn two_merges_over_attached_leaves(
+    name: &str,
+) -> (MemoryRepo, Collection<SuccinctArchiveBlob>, Vec<(CollectionData, u64)>) {
+    let (mut store, root, attached) = succinct_root(name);
+    let mut foundations = Vec::new();
+    for batch in 0..2u8 {
+        for n in 1..=8u8 {
+            foundations.push(commit(&mut store, root, row(batch * 8 + n, 1, 1)));
+        }
+        block_on(store.maintain(root, &host())).unwrap();
+    }
+    for foundation in foundations {
+        map_succinct(&mut store, attached, foundation, &host());
+    }
+    let snapshot = store.snapshot().unwrap();
+    let coverage = CoverageRead::coverage(&snapshot, &BTreeSet::from([root.handle()])).unwrap();
+    let merges: Vec<_> = coverage
+        .frontier(root.handle())
+        .map(|node| {
+            let length = snapshot
+                .metadata(Handle::<SimpleArchive>::from_hash(node))
+                .unwrap()
+                .unwrap()
+                .length;
+            (node, length)
+        })
+        .collect();
+    assert_eq!(merges.len(), 2, "two merges on the frontier");
+    assert_eq!(
+        snapshot.attached(attached).unwrap().residual().len(),
+        0,
+        "every foundation is attached"
+    );
+    drop(snapshot);
+    (store, attached, merges)
+}
+
+/// A merge the time budget declines is work left even when the finer nodes
+/// beneath it are all attached: a fresh call would attach it.
+#[test]
+fn a_merge_a_spent_time_budget_declines_is_work_left() {
+    use crate::budget::{Budget, Progress};
+    let (mut store, attached, _) = two_merges_over_attached_leaves("time-declined-merge");
+    let spent = Budget::Time(std::time::Duration::ZERO);
+    for progress in [Progress::Partial, Progress::Complete] {
+        assert_eq!(
+            budgeted::<super::CanonicalAttachment<SuccinctArchiveBlob>>(
+                &mut store,
+                attached,
+                &host(),
+                spent
+            )
+            .unwrap(),
+            (1, progress)
+        );
+    }
+}
+
+/// A merge that fits the call's byte budget, declined only because an
+/// earlier unit spent part of it, is work left: a fresh call would attach it.
+/// (A merge larger than the whole budget is not; see
+/// `bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves`.)
+#[test]
+fn a_fitting_merge_a_partly_spent_byte_budget_declines_is_work_left() {
+    use crate::budget::{Budget, Progress};
+    let (mut store, attached, merges) = two_merges_over_attached_leaves("bytes-declined-merge");
+    let largest = merges.iter().map(|(_, length)| *length).max().unwrap();
+    let fits_one = Budget::SourceBytes(largest);
+    for progress in [Progress::Partial, Progress::Complete] {
+        assert_eq!(
+            budgeted::<super::CanonicalAttachment<SuccinctArchiveBlob>>(
+                &mut store,
+                attached,
+                &host(),
+                fits_one
+            )
+            .unwrap(),
+            (1, progress)
+        );
+    }
+}
+
 #[test]
 fn staged_upkeep_requires_publication_and_preserves_scope() {
     let (mut store, root, attached) = succinct_root("staged-upkeep");
