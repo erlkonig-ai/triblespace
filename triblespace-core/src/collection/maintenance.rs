@@ -161,8 +161,19 @@ fn members(set: &CoverageSet) -> Vec<CollectionData> {
     set.iter_ordered().map(|raw| Inline::new(*raw)).collect()
 }
 
+/// What [`walk`] does with one node.
+enum Step {
+    /// Take the node: its support is covered.
+    Cover,
+    /// Do not take it; go on to the finer nodes beneath it.
+    Descend,
+    /// End the walk here: nothing more will be taken.
+    Stop,
+}
+
 /// Walk one collection's lattice from its frontier, widest node first,
-/// taking every node `take` accepts and descending from every other one.
+/// taking every node `take` covers and descending from every node it
+/// descends. A [`Step::Stop`] ends the walk at once.
 ///
 /// A node inside what is already covered adds nothing and is neither taken
 /// nor descended. A node `take` refuses is descended: the host's driven
@@ -182,7 +193,7 @@ fn walk<F>(
     mut take: F,
 ) -> Result<CoverageSet, CollectionRealizationError>
 where
-    F: FnMut(CollectionData, &CoverageSet) -> Result<bool, CollectionRealizationError>,
+    F: FnMut(CollectionData, &CoverageSet) -> Result<Step, CollectionRealizationError>,
 {
     let mut covered = CoverageSet::new();
     let Some(frontier) = coverage.frontier_set(collection) else {
@@ -204,9 +215,13 @@ where
         if support <= &covered {
             continue;
         }
-        if take(node, support)? {
-            covered.union(support.clone());
-            continue;
+        match take(node, support)? {
+            Step::Cover => {
+                covered.union(support.clone());
+                continue;
+            }
+            Step::Descend => {}
+            Step::Stop => break,
         }
         for inputs in coverage.producers(collection, node) {
             for input in inputs.iter() {
@@ -260,16 +275,16 @@ where
         };
         if !is_resident {
             absent.push((node, support.clone()));
-            return Ok(false);
+            return Ok(Step::Descend);
         }
         let missing = E::missing_representation_dependencies(node, snapshot)
             .map_err(CollectionRealizationError::resolution_source)?;
         if missing.is_empty() {
             cover.push((node, support.clone()));
-            return Ok(true);
+            return Ok(Step::Cover);
         }
         dependencies.extend(missing);
-        Ok(false)
+        Ok(Step::Descend)
     })?;
     Ok(Selection {
         cover,
@@ -374,9 +389,9 @@ where
         match usable_attachment::<R, E>(snapshot, coverage, attached.handle(), node)? {
             Some(attachment) => {
                 cover.push((node, attachment));
-                Ok(true)
+                Ok(Step::Cover)
             }
-            None => Ok(false),
+            None => Ok(Step::Descend),
         }
     })?;
     let (believed, _) = coverage.frontier_support(parent);
@@ -1248,10 +1263,15 @@ where
     // beneath it often need the same blob, and asking for it once is enough.
     let mut named = BTreeSet::new();
     walk(&coverage, parent, |node, _| {
+        // Nothing starts once a time budget has stopped the call, so the
+        // finer nodes beneath are not worth visiting either.
+        if budget.is_stopped() {
+            return Ok(Step::Stop);
+        }
         if usable_attachment::<_, M::Target>(planning, &coverage, attached.handle(), node)?
             .is_some()
         {
-            return Ok(true);
+            return Ok(Step::Cover);
         }
         // An ATTACH another key signed is believed nowhere: building one here
         // would be work nothing reads. Refused before anything is mapped or
@@ -1261,7 +1281,7 @@ where
         for sibling in &bound.siblings {
             match resident_attachment(planning, &coverage, *sibling, node)? {
                 Some(attachment) => siblings.push(attachment),
-                None => return Ok(false),
+                None => return Ok(Step::Descend),
             }
         }
         let has_finer = coverage
@@ -1271,17 +1291,17 @@ where
         match attempt(node, &bound.mapping, &siblings, has_finer, budget)? {
             AttachmentStep::Completed(bytes) => {
                 budget.spend(bytes);
-                Ok(true)
+                Ok(Step::Cover)
             }
             AttachmentStep::Deferred
-            | AttachmentStep::Rejected(CollectionOperationError::Capacity(_)) => Ok(false),
+            | AttachmentStep::Rejected(CollectionOperationError::Capacity(_)) => Ok(Step::Descend),
             // Wanted, and the node descended meanwhile; once asked for and
             // not got, only descended.
             AttachmentStep::Rejected(CollectionOperationError::MissingDependency(member)) => {
                 if !unfetched.contains(&member) && named.insert(member) {
                     wanted.push(vec![member]);
                 }
-                Ok(false)
+                Ok(Step::Descend)
             }
             AttachmentStep::Rejected(CollectionOperationError::Fatal(reason)) => {
                 Err(CollectionRealizationError::Derive {
@@ -1810,6 +1830,9 @@ where
         // The payload's bytes, when here, are what the mapping reads; one
         // that is not here costs nothing until it arrives.
         if !budget.permits(length.unwrap_or(0), false) {
+            if budget.is_stopped() {
+                break;
+            }
             continue;
         }
         match derive_leaf(

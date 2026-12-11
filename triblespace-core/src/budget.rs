@@ -84,9 +84,15 @@ impl Meter {
     }
 
     /// May a unit of `bytes` source bytes start? `has_finer`: smaller units
-    /// cover the same work, so declining this one defers nothing (the caller
-    /// descends to them), and under a byte budget the first-unit exception
-    /// does not apply to it.
+    /// cover the same work, and the caller descends to them when this one is
+    /// declined. Under a byte budget the first-unit exception does not apply
+    /// to such a unit.
+    ///
+    /// A declined unit is work left, except one with finer units that is
+    /// larger than the whole byte budget: no call with this budget would
+    /// ever run it, so its finer units are the work, and once they are done
+    /// nothing is left. A unit declined because earlier units spent the
+    /// budget, or because time ran out, would run first in a fresh call.
     pub(crate) fn permits(&mut self, bytes: u64, has_finer: bool) -> bool {
         let first = self.units == 0;
         let permitted = match self.budget {
@@ -103,10 +109,17 @@ impl Meter {
                 first || !self.stopped
             }
         };
-        if !permitted && !has_finer {
+        let never_fits = matches!(self.budget, Budget::SourceBytes(maximum) if bytes > maximum);
+        if !permitted && !(has_finer && never_fits) {
             self.deferred = true;
         }
         permitted
+    }
+
+    /// Whether a time budget has stopped this call. Nothing more will start,
+    /// so a caller can stop looking for units.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Record one completed unit of `bytes` source bytes.
@@ -156,6 +169,22 @@ mod tests {
         let mut meter = Meter::new(Budget::SourceBytes(10));
         assert!(!meter.permits(11, true), "no first-unit exception");
         assert_eq!(meter.progress(), Progress::Complete);
+    }
+
+    #[test]
+    fn a_unit_with_finer_alternatives_that_would_fit_a_fresh_call_is_left() {
+        let mut meter = Meter::new(Budget::SourceBytes(10));
+        assert!(meter.permits(6, true));
+        meter.spend(6);
+        assert!(!meter.permits(10, true), "fits the budget, not what is left");
+        assert_eq!(meter.progress(), Progress::Partial);
+
+        let mut meter = Meter::new(Budget::Time(Duration::ZERO));
+        assert!(meter.permits(1, true));
+        meter.spend(1);
+        assert!(!meter.permits(1, true));
+        assert!(meter.is_stopped());
+        assert_eq!(meter.progress(), Progress::Partial);
     }
 
     #[test]
