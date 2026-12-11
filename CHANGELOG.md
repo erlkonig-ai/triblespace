@@ -17,7 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `refresh_step(max_bytes) -> bool`, `maintain_until_with`'s stop closure
   (renamed `maintain_limited_with`), and `CLIMB_STEP_BYTES` (now
   `CLIMB_STEP: Budget`). `refresh_step(SourceBytes(0))` now replays one
-  record instead of none.
+  record instead of none. A unit the budget declines is reported as work
+  left, except a merged node larger than the whole byte budget, whose finer
+  nodes are its work instead; once a time budget stops a call, attachment
+  and derived upkeep stop looking for further units.
 
 - `Peer::subscribe_snapshots()` streams the latest frozen backing-store
   snapshot to local consumers, including publications from incoming landing.
