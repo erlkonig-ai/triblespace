@@ -1991,7 +1991,11 @@ lattice resolver decides to use.
 
 `Peer::health()` and `NetSender::health()` expose a bounded immutable sample of
 work the host already performs. Sampling does not run a probe or advance the
-host's observation clock. For each collection and peer the sample keeps the
+host's observation clock. `health_observer()` returns a cloneable read-only
+handle to the same observation cell. Its `snapshot()` remains usable while
+`Peer::reconcile()` holds a mutable peer borrow. The handle owns no store or
+host, starts no lazy host, and leaves observation timestamps unchanged.
+For each collection and peer the sample keeps the
 ends of both directions, the pushes of this side's trees and the pushes of
 the peer's trees received here (when the last one ended, whether it ended
 well, and how many did either way), with the roots of the record trees the

@@ -860,6 +860,12 @@ where
         self.sender.health()
     }
 
+    /// Obtain a read-only live health handle that remains usable while this
+    /// peer is mutably borrowed by reconciliation. Starts no lazy host.
+    pub fn health_observer(&self) -> crate::health::HealthObserver {
+        self.sender.health_observer()
+    }
+
     pub(crate) fn reconciler(&self) -> &Reconciler {
         &self.reconciler
     }
@@ -2861,6 +2867,34 @@ mod tests {
                 .iter()
                 .all(|entry| entry.local_frontier.is_some())
         );
+    }
+
+    #[test]
+    fn health_observer_sees_updates_during_mutable_reconcile_borrow() {
+        let key = SigningKey::from_bytes(&[93; 32]);
+        let id = EndpointId::from_bytes(&key.verifying_key().to_bytes()).unwrap();
+        let (sender, receiver, _wiring) = host::wire(id);
+        let producer = sender.clone();
+        let mut peer = Peer::with_wiring(MemoryRepo::default(), sender, receiver);
+        let observer = peer.health_observer();
+        let old = observer.snapshot();
+        let old_count = old.store.resident_blobs;
+        let pending = peer.reconcile(); // Holds the mutable borrow until dropped.
+        producer.observe_store(|store| store.resident_blobs = old_count + 1);
+        for reader in [&observer, &observer.clone()] {
+            let current = reader.snapshot();
+            assert_eq!(current.store.resident_blobs, old_count + 1);
+            assert_eq!(
+                current.observed_at, old.observed_at,
+                "reading is not a host tick"
+            );
+        }
+        assert_eq!(old.store.resident_blobs, old_count);
+        drop(pending);
+        drop(peer);
+        drop(producer);
+        drop(_wiring);
+        assert_eq!(observer.snapshot().store.resident_blobs, old_count + 1);
     }
 
     #[test]

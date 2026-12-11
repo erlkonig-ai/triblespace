@@ -452,10 +452,29 @@ impl HealthSnapshot {
     }
 }
 
+/// A read-only handle to the host's current runtime observations.
+///
+/// Cloning this handle keeps only the observation cell alive, not the peer,
+/// store or network host. Reading it starts no work and never refreshes an
+/// observation's age. After the producer stops, its last observations age normally.
+#[derive(Clone)]
+pub struct HealthObserver(Health);
+
+impl HealthObserver {
+    /// Capture the current observations without borrowing the peer.
+    pub fn snapshot(&self) -> Arc<HealthSnapshot> {
+        self.0.snapshot()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Health(Arc<Mutex<HealthSnapshot>>);
 
 impl Health {
+    pub(crate) fn observer(&self) -> HealthObserver {
+        HealthObserver(self.clone())
+    }
+
     pub(crate) fn new(node: EndpointId) -> Self {
         Self(Arc::new(Mutex::new(HealthSnapshot {
             node,

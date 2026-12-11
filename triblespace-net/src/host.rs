@@ -643,6 +643,11 @@ impl<R> NetSender<R> {
         self.health.snapshot()
     }
 
+    /// Observe current health independently of this sender's lifetime.
+    pub fn health_observer(&self) -> crate::health::HealthObserver {
+        self.health.observer()
+    }
+
     pub(crate) fn observe_store(&self, update: impl FnOnce(&mut StoreHealth)) {
         self.health.update(|health| update(&mut health.store));
     }
