@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fix the reactive live example's display of PATCH-backed selected revision IDs.
+
 - One bounded-work interface: `budget::Budget` (`Full`, `SourceBytes(n)`,
   `Time(d)`) and `budget::Progress` (`Complete`, `Partial`). Pile replay
   (`PileFile::refresh_step`, `SnapshotStep::snapshot_step`), attachment upkeep
