@@ -8,7 +8,6 @@
 //! residency of every blob. All IDs below were minted with `trible genid` on
 //! 2026-09-09; attributes use encoding-derived, not literal-pinned identities.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
@@ -16,6 +15,7 @@ use hifitime::Epoch;
 use triblespace_core::collection::CollectionHandle;
 use triblespace_core::macros::{attributes, entity, id_hex};
 use triblespace_core::metadata;
+use triblespace_core::patch::{Entry, IdentitySchema, PATCH};
 use triblespace_core::prelude::*;
 
 pub const COLLECTION_NAME: &str = "swarm-health";
@@ -360,7 +360,31 @@ pub fn measurements(
         .collect()
 }
 
-type Subject = (Component, Option<[u8; 32]>, Option<[u8; 32]>);
+const SUBJECT_KEY_LEN: usize = 1 + 1 + 32 + 1 + 32;
+type SubjectKey = [u8; SUBJECT_KEY_LEN];
+
+fn subject_key(
+    component: Component,
+    collection: Option<CollectionHandle>,
+    peer: Option<VerifyingKey>,
+) -> SubjectKey {
+    let mut key = [0u8; SUBJECT_KEY_LEN];
+    key[0] = match component {
+        Component::Host => 0,
+        Component::Store => 1,
+        Component::Collection => 2,
+        Component::Dht => 3,
+    };
+    if let Some(handle) = collection {
+        key[1] = 1;
+        key[2..34].copy_from_slice(&handle.raw);
+    }
+    if let Some(peer) = peer {
+        key[34] = 1;
+        key[35..67].copy_from_slice(&peer.to_bytes());
+    }
+    key
+}
 
 #[derive(Clone)]
 struct Episode {
@@ -378,7 +402,7 @@ struct Episode {
 pub struct Recorder {
     node: Fragment,
     session: Id,
-    episodes: BTreeMap<Subject, Episode>,
+    episodes: PATCH<SUBJECT_KEY_LEN, IdentitySchema, Episode>,
 }
 
 impl Recorder {
@@ -386,7 +410,7 @@ impl Recorder {
         Self {
             node: entity! { attrs::endpoint: endpoint },
             session: genid().forget(),
-            episodes: BTreeMap::new(),
+            episodes: PATCH::new(),
         }
     }
 
@@ -421,15 +445,11 @@ impl Recorder {
         measurements: impl IntoIterator<Item = Measurement>,
     ) -> anyhow::Result<Fragment> {
         let created = point(at)?;
-        let mut next = BTreeMap::new();
+        let mut next: PATCH<SUBJECT_KEY_LEN, IdentitySchema, Episode> = PATCH::new();
         for measurement in measurements {
             let condition = measurement.condition;
             let evidence = measurement.evidence;
-            let subject = (
-                condition.component,
-                condition.collection.map(|handle| handle.raw),
-                condition.peer.map(|key| key.to_bytes()),
-            );
+            let subject = subject_key(condition.component, condition.collection, condition.peer);
             let previous = self.episodes.get(&subject);
             let same_episode = previous.is_some_and(|previous| {
                 previous.state == condition.state && previous.alert == condition.alert
@@ -493,11 +513,11 @@ impl Recorder {
                     }
                 }
             };
-            next.insert(subject, episode);
+            next.replace(&Entry::with_value(&subject, episode));
         }
         self.episodes = next;
         let mut current = Fragment::empty();
-        for episode in self.episodes.values() {
+        for (_, episode) in self.episodes.iter_entries_ordered() {
             current += episode.facts.clone();
         }
         Ok(entity! {
