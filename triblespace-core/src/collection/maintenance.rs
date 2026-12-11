@@ -115,8 +115,18 @@ where
     let input: Blob<SimpleArchive> = reader.get(handle).map_err(|error| {
         CollectionRealizationError::storage("load a parent node to attach", error)
     })?;
+    let bytes = match budget.remaining_source_bytes() {
+        None => metadata.length,
+        Some(remaining) => match mapping.input_bytes(&input, siblings, reader, remaining) {
+            Ok(bytes) => bytes.max(metadata.length),
+            Err(error) => return Ok(AttachmentImage::Rejected(error)),
+        },
+    };
+    if !budget.permits(bytes, has_finer) {
+        return Ok(AttachmentImage::Deferred);
+    }
     Ok(match mapping.map(&input, siblings, reader) {
-        Ok(image) => AttachmentImage::Ready(metadata.length, image),
+        Ok(image) => AttachmentImage::Ready(bytes, image),
         Err(error) => AttachmentImage::Rejected(error),
     })
 }
@@ -2354,7 +2364,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(offered, 2, "the first merge, then the one the budget declined");
+        assert_eq!(
+            offered, 2,
+            "the first merge, then the one the budget declined"
+        );
         assert_eq!(meter.progress(), Progress::Partial);
     }
 }

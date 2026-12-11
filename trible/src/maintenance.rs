@@ -17,10 +17,12 @@ use triblespace_core::blob::encodings::utf8string::UTF8String;
 use triblespace_core::blob::IntoBlob;
 #[cfg(test)]
 use triblespace_core::blob::{Blob, TryFromBlob};
+use triblespace_core::budget::{Budget, Progress};
 use triblespace_core::collection::records::{CollectionHandle, CollectionRecord};
 use triblespace_core::collection::CollectionRead;
 use triblespace_core::collection::{
-    descriptor, Collection, CollectionRecordSelector, CollectionStoreExt, Mappings,
+    descriptor, CanonicalAttachment, Collection, CollectionRecordSelector, CollectionStoreExt,
+    Mappings,
 };
 #[cfg(test)]
 use triblespace_core::collection::{grant_collection_read, AdmissionPolicy, CollectionPolicy};
@@ -178,18 +180,22 @@ impl<'a> HopObservation<'a> {
         }
     }
 
-    fn finish(mut self, result: &Result<(Census, Census, Duration)>, publications: Publications) {
+    fn finish(
+        mut self,
+        result: &Result<(Census, Census, Duration, Progress)>,
+        publications: Publications,
+    ) {
         self.finished = true;
         (self.observer)(Event::HopFinished {
             collection: self.collection,
             elapsed: result
                 .as_ref()
-                .map(|(_, _, elapsed)| *elapsed)
+                .map(|(_, _, elapsed, _)| *elapsed)
                 .unwrap_or_else(|_| self.started.elapsed()),
             census: result
                 .as_ref()
                 .ok()
-                .map(|(before, after, _)| (*before, *after)),
+                .map(|(before, after, _, _)| (*before, *after)),
             publications,
             error: result.as_ref().err().map(|error| format!("{error:#}")),
         });
@@ -222,6 +228,7 @@ pub struct Driver<R, M = ()> {
     registered: M,
     dependencies: bool,
     backend: SuccinctBackend,
+    attachment_limit: Budget,
     state: MaintenanceState<R>,
     baseline: Option<R>,
     catch_up: bool,
@@ -267,6 +274,7 @@ impl<R: StoreSnapshot> Driver<R> {
             dependencies,
             backend,
             registered: (),
+            attachment_limit: Budget::SourceBytes(8 * 1024 * 1024),
             state: MaintenanceState::default(),
             baseline: None,
             catch_up: true,
@@ -290,6 +298,7 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             registered: (self.registered, registered),
             dependencies: self.dependencies,
             backend: self.backend,
+            attachment_limit: self.attachment_limit,
             state: self.state,
             baseline: self.baseline,
             catch_up: self.catch_up,
@@ -297,6 +306,15 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             passes: self.passes,
             telemetry: self.telemetry,
         }
+    }
+
+    /// Work allowed per attached target per tick. The default is 8 MiB of
+    /// source bytes. A target spends its own allowance, then the pass visits
+    /// other targets; partial progress requests another tick for its backlog.
+    pub fn with_attachment_limit(mut self, limit: Budget) -> Self {
+        self.attachment_limit = limit;
+        self.catch_up = true;
+        self
     }
 
     /// The registered mappings.
@@ -309,12 +327,8 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
     /// pass even if no input changed; an unchanged one changes nothing.
     pub fn retarget(&mut self, targets: impl IntoIterator<Item = Target>) {
         let references: Vec<Reference> = targets.into_iter().map(Reference::Native).collect();
-        let label = |references: &[Reference]| {
-            references
-                .iter()
-                .map(Reference::label)
-                .collect::<Vec<_>>()
-        };
+        let label =
+            |references: &[Reference]| references.iter().map(Reference::label).collect::<Vec<_>>();
         if label(&references) != label(&self.references) {
             self.references = references;
             self.catch_up = true;
@@ -370,6 +384,7 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             signer,
             self.dependencies,
             self.backend,
+            self.attachment_limit,
             &self.registered,
             &mut self.state,
             self.telemetry.as_mut(),
@@ -381,7 +396,12 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
         let after = store
             .snapshot()
             .map_err(|error| anyhow!("pile snapshot after maintenance: {error:?}"))?;
-        self.catch_up = maintenance_changed(&before, &after, &self.interests);
+        self.catch_up = self
+            .state
+            .hops
+            .values()
+            .any(|hop| hop.progress == Progress::Partial)
+            || maintenance_changed(&before, &after, &self.interests);
         self.baseline = Some(after);
         observer(Event::PassFinished {
             sequence: self.passes,
@@ -437,8 +457,9 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
     attached: bool,
     signer: &SigningKey,
     succinct_backend: SuccinctBackend,
+    attachment_limit: Budget,
     registered: &M,
-) -> Result<S::Snapshot> {
+) -> Result<(S::Snapshot, Progress)> {
     use triblespace_core::collection::latest::LatestBlob;
     use triblespace_core::collection::lww_register::LwwRegisterBlob;
     use triblespace_core::collection::{CollectionAttachment, CollectionRealization};
@@ -449,7 +470,8 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
         snapshot: &S::Snapshot,
         handle: CollectionHandle,
         signer: &SigningKey,
-    ) -> Result<S::Snapshot>
+        limit: Budget,
+    ) -> Result<(S::Snapshot, Progress)>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
         T: CollectionAttachment + MetaDescribe,
@@ -457,7 +479,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
     {
         let collection: Collection<T> = Collection::open(snapshot, handle)
             .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
-        pile.maintain_attached(collection, signer)
+        pile.maintain_attached_limited_with::<CanonicalAttachment<T>>(collection, signer, limit)
             .await
             .map_err(|error| anyhow!("maintain attached collection: {error}"))
     }
@@ -466,7 +488,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
     // representation's canonical one, which would refuse it.
     if let Some(algorithm) = algorithm.filter(|algorithm| registered.runs(*algorithm)) {
         return registered
-            .maintain(pile, snapshot, handle, algorithm, signer)
+            .maintain_limited(pile, snapshot, handle, algorithm, signer, attachment_limit)
             .await
             .map_err(|error| anyhow!("maintain registered collection: {error}"));
     }
@@ -477,27 +499,43 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
                 let collection = Collection::<SuccinctArchiveBlob>::open(snapshot, handle)
                     .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
                 return pile
-                    .maintain_attached_with::<triblespace_gpu::CudaSuccinctMapping>(
-                        collection, signer,
+                    .maintain_attached_limited_with::<triblespace_gpu::CudaSuccinctMapping>(
+                        collection,
+                        signer,
+                        attachment_limit,
                     )
                     .await
                     .map_err(|error| anyhow!("maintain CUDA Succinct attachments: {error}"));
             }
             #[cfg(not(feature = "succinct-cuda"))]
             succinct_backend.check_available()?;
-            attach::<S, SuccinctArchiveBlob>(pile, snapshot, handle, signer).await
+            attach::<S, SuccinctArchiveBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id() {
-            attach::<S, Rank9AcceleratedSuccinctArchiveBlob>(pile, snapshot, handle, signer).await
+            attach::<S, Rank9AcceleratedSuccinctArchiveBlob>(
+                pile,
+                snapshot,
+                handle,
+                signer,
+                attachment_limit,
+            )
+            .await
         } else if representation == <EntityIdSetBlob as MetaDescribe>::id() {
-            attach::<S, EntityIdSetBlob>(pile, snapshot, handle, signer).await
+            attach::<S, EntityIdSetBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <LatestBlob as MetaDescribe>::id() {
-            attach::<S, LatestBlob>(pile, snapshot, handle, signer).await
+            attach::<S, LatestBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <LwwRegisterBlob as MetaDescribe>::id() {
-            attach::<S, LwwRegisterBlob>(pile, snapshot, handle, signer).await
+            attach::<S, LwwRegisterBlob>(pile, snapshot, handle, signer, attachment_limit).await
         } else if representation == <triblespace_paths::PathSummaryBlob as MetaDescribe>::id() {
-            attach::<S, triblespace_paths::PathSummaryBlob>(pile, snapshot, handle, signer).await
+            attach::<S, triblespace_paths::PathSummaryBlob>(
+                pile,
+                snapshot,
+                handle,
+                signer,
+                attachment_limit,
+            )
+            .await
         } else if representation == <PortableBM25Blob as MetaDescribe>::id() {
-            attach::<S, PortableBM25Blob>(pile, snapshot, handle, signer).await
+            attach::<S, PortableBM25Blob>(pile, snapshot, handle, signer, attachment_limit).await
         } else {
             Err(anyhow!(
                 "attached representation {representation:X} is not implemented by this binary; \
@@ -511,7 +549,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
         snapshot: &S::Snapshot,
         handle: CollectionHandle,
         signer: &SigningKey,
-    ) -> Result<S::Snapshot>
+    ) -> Result<(S::Snapshot, Progress)>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
         T: CollectionRealization + MetaDescribe,
@@ -521,6 +559,7 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
             .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
         pile.maintain(collection, signer)
             .await
+            .map(|snapshot| (snapshot, Progress::Complete))
             .map_err(|error| anyhow!("maintain collection: {error}"))
     }
 
@@ -535,7 +574,9 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
         // Both the ordinary embedding conversion and model inference produce
         // this encoding. Its algorithm, not just its representation, chooses
         // the executable mapping.
-        maintain_nvfp4_embedding_set(pile, snapshot, handle, algorithm, signer).await
+        maintain_nvfp4_embedding_set(pile, snapshot, handle, algorithm, signer)
+            .await
+            .map(|snapshot| (snapshot, Progress::Complete))
     } else {
         Err(anyhow!(
             "representation {representation:X} is not implemented by this binary; \
@@ -675,6 +716,7 @@ struct MaintenanceHop<R> {
     // this worker. An Err is not a valid cached answer, especially when its
     // cause is runtime/provider state outside the stored dependency model.
     retry_on_pass: bool,
+    progress: Progress,
 }
 
 struct MaintenanceState<R> {
@@ -787,6 +829,7 @@ async fn maintenance_pass_observed<S: Store + AsyncBlobStoreAcquire + Send>(
         signer,
         dependencies,
         succinct_backend,
+        Budget::SourceBytes(8 * 1024 * 1024),
         &(),
         state,
         telemetry,
@@ -801,6 +844,7 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
     signer: &SigningKey,
     dependencies: bool,
     succinct_backend: SuccinctBackend,
+    attachment_limit: Budget,
     registered: &impl Mappings,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
@@ -815,6 +859,7 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
         signer,
         dependencies,
         succinct_backend,
+        attachment_limit,
         registered,
         state,
         telemetry.as_deref_mut(),
@@ -837,6 +882,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
     signer: &SigningKey,
     dependencies: bool,
     succinct_backend: SuccinctBackend,
+    attachment_limit: Budget,
     registered: &impl Mappings,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
@@ -936,7 +982,12 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                 Some(Err(_)) => true,
                 None => changed,
             };
-            if !needed {
+            if !needed
+                && !state
+                    .hops
+                    .get(&handle)
+                    .is_some_and(|hop| hop.progress == Progress::Partial)
+            {
                 continue;
             }
             let observation = HopObservation::start(observer, handle);
@@ -970,7 +1021,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     inner: &mut observed,
                     counts: &mut *publications,
                 };
-                let after = maintain_by_representation(
+                let (after, progress) = maintain_by_representation(
                     &mut counted,
                     &snapshot,
                     handle,
@@ -979,6 +1030,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     attached,
                     signer,
                     succinct_backend,
+                    attachment_limit,
                     registered,
                 )
                 .await?;
@@ -987,6 +1039,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     Census::from(before),
                     Census::from(after),
                     started.elapsed(),
+                    progress,
                 ))
             }
             .await;
@@ -1015,6 +1068,10 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     before,
                     interests,
                     retry_on_pass: result.is_err(),
+                    progress: result
+                        .as_ref()
+                        .map(|(_, _, _, progress)| *progress)
+                        .unwrap_or(Progress::Complete),
                 },
             );
             observation.finish(&result, published);

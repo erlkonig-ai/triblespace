@@ -672,13 +672,27 @@ Foreground writers use the existing `ensure_attached` operation, or its
 same `Budget` bounds pile replay (`PileFile::refresh_step`) and derived upkeep
 (`maintain_limited_with`). The original calls use `Full`. `Time(d)` starts no
 image after `d` has passed since the call began. `SourceBytes(n)`
-counts successfully mapped source bytes across acquisition retries, not failed
-attempts. An oversized merged node is descended to finer nodes. One first
+counts successfully mapped input bytes across acquisition retries, not failed
+attempts. A mapping's `input_bytes` hook adds referenced inputs before building
+an image; text BM25 and trigram mappings count distinct UTF-8 payload sizes from
+blob metadata, stopping once they exceed the remaining allowance. If frozen
+metadata has no length, an exact-byte read preserves an acquiring reader's
+ability to fetch the text without changing its selected source or residency.
+An oversized merged node is descended to finer nodes. One first
 successful leaf may exceed the limit, including a zero limit, so it cannot
 starve forever. Missing dependencies spend no successful-source allowance.
-This does not bound failed work, mapping dependencies, output sizes, memory or
+This does not bound failed work, unpriced dependencies, output sizes, memory or
 a single oversized leaf. Ensure publishes no new merge; ordinary maintenance
 may carry the source before using this same attachment producer.
+
+`maintain_attached_limited_with` applies the same allowance during maintenance.
+The maintenance `Driver` gives each attached target an 8 MiB allowance per tick,
+including mappings supplied through `AttachedMapping` registrations. After one
+target spends its allowance, the pass visits other targets. `Progress::Partial`
+and published ATTACHes trigger subsequent ticks until the backlog is covered; an unchanged completed
+store then becomes idle. `Driver::with_attachment_limit` selects a different
+allowance or explicit `Full` work. Derived mappings retain their own scheduling,
+and parent compaction is not part of this attachment allowance.
 
 When mapping runs on an owned blocking worker, `prepare_attached` and
 `prepare_attached_with` run that same producer and return opaque upkeep work.

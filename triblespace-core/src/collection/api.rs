@@ -2003,6 +2003,30 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Handle<M::Target>: InlineEncoding,
     {
         async move {
+            let (snapshot, _) = self
+                .maintain_attached_limited_with::<M>(attached, signing_key, Budget::Full)
+                .await?;
+            Ok(snapshot)
+        }
+    }
+
+    /// Maintain an attached collection with a fresh work budget.
+    /// Oversized merge nodes are descended, while one oversized foundation
+    /// can always progress. Earlier images are published before continuing.
+    /// The budget applies to attachments; parent compaction uses ordinary upkeep.
+    /// Returns `Partial` when the budget leaves useful attachment work for another call.
+    fn maintain_attached_limited_with<'a, M>(
+        &'a mut self,
+        attached: Collection<M::Target>,
+        signing_key: &'a SigningKey,
+        limit: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        M: AttachMapping,
+        Self: Store + AsyncBlobStoreAcquire + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
             super::exact_derived::acquire_attached_lineage(self, attached).await?;
             let snapshot = self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("observe attached parent", error)
@@ -2010,16 +2034,17 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
             let (parent, _, _) = super::maintenance::attached_lineage(&snapshot, attached)?;
             drop(snapshot);
             realize_root(self, parent, signing_key, true).await?;
-            let _: Progress = super::exact_derived::attach_acquiring_with::<Self, M>(
+            let progress = super::exact_derived::attach_acquiring_with::<Self, M>(
                 self,
                 attached,
                 signing_key,
-                Budget::Full,
+                limit,
             )
             .await?;
-            self.snapshot().map_err(|error| {
+            let snapshot = self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("freeze post-attach snapshot", error)
-            })
+            })?;
+            Ok((snapshot, progress))
         }
     }
 

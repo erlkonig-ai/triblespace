@@ -122,6 +122,15 @@ impl Meter {
         self.stopped
     }
 
+    /// Remaining byte allowance for pricing referenced inputs. Full and time
+    /// budgets need no byte census.
+    pub(crate) fn remaining_source_bytes(&self) -> Option<u64> {
+        match self.budget {
+            Budget::SourceBytes(maximum) => Some(maximum.saturating_sub(self.source_bytes)),
+            Budget::Full | Budget::Time(_) => None,
+        }
+    }
+
     /// Record one completed unit of `bytes` source bytes.
     pub(crate) fn spend(&mut self, bytes: u64) {
         self.source_bytes = self.source_bytes.saturating_add(bytes);
@@ -176,7 +185,10 @@ mod tests {
         let mut meter = Meter::new(Budget::SourceBytes(10));
         assert!(meter.permits(6, true));
         meter.spend(6);
-        assert!(!meter.permits(10, true), "fits the budget, not what is left");
+        assert!(
+            !meter.permits(10, true),
+            "fits the budget, not what is left"
+        );
         assert_eq!(meter.progress(), Progress::Partial);
 
         let mut meter = Meter::new(Budget::Time(Duration::ZERO));

@@ -21,6 +21,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left, except a merged node larger than the whole byte budget, whose finer
   nodes are its work instead; once a time budget stops a call, attachment
   and derived upkeep stop looking for further units.
+- Maintenance drivers spend a separate 8 MiB input allowance on each attached
+  target per tick, then visit the other targets. Cold indexes descend oversized
+  merged source nodes and resume from published ATTACHes on subsequent ticks.
+  One oversized indivisible foundation can still make progress. Text BM25 and
+  trigram mappings include referenced UTF-8 payload sizes in that allowance,
+  before tokenizing the texts. Explicit full maintenance remains
+  available; the allowance bounds input work, not heap usage or elapsed time.
+  This allowance uses the shared `Budget`; bounded attachment APIs and
+  registrations return `Progress`, and `Partial` schedules another driver tick
+  even when the pass published nothing.
 
 - `Peer::subscribe_snapshots()` streams the latest frozen backing-store
   snapshot to local consumers, including publications from incoming landing.
