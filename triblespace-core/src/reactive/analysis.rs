@@ -211,8 +211,8 @@ pub fn analyze(
     let mut decoded = Vec::with_capacity(rules.len());
     for &revision in &rules {
         let rule = DecodedRule::decode(facts, revision)?;
-        let core_order = rule.resolve_cores()?;
-        decoded.push((rule, core_order));
+        let (compute_order, core_order) = rule.resolve_computes_and_cores()?;
+        decoded.push((rule, compute_order, core_order));
     }
 
     let mut rule_inputs: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
@@ -222,7 +222,7 @@ pub fn analyze(
     let mut positions: BTreeSet<Position> = BTreeSet::new();
     let mut dependency_edges: Vec<DependencyEdge> = Vec::new();
 
-    for (rule, core_order) in &decoded {
+    for (rule, compute_order, core_order) in &decoded {
         let rev = rule.revision;
         let mut r_in = BTreeSet::new();
         let mut r_out = BTreeSet::new();
@@ -251,6 +251,23 @@ pub fn analyze(
             }
         }
 
+        // Propagate input positions transitively through topologically ordered compute
+        // clauses. A compute clause can synthesize fresh scalar values (e.g. `x + 1`),
+        // so its dependencies carry `Construct` edges in the FKMP position graph just
+        // like BLAKE3 `core` terms.
+        let mut compute_deps: BTreeMap<Id, BTreeSet<Position>> = BTreeMap::new();
+        for compute in compute_order {
+            let mut deps = BTreeSet::new();
+            for operand in [compute.left, compute.right] {
+                if let Some(nested) = compute_deps.get(&operand) {
+                    deps.extend(nested.iter().copied());
+                } else if let Some(in_pos) = term_input_positions.get(&operand) {
+                    deps.extend(in_pos.iter().copied());
+                }
+            }
+            compute_deps.insert(compute.output, deps);
+        }
+
         // Propagate input positions transitively through topologically ordered core terms.
         // A core whose fields depend solely on literal-constrained terms has an empty
         // dependency set because it can synthesize only finitely many constant IDs.
@@ -261,6 +278,8 @@ pub fn analyze(
                 for &(_, obj) in fields {
                     if let Some(nested) = core_deps.get(&obj) {
                         deps.extend(nested.iter().copied());
+                    } else if let Some(computed) = compute_deps.get(&obj) {
+                        deps.extend(computed.iter().copied());
                     } else if let Some(in_pos) = term_input_positions.get(&obj) {
                         deps.extend(in_pos.iter().copied());
                     }
@@ -287,7 +306,7 @@ pub fn analyze(
                     role,
                 };
                 positions.insert(to);
-                if let Some(deps) = core_deps.get(&term) {
+                if let Some(deps) = core_deps.get(&term).or_else(|| compute_deps.get(&term)) {
                     for &from in deps {
                         dependency_edges.push(DependencyEdge {
                             from,

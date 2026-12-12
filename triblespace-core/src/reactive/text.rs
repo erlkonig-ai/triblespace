@@ -22,6 +22,8 @@ use winnow::stream::Stream;
 
 use super::schema as r;
 use crate::import::scanner;
+use crate::inline::encodings::{f64::F64, time::NsDuration};
+use crate::inline::Encodes;
 use crate::prelude::blobencodings::UTF8String;
 use crate::prelude::inlineencodings::{GenId, Handle};
 use crate::prelude::*;
@@ -170,9 +172,26 @@ impl Parser {
         Id::from_hex(&self.string()?).ok_or(error)
     }
 
+    fn number_token(&mut self) -> Result<String, TextError> {
+        self.ws();
+        let start = self.rest.clone();
+        while matches!(
+            self.rest.peek_token(),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+        ) {
+            self.rest.pop_front();
+        }
+        let length = start.len() - self.rest.len();
+        if length == 0 {
+            return Err(self.error("expected numeric literal"));
+        }
+        Ok(String::from_utf8(start.as_ref()[..length].to_vec()).expect("ASCII number"))
+    }
+
     fn value(&mut self) -> Result<Inline<UnknownInline>, TextError> {
         self.ws();
-        let error = self.error("expected raw32, genid, handle<UTF8String> or utf8 value");
+        let error =
+            self.error("expected raw32, genid, handle<UTF8String>, utf8, f64 or ns_duration value");
         match self.word()?.as_str() {
             "raw32" => {
                 let raw = <[u8; 32]>::from_hex(self.string()?)
@@ -201,6 +220,28 @@ impl Parser {
                     .fragment
                     .put::<UTF8String, _>(text.as_str())
                     .transmute())
+            }
+            "f64" => {
+                self.expect(b'(')?;
+                let num = self.number_token()?;
+                self.expect(b')')?;
+                let parsed: f64 = num
+                    .parse()
+                    .map_err(|_| self.error(format!("invalid f64 literal {num:?}")))?;
+                if !parsed.is_finite() {
+                    return Err(self.error("f64 literal must be finite"));
+                }
+                let canonical = if parsed == 0.0 { 0.0 } else { parsed };
+                Ok(F64::encode(canonical).transmute())
+            }
+            "ns_duration" => {
+                self.expect(b'(')?;
+                let num = self.number_token()?;
+                self.expect(b')')?;
+                let parsed: i128 = num
+                    .parse()
+                    .map_err(|_| self.error(format!("invalid ns_duration literal {num:?}")))?;
+                Ok(NsDuration::encode(parsed).transmute())
             }
             _ => Err(error),
         }
@@ -253,7 +294,8 @@ impl Parser {
 
     fn statement(&mut self, revision: Id) -> Result<(), TextError> {
         self.ws();
-        let error = self.error("expected operation, matches, core, emits, literal or constraint");
+        let error =
+            self.error("expected operation, matches, core, emits, literal, constraint or compute");
         let rev = ExclusiveId::force_ref(&revision);
         match self.word()?.as_str() {
             "operation" => {
@@ -287,21 +329,116 @@ impl Parser {
             }
             "constraint" => {
                 let constraint = self.id()?;
-                self.keyword("STRING_CONTAINS")?;
+                let op_name = self.word()?;
                 self.expect(b'(')?;
-                let container = self.id()?;
+                let first = self.id()?;
                 self.expect(b',')?;
-                let needle = self.id()?;
+                let second = self.id()?;
                 self.expect(b')')?;
                 self.expect(b';')?;
+                let c = ExclusiveId::force_ref(&constraint);
                 self.add(entity! { rev @ r::constraints: constraint });
-                self.add(entity! { ExclusiveId::force_ref(&constraint) @
-                    r::operation: r::STRING_CONTAINS, r::container: container, r::needle: needle
+                if op_name == "STRING_CONTAINS" {
+                    self.add(entity! { c @
+                        r::operation: r::STRING_CONTAINS, r::container: first, r::needle: second
+                    });
+                } else if let Some(op) = scalar_compare_op_from_name(&op_name) {
+                    self.add(entity! { c @
+                        r::operation: op, r::left: first, r::right: second
+                    });
+                } else {
+                    return Err(self.error(format!("unknown constraint operation {op_name}")));
+                }
+            }
+            "compute" => {
+                let compute = self.id()?;
+                let op_name = self.word()?;
+                let Some(op) = compute_op_from_name(&op_name) else {
+                    return Err(self.error(format!("unknown compute operation {op_name}")));
+                };
+                self.expect(b'(')?;
+                let left = self.id()?;
+                self.expect(b',')?;
+                let right = self.id()?;
+                self.expect(b')')?;
+                self.expect(b'-')?;
+                self.expect(b'>')?;
+                let output = self.id()?;
+                self.expect(b';')?;
+                self.add(entity! { rev @ r::computes: compute });
+                self.add(entity! { ExclusiveId::force_ref(&compute) @
+                    r::operation: op, r::left: left, r::right: right, r::output: output
                 });
             }
             _ => return Err(error),
         }
         Ok(())
+    }
+}
+
+fn scalar_compare_op_from_name(name: &str) -> Option<Id> {
+    match name {
+        "F64_LT" => Some(r::F64_LT),
+        "F64_LE" => Some(r::F64_LE),
+        "NS_DURATION_LT" => Some(r::NS_DURATION_LT),
+        "NS_DURATION_LE" => Some(r::NS_DURATION_LE),
+        "NS_TAI_LT" => Some(r::NS_TAI_LT),
+        "NS_TAI_LE" => Some(r::NS_TAI_LE),
+        _ => None,
+    }
+}
+
+fn scalar_compare_op_name(id: Id) -> Option<&'static str> {
+    if id == r::F64_LT {
+        Some("F64_LT")
+    } else if id == r::F64_LE {
+        Some("F64_LE")
+    } else if id == r::NS_DURATION_LT {
+        Some("NS_DURATION_LT")
+    } else if id == r::NS_DURATION_LE {
+        Some("NS_DURATION_LE")
+    } else if id == r::NS_TAI_LT {
+        Some("NS_TAI_LT")
+    } else if id == r::NS_TAI_LE {
+        Some("NS_TAI_LE")
+    } else {
+        None
+    }
+}
+
+fn compute_op_from_name(name: &str) -> Option<Id> {
+    match name {
+        "F64_ADD" => Some(r::F64_ADD),
+        "F64_SUB" => Some(r::F64_SUB),
+        "F64_MUL" => Some(r::F64_MUL),
+        "F64_DIV" => Some(r::F64_DIV),
+        "NS_TAI_DIFF" => Some(r::NS_TAI_DIFF),
+        "NS_DURATION_ADD" => Some(r::NS_DURATION_ADD),
+        "NS_DURATION_SUB" => Some(r::NS_DURATION_SUB),
+        "NS_DURATION_RATIO_F64" => Some(r::NS_DURATION_RATIO_F64),
+        _ => None,
+    }
+}
+
+fn compute_op_name(id: Id) -> Option<&'static str> {
+    if id == r::F64_ADD {
+        Some("F64_ADD")
+    } else if id == r::F64_SUB {
+        Some("F64_SUB")
+    } else if id == r::F64_MUL {
+        Some("F64_MUL")
+    } else if id == r::F64_DIV {
+        Some("F64_DIV")
+    } else if id == r::NS_TAI_DIFF {
+        Some("NS_TAI_DIFF")
+    } else if id == r::NS_DURATION_ADD {
+        Some("NS_DURATION_ADD")
+    } else if id == r::NS_DURATION_SUB {
+        Some("NS_DURATION_SUB")
+    } else if id == r::NS_DURATION_RATIO_F64 {
+        Some("NS_DURATION_RATIO_F64")
+    } else {
+        None
     }
 }
 
@@ -335,6 +472,10 @@ pub fn write(facts: &TribleSet, out: &mut impl fmt::Write) -> fmt::Result {
         r::operation.id(),
         r::container.id(),
         r::needle.id(),
+        r::computes.id(),
+        r::left.id(),
+        r::right.id(),
+        r::output.id(),
     ];
     for fact in facts.iter_ordered() {
         ids.extend([*fact.e(), *fact.a()]);
@@ -384,22 +525,64 @@ pub fn write(facts: &TribleSet, out: &mut impl fmt::Write) -> fmt::Result {
                 aliases[&value], aliases[&s], aliases[&a], aliases[&o]
             )
         } else if attribute == r::constraints.id() {
-            let fields = [r::operation.id(), r::container.id(), r::needle.id()];
-            let [Some(op), Some(container), Some(needle)] =
+            let Some(op) = display_id(facts, value, r::operation.id()) else {
+                continue;
+            };
+            if op == r::STRING_CONTAINS {
+                let fields = [r::operation.id(), r::container.id(), r::needle.id()];
+                let [Some(op), Some(container), Some(needle)] =
+                    fields.map(|a| display_id(facts, value, a))
+                else {
+                    continue;
+                };
+                for (a, v) in fields.into_iter().zip([op, container, needle]) {
+                    let v: Inline<GenId> = v.to_inline();
+                    expansion.insert(&Trible::force(&value, &a, &v));
+                }
+                format!(
+                    "constraint @{} STRING_CONTAINS(?{}, ?{});",
+                    aliases[&value], aliases[&container], aliases[&needle]
+                )
+            } else if let Some(op_name) = scalar_compare_op_name(op) {
+                let fields = [r::operation.id(), r::left.id(), r::right.id()];
+                let [Some(op), Some(left), Some(right)] =
+                    fields.map(|a| display_id(facts, value, a))
+                else {
+                    continue;
+                };
+                for (a, v) in fields.into_iter().zip([op, left, right]) {
+                    let v: Inline<GenId> = v.to_inline();
+                    expansion.insert(&Trible::force(&value, &a, &v));
+                }
+                format!(
+                    "constraint @{} {op_name}(?{}, ?{});",
+                    aliases[&value], aliases[&left], aliases[&right]
+                )
+            } else {
+                continue;
+            }
+        } else if attribute == r::computes.id() {
+            let fields = [
+                r::operation.id(),
+                r::left.id(),
+                r::right.id(),
+                r::output.id(),
+            ];
+            let [Some(op), Some(left), Some(right), Some(output)] =
                 fields.map(|a| display_id(facts, value, a))
             else {
                 continue;
             };
-            if op != r::STRING_CONTAINS {
+            let Some(op_name) = compute_op_name(op) else {
                 continue;
-            }
-            for (a, v) in fields.into_iter().zip([op, container, needle]) {
+            };
+            for (a, v) in fields.into_iter().zip([op, left, right, output]) {
                 let v: Inline<GenId> = v.to_inline();
                 expansion.insert(&Trible::force(&value, &a, &v));
             }
             format!(
-                "constraint @{} STRING_CONTAINS(?{}, ?{});",
-                aliases[&value], aliases[&container], aliases[&needle]
+                "compute @{} {op_name}(?{}, ?{}) -> ?{};",
+                aliases[&value], aliases[&left], aliases[&right], aliases[&output]
             )
         } else {
             continue;

@@ -60,8 +60,14 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use crate::id::Id;
-use crate::inline::encodings::{genid::GenId, hash::Blake3, UnknownInline};
-use crate::inline::{Inline, IntoInline, RawInline, TryFromInline};
+use crate::inline::encodings::{
+    f64::F64,
+    genid::GenId,
+    hash::Blake3,
+    time::{Lower, NsDuration, NsTAIInterval},
+    UnknownInline,
+};
+use crate::inline::{Encodes, Inline, IntoInline, RawInline, TryFromInline};
 use crate::metadata;
 use crate::patch::{Entry, IdentitySchema, PATCH};
 use crate::prelude::blobencodings::UTF8String;
@@ -115,17 +121,53 @@ pub mod schema {
         "C4DD00AC00156749CE1F8C23E1B4EBEC" as pub needle: GenId;
         /// Explicit evaluator operation; unknown selected operations are errors.
         "411026B46A23661F442A9469E8F4D3D2" as pub operation: GenId;
+        /// Revision's pure bound-value compute clauses (minted 2026-12-12).
+        "BF31733B493C85097433C9857150F827" as pub computes: GenId;
+        /// First bound operand term for scalar comparisons and computations (minted 2026-12-12).
+        "57D383AA2BEFE9312026B98364AD6D8E" as pub left: GenId;
+        /// Second bound operand term for scalar comparisons and computations (minted 2026-12-12).
+        "1C89FCB1D0B50247380342710D36C8B1" as pub right: GenId;
+        /// Output-only term bound by a pure compute clause (minted 2026-12-12).
+        "026D94D514B7FAE8F6FCCB5D1544D43E" as pub output: GenId;
     }
     /// Exact case-sensitive UTF-8 `str::contains`, without normalization.
     pub const STRING_CONTAINS: Id = crate::id_hex!("8EF54F3AA52E28F3D9CBCAB4D3C177E9");
     /// The positive conjunction / fact-emission operation.
     pub const POSITIVE: Id = crate::id_hex!("92BE7FE5E9579770A96E8C67316434EA");
+    /// Strict less-than over finite `F64` inline values (minted 2026-12-12).
+    pub const F64_LT: Id = crate::id_hex!("251F7AC483C2D051BB08DC471A3E6F5A");
+    /// Less-than-or-equal over finite `F64` inline values (minted 2026-12-12).
+    pub const F64_LE: Id = crate::id_hex!("2BCFC20C879FAF929C3205B5FC902A8D");
+    /// Strict less-than over `NsDuration` inline values (minted 2026-12-12).
+    pub const NS_DURATION_LT: Id = crate::id_hex!("C0D54012514CCB3B287F575CD9FB4EEA");
+    /// Less-than-or-equal over `NsDuration` inline values (minted 2026-12-12).
+    pub const NS_DURATION_LE: Id = crate::id_hex!("4FF338883732CD3CAE83D1E93957DAE2");
+    /// Strict less-than over `NsTAIInterval` lower bounds (minted 2026-12-12).
+    pub const NS_TAI_LT: Id = crate::id_hex!("EC392C07032661FF20FC75CC2464A5D5");
+    /// Less-than-or-equal over `NsTAIInterval` lower bounds (minted 2026-12-12).
+    pub const NS_TAI_LE: Id = crate::id_hex!("423EC8516EF311CFAE3DDA484DADE6D8");
+    /// Finite `F64` addition: `left + right` (minted 2026-12-12).
+    pub const F64_ADD: Id = crate::id_hex!("6F4845C38FDD5BE783E40873B25CEBE8");
+    /// Finite `F64` subtraction: `left - right` (minted 2026-12-12).
+    pub const F64_SUB: Id = crate::id_hex!("63AFCBBED21CBC50C9B4D31894C547C7");
+    /// Finite `F64` multiplication: `left * right` (minted 2026-12-12).
+    pub const F64_MUL: Id = crate::id_hex!("1875D8DF3454218A20D9B1BC92B40E5F");
+    /// Finite `F64` division: `left / right` (minted 2026-12-12).
+    pub const F64_DIV: Id = crate::id_hex!("843715C409A2D4B995BAED7F6B0CB165");
+    /// Signed nanosecond delta between `NsTAIInterval` lower bounds: `left - right -> NsDuration` (minted 2026-12-12).
+    pub const NS_TAI_DIFF: Id = crate::id_hex!("34AAA4F07B080AED42C028BA1C9A9ECC");
+    /// Checked `NsDuration` addition: `left + right -> NsDuration` (minted 2026-12-12).
+    pub const NS_DURATION_ADD: Id = crate::id_hex!("6D3D3B1BDA6BE2D702DD464FF5764A60");
+    /// Checked `NsDuration` subtraction: `left - right -> NsDuration` (minted 2026-12-12).
+    pub const NS_DURATION_SUB: Id = crate::id_hex!("1CF3D01456FD595EF8FFB92B255A3BE0");
+    /// Finite `F64` ratio of two `NsDuration` values: `(left as f64) / (right as f64)` (minted 2026-12-12).
+    pub const NS_DURATION_RATIO_F64: Id = crate::id_hex!("CF75FA075D9CE9D52BE5C51881CC0455");
 }
 
 /// Every `reactive::schema` attribute read by [`DecodedRule::decode`]. A delta
 /// containing any of these can mutate selected rule definitions in a live
 /// [`Environment`].
-pub(crate) fn program_vocabulary_attributes() -> [Id; 11] {
+pub(crate) fn program_vocabulary_attributes() -> [Id; 15] {
     [
         schema::operation.id(),
         schema::matches.id(),
@@ -138,6 +180,10 @@ pub(crate) fn program_vocabulary_attributes() -> [Id; 11] {
         schema::constraints.id(),
         schema::container.id(),
         schema::needle.id(),
+        schema::computes.id(),
+        schema::left.id(),
+        schema::right.id(),
+        schema::output.id(),
     ]
 }
 
@@ -164,6 +210,18 @@ pub enum Error {
         constraint: Id,
         operation: Id,
     },
+    /// A compute clause has no complete typed operation/left/right/output tuple.
+    IncompleteCompute { revision: Id, compute: Id },
+    /// A selected compute clause names an unsupported operation.
+    UnsupportedCompute {
+        revision: Id,
+        compute: Id,
+        operation: Id,
+    },
+    /// A compute clause attempts to overwrite an already matched/literal term.
+    BoundCompute { revision: Id, term: Id },
+    /// Multiple compute clauses target the same output term.
+    DuplicateComputeOutput { revision: Id, term: Id },
     /// Content arguments must be bound by positive matches or literal facts.
     UnboundContentTerm {
         revision: Id,
@@ -329,6 +387,172 @@ pub(crate) struct ContentConstraint {
     needle: Id,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarCompareOp {
+    F64Lt,
+    F64Le,
+    NsDurationLt,
+    NsDurationLe,
+    NsTaiLt,
+    NsTaiLe,
+}
+
+impl ScalarCompareOp {
+    pub(crate) fn from_id(id: Id) -> Option<Self> {
+        if id == schema::F64_LT {
+            Some(Self::F64Lt)
+        } else if id == schema::F64_LE {
+            Some(Self::F64Le)
+        } else if id == schema::NS_DURATION_LT {
+            Some(Self::NsDurationLt)
+        } else if id == schema::NS_DURATION_LE {
+            Some(Self::NsDurationLe)
+        } else if id == schema::NS_TAI_LT {
+            Some(Self::NsTaiLt)
+        } else if id == schema::NS_TAI_LE {
+            Some(Self::NsTaiLe)
+        } else {
+            None
+        }
+    }
+
+    fn eval(self, left: RawInline, right: RawInline) -> bool {
+        match self {
+            Self::F64Lt => matches!((decode_f64(left), decode_f64(right)), (Some(l), Some(r)) if l < r),
+            Self::F64Le => matches!((decode_f64(left), decode_f64(right)), (Some(l), Some(r)) if l <= r),
+            Self::NsDurationLt => matches!(
+                (decode_ns_duration(left), decode_ns_duration(right)),
+                (Some(l), Some(r)) if l < r
+            ),
+            Self::NsDurationLe => matches!(
+                (decode_ns_duration(left), decode_ns_duration(right)),
+                (Some(l), Some(r)) if l <= r
+            ),
+            Self::NsTaiLt => matches!(
+                (decode_ns_tai_lower(left), decode_ns_tai_lower(right)),
+                (Some(l), Some(r)) if l < r
+            ),
+            Self::NsTaiLe => matches!(
+                (decode_ns_tai_lower(left), decode_ns_tai_lower(right)),
+                (Some(l), Some(r)) if l <= r
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComputeOp {
+    F64Add,
+    F64Sub,
+    F64Mul,
+    F64Div,
+    NsTaiDiff,
+    NsDurationAdd,
+    NsDurationSub,
+    NsDurationRatioF64,
+}
+
+impl ComputeOp {
+    pub(crate) fn from_id(id: Id) -> Option<Self> {
+        if id == schema::F64_ADD {
+            Some(Self::F64Add)
+        } else if id == schema::F64_SUB {
+            Some(Self::F64Sub)
+        } else if id == schema::F64_MUL {
+            Some(Self::F64Mul)
+        } else if id == schema::F64_DIV {
+            Some(Self::F64Div)
+        } else if id == schema::NS_TAI_DIFF {
+            Some(Self::NsTaiDiff)
+        } else if id == schema::NS_DURATION_ADD {
+            Some(Self::NsDurationAdd)
+        } else if id == schema::NS_DURATION_SUB {
+            Some(Self::NsDurationSub)
+        } else if id == schema::NS_DURATION_RATIO_F64 {
+            Some(Self::NsDurationRatioF64)
+        } else {
+            None
+        }
+    }
+
+    fn eval(self, left: RawInline, right: RawInline) -> Option<RawInline> {
+        match self {
+            Self::F64Add => encode_f64(decode_f64(left)? + decode_f64(right)?),
+            Self::F64Sub => encode_f64(decode_f64(left)? - decode_f64(right)?),
+            Self::F64Mul => encode_f64(decode_f64(left)? * decode_f64(right)?),
+            Self::F64Div => {
+                let r = decode_f64(right)?;
+                if r == 0.0 {
+                    return None;
+                }
+                encode_f64(decode_f64(left)? / r)
+            }
+            Self::NsTaiDiff => Some(encode_ns_duration(
+                decode_ns_tai_lower(left)?.checked_sub(decode_ns_tai_lower(right)?)?,
+            )),
+            Self::NsDurationAdd => Some(encode_ns_duration(
+                decode_ns_duration(left)?.checked_add(decode_ns_duration(right)?)?,
+            )),
+            Self::NsDurationSub => Some(encode_ns_duration(
+                decode_ns_duration(left)?.checked_sub(decode_ns_duration(right)?)?,
+            )),
+            Self::NsDurationRatioF64 => {
+                let r = decode_ns_duration(right)?;
+                if r == 0 {
+                    return None;
+                }
+                encode_f64(decode_ns_duration(left)? as f64 / r as f64)
+            }
+        }
+    }
+}
+
+fn decode_f64(raw: RawInline) -> Option<f64> {
+    if raw[8..32] != [0u8; 24] {
+        return None;
+    }
+    let v = f64::try_from_inline(&Inline::<F64>::new(raw)).ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn encode_f64(v: f64) -> Option<RawInline> {
+    if !v.is_finite() {
+        return None;
+    }
+    let canonical = if v == 0.0 { 0.0 } else { v };
+    Some(F64::encode(canonical).raw)
+}
+
+fn decode_ns_duration(raw: RawInline) -> Option<i128> {
+    i128::try_from_inline(&Inline::<NsDuration>::new(raw)).ok()
+}
+
+fn encode_ns_duration(v: i128) -> RawInline {
+    NsDuration::encode(v).raw
+}
+
+fn decode_ns_tai_lower(raw: RawInline) -> Option<i128> {
+    Lower::try_from_inline(&Inline::<NsTAIInterval>::new(raw))
+        .ok()
+        .map(|l| l.0)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScalarConstraint {
+    pub(crate) id: Id,
+    pub(crate) op: ScalarCompareOp,
+    pub(crate) left: Id,
+    pub(crate) right: Id,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ComputeClause {
+    pub(crate) op: ComputeOp,
+    pub(crate) left: Id,
+    pub(crate) right: Id,
+    pub(crate) output: Id,
+}
+
 pub(crate) struct DecodedRule {
     pub(crate) revision: Id,
     pub(crate) slots: BTreeMap<Id, usize>,
@@ -336,28 +560,77 @@ pub(crate) struct DecodedRule {
     pub(crate) templates: Vec<(Id, Id, Id)>,
     pub(crate) cores: BTreeMap<Id, Vec<(Id, Id)>>,
     pub(crate) content: Vec<ContentConstraint>,
+    pub(crate) scalar_constraints: Vec<ScalarConstraint>,
+    pub(crate) computes: Vec<ComputeClause>,
     pub(crate) literal_terms: BTreeSet<Id>,
     pub(crate) bound: BTreeSet<Id>,
 }
 
-fn resolve_core_order(
+fn resolve_computes_and_cores(
     revision: Id,
     slots: &BTreeMap<Id, usize>,
     bound: &BTreeSet<Id>,
+    computes: &[ComputeClause],
+    scalar_constraints: &[ScalarConstraint],
     cores: &BTreeMap<Id, Vec<(Id, Id)>>,
-) -> Result<Vec<Id>, Error> {
+) -> Result<(Vec<ComputeClause>, Vec<Id>), Error> {
+    let mut compute_outputs = BTreeMap::<Id, ComputeClause>::new();
+    for &clause in computes {
+        if bound.contains(&clause.output) {
+            return Err(Error::BoundCompute {
+                revision,
+                term: clause.output,
+            });
+        }
+        if compute_outputs.insert(clause.output, clause).is_some() {
+            return Err(Error::DuplicateComputeOutput {
+                revision,
+                term: clause.output,
+            });
+        }
+    }
     for &term in cores.keys() {
-        if bound.contains(&term) {
+        if bound.contains(&term) || compute_outputs.contains_key(&term) {
             return Err(Error::BoundCore { revision, term });
         }
     }
     let mut ready = bound.clone();
+    let mut pending_computes: BTreeMap<Id, ComputeClause> = compute_outputs;
+    let mut compute_order = Vec::with_capacity(pending_computes.len());
+    while !pending_computes.is_empty() {
+        let before = pending_computes.len();
+        let ready_keys: Vec<Id> = pending_computes
+            .iter()
+            .filter(|(_, c)| ready.contains(&c.left) && ready.contains(&c.right))
+            .map(|(&out, _)| out)
+            .collect();
+        for out in ready_keys {
+            let clause = pending_computes.remove(&out).expect("pending compute");
+            ready.insert(out);
+            compute_order.push(clause);
+        }
+        if before == pending_computes.len() {
+            let terms = pending_computes.into_keys().collect();
+            return Err(Error::UnresolvedTerms { revision, terms });
+        }
+    }
+    for constraint in scalar_constraints {
+        for term in [constraint.left, constraint.right] {
+            if !ready.contains(&term) {
+                return Err(Error::UnboundContentTerm {
+                    revision,
+                    constraint: constraint.id,
+                    term,
+                });
+            }
+        }
+    }
     let mut remaining: BTreeSet<Id> = slots
         .keys()
-        .filter(|term| !bound.contains(*term))
+        .filter(|term| !ready.contains(*term))
         .copied()
         .collect();
-    let mut order = Vec::with_capacity(remaining.len());
+    let mut core_order = Vec::with_capacity(remaining.len());
     while !remaining.is_empty() {
         let before = remaining.len();
         for term in remaining.clone() {
@@ -367,7 +640,7 @@ fn resolve_core_order(
             if fields.iter().all(|(_, object)| ready.contains(object)) {
                 ready.insert(term);
                 remaining.remove(&term);
-                order.push(term);
+                core_order.push(term);
             }
         }
         if before == remaining.len() {
@@ -377,7 +650,7 @@ fn resolve_core_order(
             });
         }
     }
-    Ok(order)
+    Ok((compute_order, core_order))
 }
 
 impl DecodedRule {
@@ -434,40 +707,106 @@ impl DecodedRule {
             }
         }
         let mut content = Vec::new();
+        let mut scalar_constraints = Vec::new();
         for constraint in find!(c: Id,
             snapshot.pattern(r, schema::constraints.id().to_inline(), c))
         {
             let c: Inline<GenId> = constraint.to_inline();
             let mut decoded = false;
-            for (operation, container, needle) in find!((operation: Id, container: Id, needle: Id),
-            and!(
-                snapshot.pattern(c, schema::operation.id().to_inline(), operation),
-                snapshot.pattern(c, schema::container.id().to_inline(), container),
-                snapshot.pattern(c, schema::needle.id().to_inline(), needle)
-            )) {
-                decoded = true;
-                if operation != schema::STRING_CONTAINS {
+            let mut saw_operation = false;
+            for operation in find!(op: Id,
+                snapshot.pattern(c, schema::operation.id().to_inline(), op))
+            {
+                saw_operation = true;
+                if operation == schema::STRING_CONTAINS {
+                    for (container, needle) in find!((container: Id, needle: Id),
+                    and!(
+                        snapshot.pattern(c, schema::container.id().to_inline(), container),
+                        snapshot.pattern(c, schema::needle.id().to_inline(), needle)
+                    )) {
+                        decoded = true;
+                        for term in [container, needle] {
+                            let n = slots.len();
+                            slots.entry(term).or_insert(n);
+                        }
+                        content.push(ContentConstraint {
+                            id: constraint,
+                            container,
+                            needle,
+                        });
+                    }
+                } else if let Some(op) = ScalarCompareOp::from_id(operation) {
+                    for (left, right) in find!((left: Id, right: Id),
+                    and!(
+                        snapshot.pattern(c, schema::left.id().to_inline(), left),
+                        snapshot.pattern(c, schema::right.id().to_inline(), right)
+                    )) {
+                        decoded = true;
+                        for term in [left, right] {
+                            let n = slots.len();
+                            slots.entry(term).or_insert(n);
+                        }
+                        scalar_constraints.push(ScalarConstraint {
+                            id: constraint,
+                            op,
+                            left,
+                            right,
+                        });
+                    }
+                } else {
                     return Err(Error::UnsupportedConstraint {
                         revision,
                         constraint,
                         operation,
                     });
                 }
-                for term in [container, needle] {
-                    let n = slots.len();
-                    slots.entry(term).or_insert(n);
-                }
-                content.push(ContentConstraint {
-                    id: constraint,
-                    container,
-                    needle,
-                });
             }
-            if !decoded {
+            if !saw_operation || !decoded {
                 return Err(Error::IncompleteConstraint {
                     revision,
                     constraint,
                 });
+            }
+        }
+        let mut computes = Vec::new();
+        for compute in find!(c: Id,
+            snapshot.pattern(r, schema::computes.id().to_inline(), c))
+        {
+            let c: Inline<GenId> = compute.to_inline();
+            let mut decoded = false;
+            let mut saw_operation = false;
+            for operation in find!(op: Id,
+                snapshot.pattern(c, schema::operation.id().to_inline(), op))
+            {
+                saw_operation = true;
+                let Some(op) = ComputeOp::from_id(operation) else {
+                    return Err(Error::UnsupportedCompute {
+                        revision,
+                        compute,
+                        operation,
+                    });
+                };
+                for (left, right, output) in find!((left: Id, right: Id, output: Id),
+                and!(
+                    snapshot.pattern(c, schema::left.id().to_inline(), left),
+                    snapshot.pattern(c, schema::right.id().to_inline(), right),
+                    snapshot.pattern(c, schema::output.id().to_inline(), output)
+                )) {
+                    decoded = true;
+                    for term in [left, right, output] {
+                        let n = slots.len();
+                        slots.entry(term).or_insert(n);
+                    }
+                    computes.push(ComputeClause {
+                        op,
+                        left,
+                        right,
+                        output,
+                    });
+                }
+            }
+            if !saw_operation || !decoded {
+                return Err(Error::IncompleteCompute { revision, compute });
             }
         }
         let mut slot_count = slots.len();
@@ -513,13 +852,22 @@ impl DecodedRule {
             templates,
             cores,
             content,
+            scalar_constraints,
+            computes,
             literal_terms,
             bound,
         })
     }
 
-    pub(crate) fn resolve_cores(&self) -> Result<Vec<Id>, Error> {
-        resolve_core_order(self.revision, &self.slots, &self.bound, &self.cores)
+    pub(crate) fn resolve_computes_and_cores(&self) -> Result<(Vec<ComputeClause>, Vec<Id>), Error> {
+        resolve_computes_and_cores(
+            self.revision,
+            &self.slots,
+            &self.bound,
+            &self.computes,
+            &self.scalar_constraints,
+            &self.cores,
+        )
     }
 }
 
@@ -532,6 +880,22 @@ struct CachedContentConstraint {
     needle_slot: usize,
 }
 
+#[derive(Clone, Copy)]
+struct CachedScalarConstraint {
+    op: ScalarCompareOp,
+    left_slot: usize,
+    right_slot: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CachedCompute {
+    op: ComputeOp,
+    left_slot: usize,
+    right_slot: usize,
+    output_slot: usize,
+}
+
+type ComputePlan = Vec<CachedCompute>;
 type CorePlan = Vec<(Id, usize, Vec<(Id, usize)>)>;
 
 struct CachedRule {
@@ -541,7 +905,8 @@ struct CachedRule {
     literal_terms: Vec<(Id, usize)>,
     projection: Vec<(Id, usize)>,
     content: Vec<CachedContentConstraint>,
-    core_order: Result<CorePlan, Error>,
+    scalar_constraints: Vec<CachedScalarConstraint>,
+    plan: Result<(ComputePlan, CorePlan), Error>,
     templates: Vec<(Id, usize, Id, usize)>,
     num_terms: usize,
 }
@@ -590,8 +955,26 @@ impl CachedRule {
                 needle_slot: decoded.slots[&c.needle],
             })
             .collect();
-        let core_order = decoded.resolve_cores().map(|order| {
-            order
+        let scalar_constraints = decoded
+            .scalar_constraints
+            .iter()
+            .map(|c| CachedScalarConstraint {
+                op: c.op,
+                left_slot: decoded.slots[&c.left],
+                right_slot: decoded.slots[&c.right],
+            })
+            .collect();
+        let plan = decoded.resolve_computes_and_cores().map(|(compute_order, core_order)| {
+            let computes = compute_order
+                .into_iter()
+                .map(|c| CachedCompute {
+                    op: c.op,
+                    left_slot: decoded.slots[&c.left],
+                    right_slot: decoded.slots[&c.right],
+                    output_slot: decoded.slots[&c.output],
+                })
+                .collect();
+            let cores = core_order
                 .into_iter()
                 .map(|term| {
                     let fields = decoded.cores[&term]
@@ -600,7 +983,8 @@ impl CachedRule {
                         .collect();
                     (term, decoded.slots[&term], fields)
                 })
-                .collect()
+                .collect();
+            (computes, cores)
         });
         let templates = decoded
             .templates
@@ -621,7 +1005,8 @@ impl CachedRule {
             literal_terms,
             projection,
             content,
-            core_order,
+            scalar_constraints,
+            plan,
             templates,
             num_terms,
         }
@@ -1027,7 +1412,8 @@ impl Environment {
                     continue;
                 }
                 match batch.fire(revision, &binding) {
-                    Ok(firing) => return Ok(Some((firing, key))),
+                    Ok(Some(firing)) => return Ok(Some((firing, key))),
+                    Ok(None) => continue,
                     Err(error) => {
                         // A failed output is not consumed, even though Query::next
                         // has moved. Retry reports it again without partial output.
@@ -1129,8 +1515,8 @@ impl Batch {
         }
     }
 
-    fn fire(&self, revision: Id, binding: &Binding) -> Result<Firing, Error> {
-        let core_order = self.rule.core_order.as_ref().map_err(Clone::clone)?;
+    fn fire(&self, revision: Id, binding: &Binding) -> Result<Option<Firing>, Error> {
+        let (compute_order, core_order) = self.rule.plan.as_ref().map_err(Clone::clone)?;
         debug_assert_eq!(self.rule.projection.len(), binding.len());
         let mut values = vec![[0u8; 32]; self.rule.num_terms];
         let mut binding_map = BTreeMap::new();
@@ -1140,6 +1526,23 @@ impl Batch {
             debug_assert_eq!(p_term, b_term);
             values[slot] = raw;
             binding_map.insert(b_term, raw);
+        }
+        for compute in compute_order {
+            let Some(out_raw) = compute
+                .op
+                .eval(values[compute.left_slot], values[compute.right_slot])
+            else {
+                return Ok(None);
+            };
+            values[compute.output_slot] = out_raw;
+        }
+        for constraint in &self.rule.scalar_constraints {
+            if !constraint
+                .op
+                .eval(values[constraint.left_slot], values[constraint.right_slot])
+            {
+                return Ok(None);
+            }
         }
         let mut constructed = BTreeMap::new();
         let mut emitted = TribleSet::new();
@@ -1168,12 +1571,12 @@ impl Batch {
                 &Inline::<UnknownInline>::new(values[object_slot]),
             ));
         }
-        Ok(Firing {
+        Ok(Some(Firing {
             revision,
             binding: binding_map,
             constructed,
             emitted: emitted.into(),
-        })
+        }))
     }
 }
 
@@ -1595,5 +1998,258 @@ mod delta_tests {
         assert_eq!(rerun.progress, Progress::Quiescent);
         assert_eq!(rerun.firings.len(), 0);
         assert_eq!(env.fired.len(), 2);
+    }
+
+    #[test]
+    fn scalar_computes_comparisons_text_roundtrip_and_fkmp_certification() {
+        let [rev_v2, rev_under, rev_over] = std::array::from_fn(|_| *genid());
+        let [a_used, a_window, a_resets, a_now, a_elapsed_pct, a_pace_delta, a_flag] =
+            std::array::from_fn(|_| *genid());
+        let [tag_under, tag_over] = std::array::from_fn(|_| *genid());
+        let clauses: [Id; 16] = std::array::from_fn(|_| *genid());
+        let terms: [Id; 14] = std::array::from_fn(|_| *genid());
+
+        let source = format!(
+            r#"
+alias rev_v2 = id"{rev_v2:x}";
+alias rev_under = id"{rev_under:x}";
+alias rev_over = id"{rev_over:x}";
+alias a_used = id"{a_used:x}";
+alias a_window = id"{a_window:x}";
+alias a_resets = id"{a_resets:x}";
+alias a_now = id"{a_now:x}";
+alias a_elapsed_pct = id"{a_elapsed_pct:x}";
+alias a_pace_delta = id"{a_pace_delta:x}";
+alias a_flag = id"{a_flag:x}";
+alias tag_under = id"{tag_under:x}";
+alias tag_over = id"{tag_over:x}";
+alias c0 = id"{c0:x}";
+alias c1 = id"{c1:x}";
+alias c2 = id"{c2:x}";
+alias c3 = id"{c3:x}";
+alias c4 = id"{c4:x}";
+alias c5 = id"{c5:x}";
+alias c6 = id"{c6:x}";
+alias c7 = id"{c7:x}";
+alias c8 = id"{c8:x}";
+alias c9 = id"{c9:x}";
+alias c10 = id"{c10:x}";
+alias c11 = id"{c11:x}";
+alias c12 = id"{c12:x}";
+alias c13 = id"{c13:x}";
+alias c14 = id"{c14:x}";
+alias c15 = id"{c15:x}";
+alias t_obs = id"{t0:x}";
+alias t_used = id"{t1:x}";
+alias t_win = id"{t2:x}";
+alias t_resets = id"{t3:x}";
+alias t_now = id"{t4:x}";
+alias t_rem = id"{t5:x}";
+alias t_elapsed = id"{t6:x}";
+alias t_frac = id"{t7:x}";
+alias t_hundred = id"{t8:x}";
+alias t_elapsed_pct = id"{t9:x}";
+alias t_delta = id"{t10:x}";
+alias t_zero = id"{t11:x}";
+alias t_tag_under = id"{t12:x}";
+alias t_tag_over = id"{t13:x}";
+
+rule @rev_v2 {{
+  operation POSITIVE;
+  matches @c0 (?t_obs @a_used ?t_used);
+  matches @c1 (?t_obs @a_window ?t_win);
+  matches @c2 (?t_obs @a_resets ?t_resets);
+  matches @c3 (?t_obs @a_now ?t_now);
+  literal ?t_hundred f64(100.0);
+  compute @c4 NS_TAI_DIFF(?t_resets, ?t_now) -> ?t_rem;
+  compute @c5 NS_DURATION_SUB(?t_win, ?t_rem) -> ?t_elapsed;
+  compute @c6 NS_DURATION_RATIO_F64(?t_elapsed, ?t_win) -> ?t_frac;
+  compute @c7 F64_MUL(?t_frac, ?t_hundred) -> ?t_elapsed_pct;
+  compute @c8 F64_SUB(?t_used, ?t_elapsed_pct) -> ?t_delta;
+  emits @c9 (?t_obs @a_elapsed_pct ?t_elapsed_pct);
+  emits @c10 (?t_obs @a_pace_delta ?t_delta);
+}}
+
+rule @rev_under {{
+  operation POSITIVE;
+  matches @c11 (?t_obs @a_pace_delta ?t_delta);
+  literal ?t_zero f64(0.0);
+  literal ?t_tag_under genid(@tag_under);
+  constraint @c12 F64_LE(?t_delta, ?t_zero);
+  emits @c13 (?t_obs @a_flag ?t_tag_under);
+}}
+
+rule @rev_over {{
+  operation POSITIVE;
+  matches @c11 (?t_obs @a_pace_delta ?t_delta);
+  literal ?t_zero f64(0.0);
+  literal ?t_tag_over genid(@tag_over);
+  constraint @c14 F64_LT(?t_zero, ?t_delta);
+  emits @c15 (?t_obs @a_flag ?t_tag_over);
+}}
+"#,
+            c0 = clauses[0],
+            c1 = clauses[1],
+            c2 = clauses[2],
+            c3 = clauses[3],
+            c4 = clauses[4],
+            c5 = clauses[5],
+            c6 = clauses[6],
+            c7 = clauses[7],
+            c8 = clauses[8],
+            c9 = clauses[9],
+            c10 = clauses[10],
+            c11 = clauses[11],
+            c12 = clauses[12],
+            c13 = clauses[13],
+            c14 = clauses[14],
+            c15 = clauses[15],
+            t0 = terms[0],
+            t1 = terms[1],
+            t2 = terms[2],
+            t3 = terms[3],
+            t4 = terms[4],
+            t5 = terms[5],
+            t6 = terms[6],
+            t7 = terms[7],
+            t8 = terms[8],
+            t9 = terms[9],
+            t10 = terms[10],
+            t11 = terms[11],
+            t12 = terms[12],
+            t13 = terms[13],
+        );
+
+        let parsed = text::parse(anybytes::Bytes::from(source.into_bytes())).unwrap();
+        let mut printed = String::new();
+        text::write(parsed.facts(), &mut printed).unwrap();
+        assert!(printed.contains("compute "), "{printed}");
+        assert!(printed.contains("F64_LE"), "{printed}");
+        assert!(printed.contains("F64_LT"), "{printed}");
+        let reparsed = text::parse(anybytes::Bytes::from(printed.into_bytes())).unwrap();
+        assert_eq!(parsed.facts(), reparsed.facts(), "lossless text roundtrip");
+
+        let report = analysis::analyze(parsed.facts(), [rev_v2, rev_under, rev_over]).unwrap();
+        assert!(
+            matches!(
+                report.termination,
+                analysis::TerminationVerdict::WeaklyAcyclic {
+                    max_construct_rank: 1,
+                    cyclic_copy_sccs: 0
+                }
+            ),
+            "expected WeaklyAcyclic rank 1, got {:?}",
+            report.termination
+        );
+
+        // Two observations + one zero-window observation (must skip without error).
+        let mut data = TribleSet::new();
+        let tai_point = |ns: i128| -> Inline<NsTAIInterval> {
+            let mut raw = [0u8; 32];
+            let enc = NsDuration::encode(ns).raw;
+            raw[0..16].copy_from_slice(&enc[0..16]);
+            raw[16..32].copy_from_slice(&enc[0..16]);
+            Inline::new(raw)
+        };
+        let win_ns: i128 = 100 * 1_000_000_000;
+        let t0_ns: i128 = 1_000 * 1_000_000_000;
+        let resets_ns = t0_ns + win_ns;
+
+        let obs_over = *genid();
+        data.insert(&Trible::force(&obs_over, &a_used, &F64::encode(41.0)));
+        data.insert(&Trible::force(&obs_over, &a_window, &NsDuration::encode(win_ns)));
+        data.insert(&Trible::force(&obs_over, &a_resets, &tai_point(resets_ns)));
+        data.insert(&Trible::force(
+            &obs_over,
+            &a_now,
+            &tai_point(t0_ns + 33 * 1_000_000_000),
+        ));
+
+        let obs_under = *genid();
+        data.insert(&Trible::force(&obs_under, &a_used, &F64::encode(20.0)));
+        data.insert(&Trible::force(&obs_under, &a_window, &NsDuration::encode(win_ns)));
+        data.insert(&Trible::force(&obs_under, &a_resets, &tai_point(resets_ns)));
+        data.insert(&Trible::force(
+            &obs_under,
+            &a_now,
+            &tai_point(t0_ns + 50 * 1_000_000_000),
+        ));
+
+        let obs_zero = *genid();
+        data.insert(&Trible::force(&obs_zero, &a_used, &F64::encode(10.0)));
+        data.insert(&Trible::force(&obs_zero, &a_window, &NsDuration::encode(0)));
+        data.insert(&Trible::force(&obs_zero, &a_resets, &tai_point(resets_ns)));
+        data.insert(&Trible::force(&obs_zero, &a_now, &tai_point(t0_ns)));
+
+        let mut env = Environment::new();
+        env.extend(parsed.facts());
+        env.extend(&data);
+        env.select([rev_v2, rev_under, rev_over]);
+        let adv = env.advance(32).unwrap();
+        assert_eq!(adv.progress, Progress::Quiescent);
+
+        let get_f64 = |entity: Id, attr: Id| -> Option<f64> {
+            find!(
+                v: f64,
+                env.facts()
+                    .pattern::<F64>(entity.to_inline(), attr.to_inline(), v)
+            )
+            .next()
+        };
+        let get_flag = |entity: Id| -> Vec<Id> {
+            find!(
+                v: Id,
+                env.facts()
+                    .pattern::<GenId>(entity.to_inline(), a_flag.to_inline(), v)
+            )
+            .collect()
+        };
+
+        assert!((get_f64(obs_over, a_elapsed_pct).unwrap() - 33.0).abs() < 1e-9);
+        assert!((get_f64(obs_over, a_pace_delta).unwrap() - 8.0).abs() < 1e-9);
+        assert_eq!(get_flag(obs_over), vec![tag_over]);
+
+        assert!((get_f64(obs_under, a_elapsed_pct).unwrap() - 50.0).abs() < 1e-9);
+        assert!((get_f64(obs_under, a_pace_delta).unwrap() - (-30.0)).abs() < 1e-9);
+        assert_eq!(get_flag(obs_under), vec![tag_under]);
+
+        assert_eq!(get_f64(obs_zero, a_elapsed_pct), None);
+        assert!(get_flag(obs_zero).is_empty());
+    }
+
+    #[test]
+    fn fkmp_rejects_cyclic_scalar_compute_as_potential_avalanche() {
+        let [rev, a_count, c_in, c_add, c_out, t_x, t_n, t_one, t_next] =
+            std::array::from_fn(|_| *genid());
+        let src = format!(
+            r#"
+alias rev = id"{rev:x}";
+alias a_count = id"{a_count:x}";
+alias c_in = id"{c_in:x}";
+alias c_add = id"{c_add:x}";
+alias c_out = id"{c_out:x}";
+alias t_x = id"{t_x:x}";
+alias t_n = id"{t_n:x}";
+alias t_one = id"{t_one:x}";
+alias t_next = id"{t_next:x}";
+rule @rev {{
+  operation POSITIVE;
+  matches @c_in (?t_x @a_count ?t_n);
+  literal ?t_one f64(1.0);
+  compute @c_add F64_ADD(?t_n, ?t_one) -> ?t_next;
+  emits @c_out (?t_x @a_count ?t_next);
+}}
+"#
+        );
+        let parsed = text::parse(anybytes::Bytes::from(src.into_bytes())).unwrap();
+        let report = analysis::analyze(parsed.facts(), [rev]).unwrap();
+        assert!(
+            matches!(
+                report.termination,
+                analysis::TerminationVerdict::PotentialAvalanche { .. }
+            ),
+            "cyclic x -> x + 1 must be classified as PotentialAvalanche, got {:?}",
+            report.termination
+        );
     }
 }
