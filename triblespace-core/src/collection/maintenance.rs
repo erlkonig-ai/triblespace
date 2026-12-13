@@ -51,6 +51,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::blob::encodings::UnknownBlob;
 use crate::blob::{Blob, BlobEncoding};
+use crate::budget::{Budget, Meter, Progress};
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
 use crate::patch::Entry;
@@ -75,42 +76,6 @@ use super::{
 /// base of the tier logarithm.
 pub const MERGE_FAN_IN: usize = super::records::MERGE_INPUTS;
 
-/// Work allowed in one attachment upkeep operation, across acquisition retries.
-/// This bounds successful source bytes, not allocations or dependency/output
-/// bytes. An oversized merged node is descended; one oversized leaf may make
-/// progress when no image has yet succeeded. Failed mappings spend nothing.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum AttachmentLimit {
-    #[default]
-    Full,
-    SourceBytes(u64),
-}
-
-pub(super) struct AttachmentBudget {
-    limit: AttachmentLimit,
-    spent: u64,
-    completed: usize,
-}
-
-impl AttachmentBudget {
-    pub(super) fn new(limit: AttachmentLimit) -> Self {
-        Self {
-            limit,
-            spent: 0,
-            completed: 0,
-        }
-    }
-
-    fn permits(&self, bytes: u64, has_finer: bool) -> bool {
-        match self.limit {
-            AttachmentLimit::Full => true,
-            AttachmentLimit::SourceBytes(maximum) => {
-                bytes <= maximum.saturating_sub(self.spent) || (self.completed == 0 && !has_finer)
-            }
-        }
-    }
-}
-
 enum AttachmentStep {
     Deferred,
     Completed(u64),
@@ -131,7 +96,7 @@ fn attachment_image<R, M>(
     node: CollectionData,
     siblings: &[CollectionData],
     has_finer: bool,
-    budget: &AttachmentBudget,
+    budget: &mut Meter,
 ) -> Result<AttachmentImage<M::Target>, CollectionRealizationError>
 where
     R: StoreRead,
@@ -150,8 +115,18 @@ where
     let input: Blob<SimpleArchive> = reader.get(handle).map_err(|error| {
         CollectionRealizationError::storage("load a parent node to attach", error)
     })?;
+    let bytes = match budget.remaining_source_bytes() {
+        None => metadata.length,
+        Some(remaining) => match mapping.input_bytes(&input, siblings, reader, remaining) {
+            Ok(bytes) => bytes.max(metadata.length),
+            Err(error) => return Ok(AttachmentImage::Rejected(error)),
+        },
+    };
+    if !budget.permits(bytes, has_finer) {
+        return Ok(AttachmentImage::Deferred);
+    }
     Ok(match mapping.map(&input, siblings, reader) {
-        Ok(image) => AttachmentImage::Ready(metadata.length, image),
+        Ok(image) => AttachmentImage::Ready(bytes, image),
         Err(error) => AttachmentImage::Rejected(error),
     })
 }
@@ -196,8 +171,19 @@ fn members(set: &CoverageSet) -> Vec<CollectionData> {
     set.iter_ordered().map(|raw| Inline::new(*raw)).collect()
 }
 
+/// What [`walk`] does with one node.
+enum Step {
+    /// Take the node: its support is covered.
+    Cover,
+    /// Do not take it; go on to the finer nodes beneath it.
+    Descend,
+    /// End the walk here: nothing more will be taken.
+    Stop,
+}
+
 /// Walk one collection's lattice from its frontier, widest node first,
-/// taking every node `take` accepts and descending from every other one.
+/// taking every node `take` covers and descending from every node it
+/// descends. A [`Step::Stop`] ends the walk at once.
 ///
 /// A node inside what is already covered adds nothing and is neither taken
 /// nor descended. A node `take` refuses is descended: the host's driven
@@ -217,7 +203,7 @@ fn walk<F>(
     mut take: F,
 ) -> Result<CoverageSet, CollectionRealizationError>
 where
-    F: FnMut(CollectionData, &CoverageSet) -> Result<bool, CollectionRealizationError>,
+    F: FnMut(CollectionData, &CoverageSet) -> Result<Step, CollectionRealizationError>,
 {
     let mut covered = CoverageSet::new();
     let Some(frontier) = coverage.frontier_set(collection) else {
@@ -239,9 +225,13 @@ where
         if support <= &covered {
             continue;
         }
-        if take(node, support)? {
-            covered.union(support.clone());
-            continue;
+        match take(node, support)? {
+            Step::Cover => {
+                covered.union(support.clone());
+                continue;
+            }
+            Step::Descend => {}
+            Step::Stop => break,
         }
         for inputs in coverage.producers(collection, node) {
             for input in inputs.iter() {
@@ -295,16 +285,16 @@ where
         };
         if !is_resident {
             absent.push((node, support.clone()));
-            return Ok(false);
+            return Ok(Step::Descend);
         }
         let missing = E::missing_representation_dependencies(node, snapshot)
             .map_err(CollectionRealizationError::resolution_source)?;
         if missing.is_empty() {
             cover.push((node, support.clone()));
-            return Ok(true);
+            return Ok(Step::Cover);
         }
         dependencies.extend(missing);
-        Ok(false)
+        Ok(Step::Descend)
     })?;
     Ok(Selection {
         cover,
@@ -409,9 +399,9 @@ where
         match usable_attachment::<R, E>(snapshot, coverage, attached.handle(), node)? {
             Some(attachment) => {
                 cover.push((node, attachment));
-                Ok(true)
+                Ok(Step::Cover)
             }
-            None => Ok(false),
+            None => Ok(Step::Descend),
         }
     })?;
     let (believed, _) = coverage.frontier_support(parent);
@@ -1078,7 +1068,7 @@ pub(super) fn attach_frontier<S, M>(
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
-    budget: &mut AttachmentBudget,
+    budget: &mut Meter,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store,
@@ -1111,7 +1101,7 @@ pub(super) fn attach_frontier_keyed<S, M>(
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
-    budget: &mut AttachmentBudget,
+    budget: &mut Meter,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store + crate::repo::KeyedAttachStore,
@@ -1145,7 +1135,7 @@ fn attach_frontier_by<S, M, P>(
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
-    budget: &mut AttachmentBudget,
+    budget: &mut Meter,
     mut publish: P,
 ) -> Result<(), CollectionRealizationError>
 where
@@ -1259,7 +1249,7 @@ fn visit_attachments<R, M, F>(
     signer: AttachSigner<'_>,
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
-    budget: &mut AttachmentBudget,
+    budget: &mut Meter,
     mut attempt: F,
 ) -> Result<(), CollectionRealizationError>
 where
@@ -1270,7 +1260,7 @@ where
         &M,
         &[CollectionData],
         bool,
-        &AttachmentBudget,
+        &mut Meter,
     ) -> Result<AttachmentStep, CollectionRealizationError>,
 {
     let bound: BoundAttachment<M> = bind_attached(planning, attached)?;
@@ -1283,10 +1273,15 @@ where
     // beneath it often need the same blob, and asking for it once is enough.
     let mut named = BTreeSet::new();
     walk(&coverage, parent, |node, _| {
+        // Nothing starts once a time budget has stopped the call, so the
+        // finer nodes beneath are not worth visiting either.
+        if budget.is_stopped() {
+            return Ok(Step::Stop);
+        }
         if usable_attachment::<_, M::Target>(planning, &coverage, attached.handle(), node)?
             .is_some()
         {
-            return Ok(true);
+            return Ok(Step::Cover);
         }
         // An ATTACH another key signed is believed nowhere: building one here
         // would be work nothing reads. Refused before anything is mapped or
@@ -1296,7 +1291,7 @@ where
         for sibling in &bound.siblings {
             match resident_attachment(planning, &coverage, *sibling, node)? {
                 Some(attachment) => siblings.push(attachment),
-                None => return Ok(false),
+                None => return Ok(Step::Descend),
             }
         }
         let has_finer = coverage
@@ -1305,19 +1300,18 @@ where
             .any(|inputs| inputs.iter().any(|input| input != node));
         match attempt(node, &bound.mapping, &siblings, has_finer, budget)? {
             AttachmentStep::Completed(bytes) => {
-                budget.spent = budget.spent.saturating_add(bytes);
-                budget.completed += 1;
-                Ok(true)
+                budget.spend(bytes);
+                Ok(Step::Cover)
             }
             AttachmentStep::Deferred
-            | AttachmentStep::Rejected(CollectionOperationError::Capacity(_)) => Ok(false),
+            | AttachmentStep::Rejected(CollectionOperationError::Capacity(_)) => Ok(Step::Descend),
             // Wanted, and the node descended meanwhile; once asked for and
             // not got, only descended.
             AttachmentStep::Rejected(CollectionOperationError::MissingDependency(member)) => {
                 if !unfetched.contains(&member) && named.insert(member) {
                     wanted.push(vec![member]);
                 }
-                Ok(false)
+                Ok(Step::Descend)
             }
             AttachmentStep::Rejected(CollectionOperationError::Fatal(reason)) => {
                 Err(CollectionRealizationError::Derive {
@@ -1338,9 +1332,15 @@ pub struct PreparedAttachmentUpkeep {
     parent: CollectionHandle,
     host: Inline<crate::inline::encodings::ed25519::ED25519PublicKey>,
     images: Vec<(CollectionData, Blob<UnknownBlob>)>,
+    progress: Progress,
 }
 
 impl PreparedAttachmentUpkeep {
+    /// Whether the budget left attachments for a later pass.
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+
     /// Store the prepared images and host-signed ATTACHes. This exposes no logical
     /// value; only a fresh stored observation can show which gaps are closed.
     /// If publication fails, earlier completed ATTACHes remain valid.
@@ -1377,9 +1377,10 @@ impl PreparedAttachmentUpkeep {
 /// an owned blocking task settles. The reader may be an existing acquiring
 /// adapter: only the mapping's explicit dependency reads use that facility.
 /// This is the same producer used by `ensure_attached_limited_with`, with
-/// publication deferred until the caller joins its worker. The limit has the
-/// same semantics; missing work remains pending, with no internal acquisition
-/// retry. An acquiring reader can demand the mapping's named dependencies.
+/// publication deferred until the caller joins its worker. The budget has the
+/// same semantics, and [`PreparedAttachmentUpkeep::progress`] reports what it
+/// left; missing work remains pending, with no internal acquisition retry. An
+/// acquiring reader can demand the mapping's named dependencies.
 ///
 /// This never publishes or returns a queryable index. Missing input/dependency
 /// work remains pending. Call `publish` on the result, then select afresh.
@@ -1387,7 +1388,7 @@ pub fn prepare_attached_with<M, R>(
     reader: &R,
     attached: Collection<M::Target>,
     signing_key: &SigningKey,
-    limit: AttachmentLimit,
+    budget: Budget,
 ) -> Result<PreparedAttachmentUpkeep, CollectionRealizationError>
 where
     M: AttachMapping,
@@ -1406,14 +1407,16 @@ where
         parent: bound.parent.handle(),
         host: signer,
         images: Vec::new(),
+        progress: Progress::Complete,
     };
+    let mut meter = Meter::new(budget);
     visit_attachments::<_, M, _>(
         reader,
         attached,
         AttachSigner::Legacy(signing_key),
         &Unfetched::default(),
         &mut Vec::new(),
-        &mut AttachmentBudget::new(limit),
+        &mut meter,
         |node, mapping, siblings, has_finer, budget| {
             Ok(
                 match attachment_image(reader, mapping, node, siblings, has_finer, budget)? {
@@ -1427,6 +1430,7 @@ where
             )
         },
     )?;
+    prepared.progress = meter.progress();
     Ok(prepared)
 }
 
@@ -1435,13 +1439,13 @@ pub fn prepare_attached<T, R>(
     reader: &R,
     attached: Collection<T>,
     signing_key: &SigningKey,
-    limit: AttachmentLimit,
+    budget: Budget,
 ) -> Result<PreparedAttachmentUpkeep, CollectionRealizationError>
 where
     T: super::CollectionAttachment,
     R: StoreRead,
 {
-    prepare_attached_with::<super::CanonicalAttachment<T>, R>(reader, attached, signing_key, limit)
+    prepare_attached_with::<super::CanonicalAttachment<T>, R>(reader, attached, signing_key, budget)
 }
 
 /// One mapping bound to its target and its immediate source.
@@ -1536,6 +1540,7 @@ pub(super) fn maintain_derived<S, M>(
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
     carry_target: bool,
+    budget: &mut Meter,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store,
@@ -1551,6 +1556,7 @@ where
         wanted,
         frontier,
         carry_target,
+        budget,
     )?;
     let carried = if carry_target {
         carry(store, target, signing_key, frontier, |images, reader| {
@@ -1703,6 +1709,7 @@ fn derive_leaves<S, M>(
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
     maintain: bool,
+    budget: &mut Meter,
 ) -> Result<Derivation, CollectionRealizationError>
 where
     S: Store,
@@ -1789,7 +1796,7 @@ where
                     CollectionRealizationError::storage("inspect a source foundation", error)
                 })?
                 .map(|metadata| metadata.length);
-            keyed.push((schedule(&key, entry.0, length), entry));
+            keyed.push((schedule(&key, entry.0, length), (entry, length)));
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         Ok::<_, CollectionRealizationError>(
@@ -1808,7 +1815,7 @@ where
     // once no holder handed any of them over.
     let mut owed = Vec::new();
     for (entries, owned) in [(own, true), (foreign, false)] {
-        for (foundation, locator, outputs) in entries {
+        for ((foundation, locator, outputs), length) in entries {
             if outputs
                 .iter()
                 .any(|output| readable.get(&output.raw).is_some())
@@ -1821,7 +1828,7 @@ where
                 .copied()
                 .collect::<Vec<_>>();
             if unasked.is_empty() {
-                owed.push((foundation, locator, outputs, owned));
+                owed.push((foundation, locator, outputs, owned, length));
             } else {
                 wanted.push(unasked);
             }
@@ -1829,7 +1836,15 @@ where
     }
 
     let mut derivation = Derivation::default();
-    for (foundation, locator, existing, own) in owed {
+    for (foundation, locator, existing, own, length) in owed {
+        // The payload's bytes, when here, are what the mapping reads; one
+        // that is not here costs nothing until it arrives.
+        if !budget.permits(length.unwrap_or(0), false) {
+            if budget.is_stopped() {
+                break;
+            }
+            continue;
+        }
         match derive_leaf(
             store,
             frontier,
@@ -1841,7 +1856,8 @@ where
             &existing,
             true,
         )? {
-            Mapped::Done | Mapped::Overtaken => {}
+            Mapped::Done => budget.spend(length.unwrap_or(0)),
+            Mapped::Overtaken => {}
             // Resident when selected; nothing is fetched for another owner,
             // and whatever the mapping cannot do with another owner's
             // foundation is not this key's failure.
@@ -2290,5 +2306,68 @@ mod tests {
         assert_eq!(tier(64), 2);
         assert_eq!(tier(511), 2);
         assert_eq!(tier(512), 3);
+    }
+
+    /// Once a time budget stops a call, the attachment walk stops with it:
+    /// it does not go on to offer every finer node beneath the declined
+    /// merge, which on a long-lived collection is every historical leaf.
+    #[test]
+    fn a_stopped_time_budget_ends_the_attachment_walk() {
+        use crate::blob::encodings::succinctarchive::SuccinctArchiveBlob;
+        use crate::collection::succinctarchive_union::simple_to_succinct;
+        use crate::collection::{
+            AdmissionPolicy, CanonicalAttachment, CollectionPolicy, CollectionStore,
+            CollectionStoreExt,
+        };
+        use crate::repo::memoryrepo::MemoryRepo;
+        use crate::repo::SnapshotSource;
+        use crate::trible::{Fragment, Trible, TribleSet, TRIBLE_LEN};
+        use futures::executor::block_on;
+
+        let host = SigningKey::from_bytes(&[7; 32]);
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::direct(host.verifying_key()),
+            AdmissionPolicy::direct(host.verifying_key()),
+        );
+        let mut store = MemoryRepo::for_host(host.verifying_key());
+        let root = store.collection("stopped-walk", policy).unwrap();
+        let attached = store.attach(root, simple_to_succinct()).unwrap();
+        for batch in 0..2u8 {
+            for n in 1..=8u8 {
+                let mut data = [1u8; TRIBLE_LEN];
+                data[..16].fill(batch * 8 + n);
+                data[16..32].fill(1);
+                let facts: TribleSet = [Trible::force_raw(data).unwrap()].into_iter().collect();
+                store.commit(root, &host, Fragment::from(facts)).unwrap();
+            }
+            block_on(store.maintain(root, &host)).unwrap();
+        }
+        let planning = store.snapshot().unwrap();
+        // Two merges of eight unattached foundations each: the first merge
+        // is the call's first unit; the time budget then stops the call.
+        let mut offered = 0;
+        let mut meter = Meter::new(Budget::Time(std::time::Duration::ZERO));
+        visit_attachments::<_, CanonicalAttachment<SuccinctArchiveBlob>, _>(
+            &planning,
+            attached,
+            AttachSigner::Legacy(&host),
+            &Unfetched::default(),
+            &mut Vec::new(),
+            &mut meter,
+            |_, _, _, has_finer, budget| {
+                offered += 1;
+                Ok(if budget.permits(1, has_finer) {
+                    AttachmentStep::Completed(1)
+                } else {
+                    AttachmentStep::Deferred
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            offered, 2,
+            "the first merge, then the one the budget declined"
+        );
+        assert_eq!(meter.progress(), Progress::Partial);
     }
 }

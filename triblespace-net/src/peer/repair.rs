@@ -176,10 +176,10 @@ impl<S: SnapshotSource> SnapshotSource for Repairing<S> {
 impl<S: SnapshotStep> SnapshotStep for Repairing<S> {
     fn snapshot_step(
         &mut self,
-        max_bytes: u64,
-    ) -> Result<(Self::Snapshot, bool), Self::SnapshotError> {
-        let (snapshot, reached_end) = self.0.snapshot_step(max_bytes)?;
-        Ok((RepairingSnapshot(snapshot), reached_end))
+        budget: triblespace_core::budget::Budget,
+    ) -> Result<(Self::Snapshot, triblespace_core::budget::Progress), Self::SnapshotError> {
+        let (snapshot, progress) = self.0.snapshot_step(budget)?;
+        Ok((RepairingSnapshot(snapshot), progress))
     }
 }
 

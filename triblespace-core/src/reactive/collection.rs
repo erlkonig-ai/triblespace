@@ -5,7 +5,6 @@
 //! stops future applications; published consequences remain ordinary inputs.
 //! This is not a daemon, a retracting view, or an exactly-once effect processor.
 
-use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fmt;
 
@@ -15,7 +14,9 @@ use crate::collection::{
     Collection, CollectionCommit, CollectionSnapshotExt, CollectionStore, CollectionStoreExt,
     CoverAdvanceError, Support,
 };
+use crate::id::RawId;
 use crate::metadata;
+use crate::patch::{Entry, IdentitySchema, PATCH};
 use crate::prelude::*;
 use crate::query::register::{sole, ObservationOrder, Resolution};
 use crate::repo::{BlobStorePut, SnapshotSource, StorageFlush, StoreRead};
@@ -134,7 +135,7 @@ pub struct CollectionEnvironment {
     environment: Environment,
     support: Option<Support>,
     reading: Option<Resolution>,
-    selected: BTreeSet<Id>,
+    selected: PATCH<16, IdentitySchema, ()>,
     pending: Fragment,
     signer: Option<VerifyingKey>,
 }
@@ -147,7 +148,7 @@ impl CollectionEnvironment {
             environment: Environment::new(),
             support: None,
             reading: None,
-            selected: BTreeSet::new(),
+            selected: PATCH::new(),
             pending: Fragment::empty(),
             signer: None,
         }
@@ -169,7 +170,7 @@ impl CollectionEnvironment {
         self.reading.as_ref()
     }
 
-    pub fn selected(&self) -> &BTreeSet<Id> {
+    pub fn selected(&self) -> &PATCH<16, IdentitySchema, ()> {
         &self.selected
     }
 
@@ -185,7 +186,7 @@ impl CollectionEnvironment {
             return Err(ObserveError::PublicationPending);
         }
         self.reading = None;
-        self.selected.clear();
+        self.selected = PATCH::new();
         let observed = snapshot
             .collection_acquiring(self.root)
             .map_err(|e| ObserveError::Collection(Box::new(e)))?;
@@ -207,14 +208,18 @@ impl CollectionEnvironment {
             &ObservationOrder::new(&facts, metadata::supersedes.id()),
             candidates,
         );
+        let mut selected = Vec::new();
         if let Resolution::Sole(id) = &reading {
-            self.selected = find!(revision: Id, pattern!(&facts, [
+            for revision in find!(revision: Id, pattern!(&facts, [
                 { *id @ schema::selects: ?revision }
-            ]))
-            .collect();
+            ])) {
+                let raw: RawId = revision.into();
+                self.selected.insert(&Entry::new(&raw));
+                selected.push(revision);
+            }
         }
         self.environment.extend(&facts);
-        self.environment.select(self.selected.iter().copied());
+        self.environment.select(selected);
         self.support = Some(support.clone());
         self.reading = Some(reading.clone());
         Ok(reading)

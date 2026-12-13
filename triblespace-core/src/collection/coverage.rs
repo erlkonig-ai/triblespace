@@ -107,7 +107,6 @@
 //! authorized: that decision is already baked into which unions happened.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use ed25519_dalek::VerifyingKey;
@@ -2090,19 +2089,29 @@ enum Absent {
     Evidence,
 }
 
+type CachedEvidence = std::sync::Arc<Result<(AdmissionEvidence, Vec<CollectionHandle>), Absent>>;
+
+fn collection_signer_key(
+    collection: CollectionHandle,
+    signer: Inline<ED25519PublicKey>,
+) -> [u8; 64] {
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(&collection.raw);
+    key[32..].copy_from_slice(&signer.raw);
+    key
+}
+
 pub(crate) struct StoreWriters<'a, R> {
     reader: &'a R,
     /// Per collection: the evidence its resident policy definitions give,
     /// and the definitions that are not resident yet.
-    evidence: RefCell<
-        BTreeMap<CollectionHandle, Result<(AdmissionEvidence, Vec<CollectionHandle>), Absent>>,
-    >,
-    sources: RefCell<BTreeMap<CollectionHandle, SourceResolution>>,
+    evidence: RefCell<PATCH<32, IdentitySchema, CachedEvidence>>,
+    sources: RefCell<PATCH<32, IdentitySchema, SourceResolution>>,
     /// One answer per (collection, signer) for the life of this reader. A
     /// fold asks once per record and a lattice holds thousands of records per
     /// signer, while the quorum check behind the answer walks and verifies
     /// the collection's proofs every time it is asked.
-    admitted: RefCell<BTreeMap<(CollectionHandle, Inline<ED25519PublicKey>), Admittance>>,
+    admitted: RefCell<PATCH<64, IdentitySchema, Admittance>>,
 }
 
 impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
@@ -2110,9 +2119,9 @@ impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
     pub(crate) fn new(reader: &'a R) -> Self {
         Self {
             reader,
-            evidence: RefCell::new(BTreeMap::new()),
-            sources: RefCell::new(BTreeMap::new()),
-            admitted: RefCell::new(BTreeMap::new()),
+            evidence: RefCell::new(PATCH::new()),
+            sources: RefCell::new(PATCH::new()),
+            admitted: RefCell::new(PATCH::new()),
         }
     }
 
@@ -2144,7 +2153,10 @@ impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
     /// that is not resident answers nothing, and the caller parks.
     fn write_evidence(&self, collection: CollectionHandle) -> Result<(), Absent> {
         let mut cache = self.evidence.borrow_mut();
-        let entry = cache.entry(collection).or_insert_with(|| {
+        if let Some(existing) = cache.get(&collection.raw) {
+            return existing.as_ref().as_ref().map(|_| ()).map_err(|absent| *absent);
+        }
+        let resolved = (|| {
             let descriptor = match super::api::load_collection_descriptor(self.reader, collection) {
                 Ok(descriptor) => descriptor,
                 Err(super::api::CollectionDescriptorError::Get { .. }) => {
@@ -2170,8 +2182,13 @@ impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
             )
             .map(|evidence| (evidence, missing))
             .map_err(|_| Absent::Evidence)
-        });
-        entry.as_ref().map(|_| ()).map_err(|absent| *absent)
+        })();
+        let status = resolved.as_ref().map(|_| ()).map_err(|absent| *absent);
+        cache.insert(&Entry::with_value(
+            &collection.raw,
+            std::sync::Arc::new(resolved),
+        ));
+        status
     }
 
     fn decide_admits(
@@ -2190,8 +2207,8 @@ impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
         }
         let cache = self.evidence.borrow();
         let (evidence, missing) = cache
-            .get(&collection)
-            .and_then(|state| state.as_ref().ok())
+            .get(&collection.raw)
+            .and_then(|state| state.as_ref().as_ref().ok())
             .expect("write evidence was just resolved");
         let Ok(subject) = VerifyingKey::from_bytes(&signer.raw) else {
             // A malformed key cannot be the subject of any proof, so no future
@@ -2220,23 +2237,27 @@ impl<R: BlobStoreGet + CapabilityProofRead> RecordAdmission for StoreWriters<'_,
     fn source(&self, collection: CollectionHandle) -> SourceResolution {
         // Only a resolved answer is cached. A missing descriptor is a fact
         // about now, and the next arrival should be able to change it.
-        if let Some(cached) = self.sources.borrow().get(&collection) {
+        if let Some(cached) = self.sources.borrow().get(&collection.raw) {
             return *cached;
         }
         let resolved = self.read_source(collection);
         if !matches!(resolved, SourceResolution::Missing(_)) {
-            self.sources.borrow_mut().insert(collection, resolved);
+            self.sources
+                .borrow_mut()
+                .insert(&Entry::with_value(&collection.raw, resolved));
         }
         resolved
     }
 
     fn admits(&self, collection: CollectionHandle, signer: Inline<ED25519PublicKey>) -> Admittance {
-        let key = (collection, signer);
+        let key = collection_signer_key(collection, signer);
         if let Some(cached) = self.admitted.borrow().get(&key) {
             return cached.clone();
         }
         let answer = self.decide_admits(collection, signer);
-        self.admitted.borrow_mut().insert(key, answer.clone());
+        self.admitted
+            .borrow_mut()
+            .insert(&Entry::with_value(&key, answer.clone()));
         answer
     }
 }

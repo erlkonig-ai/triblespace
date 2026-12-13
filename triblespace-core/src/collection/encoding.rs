@@ -475,6 +475,21 @@ pub trait AttachMapping: Sized {
         Vec::new()
     }
 
+    /// Bytes consumed by mapping this node, including external payloads when
+    /// relevant. Called only for byte-limited upkeep, before allocating the
+    /// image. May stop counting once `maximum` is exceeded; otherwise the
+    /// returned count must include all input bytes. This is a local scheduling
+    /// cost, never part of the descriptor or mapping's semantic identity.
+    fn input_bytes<R: StoreRead>(
+        &self,
+        node: &Blob<SimpleArchive>,
+        _siblings: &[CollectionData],
+        _reader: &R,
+        _maximum: u64,
+    ) -> Result<u64, CollectionOperationError> {
+        Ok(node.bytes.len() as u64)
+    }
+
     /// Compute the attachment of one node.
     ///
     /// `siblings` holds one usable attachment of this node in each collection
@@ -519,6 +534,17 @@ pub trait CollectionAttachment: CollectionEncoding {
         Vec::new()
     }
 
+    /// See [`AttachMapping::input_bytes`].
+    fn input_bytes<R: StoreRead>(
+        _argument: &Self::Argument,
+        node: &Blob<SimpleArchive>,
+        _siblings: &[CollectionData],
+        _reader: &R,
+        _maximum: u64,
+    ) -> Result<u64, CollectionOperationError> {
+        Ok(node.bytes.len() as u64)
+    }
+
     /// See [`AttachMapping::map`].
     fn map<R>(
         argument: &Self::Argument,
@@ -558,6 +584,16 @@ impl<T: CollectionAttachment> AttachMapping for CanonicalAttachment<T> {
 
     fn siblings(&self) -> Vec<CollectionHandle> {
         T::siblings(&self.argument)
+    }
+
+    fn input_bytes<R: StoreRead>(
+        &self,
+        node: &Blob<SimpleArchive>,
+        siblings: &[CollectionData],
+        reader: &R,
+        maximum: u64,
+    ) -> Result<u64, CollectionOperationError> {
+        T::input_bytes(&self.argument, node, siblings, reader, maximum)
     }
 
     fn map<R>(

@@ -1420,3 +1420,41 @@ fn the_no_loss_keyed_check_scales_linearly_with_accepted_claims() {
     println!("10k / 1k: {ratio:.1}");
     assert!(ratio < 30.0, "no-loss check scales superlinearly: {ratio:.1}x for 10x claims");
 }
+
+#[test]
+fn store_writers_cache_distinguishes_signers_on_same_collection() {
+    use crate::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
+    use crate::repo::memoryrepo::MemoryRepo;
+    use crate::repo::SnapshotSource;
+    use ed25519_dalek::SigningKey;
+
+    let mut store = MemoryRepo::default();
+    let owner = SigningKey::from_bytes(&[11u8; 32]).verifying_key();
+    let stranger = SigningKey::from_bytes(&[22u8; 32]).verifying_key();
+    let coll = store
+        .collection(
+            "writers-cache",
+            CollectionPolicy::new(
+                AdmissionPolicy::direct(owner),
+                AdmissionPolicy::direct(owner),
+            ),
+        )
+        .unwrap()
+        .handle();
+    let snap = store.snapshot().unwrap();
+
+    let owner_inline = Inline::new(owner.to_bytes());
+    let stranger_inline = Inline::new(stranger.to_bytes());
+
+    let writers = StoreWriters::new(&snap);
+    assert_eq!(writers.admits(coll, owner_inline), Admittance::Admitted);
+    assert_eq!(writers.admits(coll, stranger_inline), Admittance::Pending);
+
+    // Reverse query order must also isolate both cache entries.
+    let writers_rev = StoreWriters::new(&snap);
+    assert_eq!(
+        writers_rev.admits(coll, stranger_inline),
+        Admittance::Pending
+    );
+    assert_eq!(writers_rev.admits(coll, owner_inline), Admittance::Admitted);
+}

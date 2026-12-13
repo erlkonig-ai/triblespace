@@ -20,6 +20,7 @@ use rand::seq::SliceRandom;
 use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::blob::encodings::UnknownBlob;
 use crate::blob::Blob;
+use crate::budget::{Budget, Meter, Progress};
 use crate::inline::encodings::ed25519::ED25519PublicKey;
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, INLINE_LEN};
@@ -501,6 +502,7 @@ where
         wanted,
         frontier,
         false,
+        &mut Meter::new(Budget::Full),
     )
 }
 
@@ -528,6 +530,7 @@ where
         &Unfetched::default(),
         &mut Vec::new(),
         &mut frontier,
+        &mut Meter::new(Budget::Full),
     )
 }
 
@@ -551,6 +554,7 @@ fn maintain_resident_in_frontier_with<S, M>(
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
+    budget: &mut Meter,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store,
@@ -564,6 +568,7 @@ where
         wanted,
         frontier,
         true,
+        budget,
     )
 }
 
@@ -964,11 +969,13 @@ pub(crate) async fn maintain_acquiring_with<S, M>(
     store: &mut S,
     target: Collection<M::Target>,
     signing_key: &SigningKey,
-) -> Result<(), CollectionRealizationError>
+    budget: Budget,
+) -> Result<Progress, CollectionRealizationError>
 where
     S: Store + AsyncBlobStoreAcquire,
     M: DeriveMapping,
 {
+    let mut meter = Meter::new(budget);
     acquiring(store, |store, unfetched, wanted, frontier| {
         maintain_resident_in_frontier_with::<S, M>(
             store,
@@ -977,9 +984,11 @@ where
             unfetched,
             wanted,
             frontier,
+            &mut meter,
         )
     })
-    .await
+    .await?;
+    Ok(meter.progress())
 }
 
 /// Map the named source foundations again through one mapping, adding a
@@ -1070,13 +1079,13 @@ pub(crate) async fn attach_acquiring_with<S, M>(
     store: &mut S,
     attached: Collection<M::Target>,
     signing_key: &SigningKey,
-    limit: super::AttachmentLimit,
-) -> Result<(), CollectionRealizationError>
+    budget: Budget,
+) -> Result<Progress, CollectionRealizationError>
 where
     S: Store + AsyncBlobStoreAcquire,
     M: AttachMapping,
 {
-    let mut budget = super::maintenance::AttachmentBudget::new(limit);
+    let mut meter = Meter::new(budget);
     acquiring(store, |store, unfetched, wanted, frontier| {
         super::maintenance::attach_frontier::<S, M>(
             store,
@@ -1085,10 +1094,11 @@ where
             unfetched,
             wanted,
             frontier,
-            &mut budget,
+            &mut meter,
         )
     })
-    .await
+    .await?;
+    Ok(meter.progress())
 }
 
 /// [`attach_acquiring_with`] for a store that believes `signer`'s keyed
@@ -1098,25 +1108,20 @@ pub(crate) async fn attach_keyed_acquiring_with<S, M>(
     store: &mut S,
     attached: Collection<M::Target>,
     signer: &crate::signing::Signer,
-    limit: super::AttachmentLimit,
-) -> Result<(), CollectionRealizationError>
+    budget: Budget,
+) -> Result<Progress, CollectionRealizationError>
 where
     S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedAttachStore,
     M: AttachMapping,
 {
-    let mut budget = super::maintenance::AttachmentBudget::new(limit);
+    let mut meter = Meter::new(budget);
     acquiring(store, |store, unfetched, wanted, frontier| {
         super::maintenance::attach_frontier_keyed::<S, M>(
-            store,
-            attached,
-            signer,
-            unfetched,
-            wanted,
-            frontier,
-            &mut budget,
+            store, attached, signer, unfetched, wanted, frontier, &mut meter,
         )
     })
-    .await
+    .await?;
+    Ok(meter.progress())
 }
 
 pub(super) fn data_identity<E: CollectionEncoding>(blob: &Blob<E>) -> CollectionData {

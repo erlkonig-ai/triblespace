@@ -89,6 +89,7 @@ use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::inline::{Inline, IntoInline};
 use triblespace_core::macros::{attributes, entity, find};
 use triblespace_core::metadata::{self, MetaDescribe};
+use triblespace_core::patch::{Entry, IdentitySchema, PATCH};
 use triblespace_core::query::TriblePattern;
 use triblespace_core::repo::{BlobStoreGet, StoreRead};
 use triblespace_core::trible::{Fragment, TribleSet, TRIBLE_LEN};
@@ -189,7 +190,7 @@ pub enum SemanticModel {
 /// compute, into rows of which dimension.
 pub struct SemanticIndex<E: BlobEncoding> {
     /// Attributes whose values are handles to content bytes.
-    pub content_attributes: BTreeSet<Id>,
+    content_attributes: PATCH<16, IdentitySchema, ()>,
     /// The collection containing the selected model roots.
     /// Its physical support does not participate in this index's identity.
     pub model_collection: CollectionHandle,
@@ -232,7 +233,10 @@ impl<E: BlobEncoding> std::fmt::Debug for SemanticIndex<E> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SemanticIndex")
-            .field("content_attributes", &self.content_attributes)
+            .field(
+                "content_attributes",
+                &self.content_attributes.iter_ordered().collect::<Vec<_>>(),
+            )
             .field("model_collection", &self.model_collection)
             .field("model", &self.model)
             .field("compute", &self.compute)
@@ -259,8 +263,12 @@ impl<E: BlobEncoding> SemanticIndex<E> {
         compute: impl Into<String>,
         dimension: usize,
     ) -> Result<Self, CollectionOperationError> {
+        let mut selected = PATCH::default();
+        for attribute in content_attributes {
+            selected.insert(&Entry::new(attribute.as_ref()));
+        }
         let index = Self {
-            content_attributes: content_attributes.into_iter().collect(),
+            content_attributes: selected,
             model_collection,
             model,
             compute: compute.into(),
@@ -269,6 +277,12 @@ impl<E: BlobEncoding> SemanticIndex<E> {
         };
         index.check()?;
         Ok(index)
+    }
+
+    pub fn content_attributes(&self) -> impl Iterator<Item = Id> + '_ {
+        self.content_attributes
+            .iter_ordered()
+            .map(|raw| Id::new(*raw).expect("inserted valid attribute id"))
     }
 
     fn check(&self) -> Result<(), CollectionOperationError> {
@@ -293,9 +307,8 @@ impl<E: BlobEncoding> SemanticIndex<E> {
             .as_ref()
             .chunks_exact(TRIBLE_LEN)
             .filter(|raw| {
-                self.content_attributes
-                    .iter()
-                    .any(|attribute| raw[16..32] == attribute[..])
+                let attr: &[u8; 16] = raw[16..32].try_into().expect("16-byte trible attribute");
+                self.content_attributes.has_prefix(attr)
             })
             .map(|raw| raw[32..].try_into().expect("32-byte trible value"))
             .collect()
@@ -568,7 +581,7 @@ where
             metadata::blob_encoding*: E::describe(),
             nvfp4_dimension: self.dimension as u64,
             semantic_compute: self.compute.as_str(),
-            semantic_content_attribute*: self.content_attributes.iter(),
+            semantic_content_attribute*: self.content_attributes(),
             semantic_model_collection: self.model_collection,
             semantic_vision_root?: vision,
             semantic_text_root?: text,
@@ -815,7 +828,7 @@ mod tests {
             changed.model_collection = collection(8);
             assert_ne!(changed.fragment(), index.fragment());
             changed = index.clone();
-            changed.content_attributes.remove(&body);
+            changed.content_attributes.remove(body.as_ref());
             assert_ne!(changed.fragment(), index.fragment());
             changed = index.clone();
             changed.compute = "apple".to_owned();

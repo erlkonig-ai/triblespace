@@ -8,6 +8,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use triblespace_core::patch::{Entry, IdentitySchema, PATCH};
+
 use crate::clock::Mono;
 use crate::transport::PeerId;
 
@@ -39,10 +41,10 @@ pub(crate) enum RouteState {
 
 #[derive(Default)]
 struct Bucket {
-    entries: BTreeMap<PeerId, RouteState>,
+    entries: PATCH<32, IdentitySchema, RouteState>,
     /// At most K recent local failures, independently of positive-route
     /// retention. Third-party referrals cannot erase or extend these deadlines.
-    failed_until: BTreeMap<PeerId, Cooling>,
+    failed_until: PATCH<32, IdentitySchema, Cooling>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,22 +137,28 @@ impl RoutingTable {
         let next_fallback = failures
             .get(&peer)
             .map_or(now, |cooling| cooling.next_fallback);
-        failures.retain(|_, cooling| now < cooling.until);
-        failures.insert(
-            peer,
+        let mut retained = PATCH::new();
+        for (existing_peer, cooling) in failures.iter_entries_ordered() {
+            if now < cooling.until {
+                retained.replace(&Entry::with_value(existing_peer, *cooling));
+            }
+        }
+        retained.replace(&Entry::with_value(
+            &peer,
             Cooling {
                 until: now + LEARNED_ROUTE_FAILURE_COOLDOWN,
                 next_fallback,
             },
-        );
-        if failures.len() > K {
-            let oldest = *failures
-                .iter()
+        ));
+        if retained.len() as usize > K {
+            let oldest = *retained
+                .iter_entries_ordered()
                 .min_by_key(|(peer, cooling)| (cooling.until, **peer))
                 .expect("an overfull failure bucket is nonempty")
                 .0;
-            failures.remove(&oldest);
+            retained.remove(&oldest);
         }
+        *failures = retained;
     }
 
     /// Remove failed route evidence.
@@ -158,7 +166,10 @@ impl RoutingTable {
         let Some(bucket) = bucket_index(self.local, peer) else {
             return false;
         };
-        self.buckets[bucket].entries.remove(&peer).is_some()
+        let entries = &mut self.buckets[bucket].entries;
+        let existed = entries.get(&peer).is_some();
+        entries.remove(&peer);
+        existed
     }
 
     #[cfg(test)]
@@ -175,7 +186,10 @@ impl RoutingTable {
 
     #[cfg(test)]
     pub(crate) fn learned_len(&self) -> usize {
-        self.buckets.iter().map(|bucket| bucket.entries.len()).sum()
+        self.buckets
+            .iter()
+            .map(|bucket| bucket.entries.len() as usize)
+            .sum()
     }
 
     /// Return at most `limit` known identities ordered by XOR distance from
@@ -195,9 +209,12 @@ impl RoutingTable {
             self.buckets
                 .iter()
                 .flat_map(|bucket| {
-                    bucket.entries.iter().filter_map(|(peer, state)| {
-                        (*state == RouteState::Verified).then_some(*peer)
-                    })
+                    bucket
+                        .entries
+                        .iter_entries_ordered()
+                        .filter_map(|(peer, state)| {
+                            (*state == RouteState::Verified).then_some(*peer)
+                        })
                 })
                 .filter(|peer| self.query_eligible(*peer, now))
                 .collect();
@@ -223,12 +240,15 @@ impl RoutingTable {
             .buckets
             .iter()
             .flat_map(|bucket| {
-                bucket.failed_until.iter().filter_map(|(peer, cooling)| {
-                    (now < cooling.until
-                        && now >= cooling.next_fallback
-                        && bucket.entries.contains_key(peer))
-                    .then_some(*peer)
-                })
+                bucket
+                    .failed_until
+                    .iter_entries_ordered()
+                    .filter_map(|(peer, cooling)| {
+                        (now < cooling.until
+                            && now >= cooling.next_fallback
+                            && bucket.entries.get(peer).is_some())
+                        .then_some(*peer)
+                    })
             })
             .filter(|peer| connected(*peer))
             .collect();
@@ -236,8 +256,14 @@ impl RoutingTable {
         peers.truncate(limit);
         for peer in &peers {
             let bucket = bucket_index(self.local, *peer).expect("a retained route is not local");
-            if let Some(cooling) = self.buckets[bucket].failed_until.get_mut(peer) {
-                cooling.next_fallback = now + COOLING_FALLBACK_INTERVAL;
+            if let Some(&cooling) = self.buckets[bucket].failed_until.get(peer) {
+                self.buckets[bucket].failed_until.replace(&Entry::with_value(
+                    peer,
+                    Cooling {
+                        next_fallback: now + COOLING_FALLBACK_INTERVAL,
+                        ..cooling
+                    },
+                ));
             }
         }
         peers
@@ -247,7 +273,7 @@ impl RoutingTable {
         let now = crate::clock::mono_now();
         self.buckets
             .iter()
-            .flat_map(|bucket| bucket.entries.keys().copied())
+            .flat_map(|bucket| bucket.entries.iter_ordered().copied())
             .filter(|peer| self.query_eligible(*peer, now))
             .collect()
     }
@@ -257,20 +283,16 @@ impl RoutingTable {
             return false;
         };
         let bucket = &mut self.buckets[index];
-        bucket
-            .entries
-            .entry(peer)
-            .and_modify(|old| {
-                if state == RouteState::Verified {
-                    *old = RouteState::Verified;
-                }
-            })
-            .or_insert(state);
+        let next_state = match bucket.entries.get(&peer) {
+            Some(&RouteState::Verified) => RouteState::Verified,
+            _ => state,
+        };
+        bucket.entries.replace(&Entry::with_value(&peer, next_state));
 
-        if bucket.entries.len() > K {
+        if bucket.entries.len() as usize > K {
             let mut ranked: Vec<_> = bucket
                 .entries
-                .iter()
+                .iter_entries_ordered()
                 .map(|(peer, state)| (*peer, *state))
                 .collect();
             ranked.sort_unstable_by(|(a, a_state), (b, b_state)| {
@@ -278,15 +300,18 @@ impl RoutingTable {
                     .cmp(&route_rank(*b_state))
                     .then_with(|| distance_cmp(self.local, *a, *b))
             });
-            let retained: BTreeSet<_> = ranked.into_iter().take(K).map(|(peer, _)| peer).collect();
-            bucket.entries.retain(|peer, _| retained.contains(peer));
+            let mut retained = PATCH::new();
+            for (kept, kept_state) in ranked.into_iter().take(K) {
+                retained.replace(&Entry::with_value(&kept, kept_state));
+            }
+            bucket.entries = retained;
         }
-        bucket.entries.contains_key(&peer)
+        bucket.entries.get(&peer).is_some()
     }
 
     #[cfg(test)]
     fn bucket_len(&self, index: usize) -> usize {
-        self.buckets[index].entries.len()
+        self.buckets[index].entries.len() as usize
     }
 }
 
@@ -797,6 +822,18 @@ mod tests {
     }
 
     #[test]
+    fn note_candidate_never_downgrades_verified_route() {
+        let local = id(0);
+        let peer = id(2);
+        let mut routes = RoutingTable::new(local);
+        assert!(routes.promote_authenticated(peer));
+        assert_eq!(routes.state(peer), Some(RouteState::Verified));
+        assert!(routes.note_candidate(peer));
+        assert_eq!(routes.state(peer), Some(RouteState::Verified));
+        assert_eq!(routes.closest_verified(peer, K), vec![peer]);
+    }
+
+    #[test]
     fn learned_failure_cooldown_survives_gossip_and_expires() {
         let now = crate::clock::mono_now();
         let local = id(0);
@@ -809,7 +846,7 @@ mod tests {
         for _ in 0..3 {
             assert!(!routes.note_candidate(peer));
             assert!(!routes.closest(peer, K).contains(&peer));
-            assert_eq!(routes.buckets[bucket].failed_until[&peer].until, until);
+            assert_eq!(routes.buckets[bucket].failed_until.get(&peer).unwrap().until, until);
         }
         assert!(!routes.query_eligible(peer, now));
         assert!(!routes.query_eligible(
@@ -882,9 +919,9 @@ mod tests {
                 now + std::time::Duration::from_nanos(u64::from(n)),
                 false,
             );
-            assert!(routes.buckets[bucket].failed_until.len() <= K);
+            assert!(routes.buckets[bucket].failed_until.len() as usize <= K);
         }
-        assert_eq!(routes.buckets[bucket].failed_until.len(), K);
+        assert_eq!(routes.buckets[bucket].failed_until.len() as usize, K);
         assert_eq!(routes.learned_len(), 0);
         assert!(!routes.query_eligible(id(0x8000 + (K * 3 - 1) as u16), now));
 
@@ -893,12 +930,12 @@ mod tests {
             now + LEARNED_ROUTE_FAILURE_COOLDOWN + std::time::Duration::from_secs(1),
             false,
         );
-        assert_eq!(routes.buckets[bucket].failed_until.len(), 1);
+        assert_eq!(routes.buckets[bucket].failed_until.len() as usize, 1);
         assert_eq!(
             routes
                 .buckets
                 .iter()
-                .map(|bucket| bucket.failed_until.len())
+                .map(|bucket| bucket.failed_until.len() as usize)
                 .sum::<usize>(),
             1
         );

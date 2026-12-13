@@ -49,6 +49,7 @@ use crate::blob::Blob;
 use crate::blob::BlobEncoding;
 use crate::blob::IntoBlob;
 use crate::blob::TryFromBlob;
+use crate::budget::{Budget, Meter, Progress};
 use crate::capability::{
     CapabilityProof, CapabilityProofId, CAPABILITY_PROOF_EDGE_LEN, CAPABILITY_PROOF_HEADER_LEN,
     CAPABILITY_PROOF_MAGIC, MAX_CAPABILITY_PROOF_STEPS,
@@ -3597,9 +3598,9 @@ impl super::SnapshotSource for PileFile {
 
 impl super::SnapshotStep for PileFile {
     /// [`Self::refresh_step`], then [`Self::snapshot_replayed`].
-    fn snapshot_step(&mut self, max_bytes: u64) -> Result<(Self::Snapshot, bool), ReadError> {
-        let reached_end = self.refresh_step(max_bytes)?;
-        Ok((self.snapshot_replayed(), reached_end))
+    fn snapshot_step(&mut self, budget: Budget) -> Result<(Self::Snapshot, Progress), ReadError> {
+        let progress = self.refresh_step(budget)?;
+        Ok((self.snapshot_replayed(), progress))
     }
 }
 
@@ -4130,35 +4131,36 @@ impl PileFile {
     /// cannot keep a writer out.
     pub fn refresh(&mut self) -> Result<(), ReadError> {
         self.lock_shared()?;
-        let res = self.refresh_shared_locked(usize::MAX);
+        let res = self.refresh_shared_locked(&mut Meter::new(Budget::Full));
         let unlock_res = self.file.unlock();
         res?;
         unlock_res?;
         Ok(())
     }
 
-    /// One step of a replay: [`Self::refresh`], stopping at the first record
-    /// boundary at or past `max_bytes` beyond what is already applied.
-    /// Returns whether the replay reached the end of the file as observed by
-    /// this step, so that `while !pile.refresh_step(n)? {}` is a full
-    /// refresh taken in bounded pieces.
+    /// One step of a replay: [`Self::refresh`] within a [`Budget`], one
+    /// record a unit. The first record always replays; under
+    /// `SourceBytes(n)` the step stops before a record that would take it
+    /// past `n` replayed bytes, so `n` bounds every step that replays more
+    /// than one record. [`Progress::Complete`] means the replay reached the
+    /// end of the file as this step observed it, so that
+    /// `while !pile.refresh_step(budget)?.is_complete() {}` is a full refresh
+    /// taken in bounded pieces.
     ///
-    /// The bound counts replayed bytes, never splits a record, and is the
-    /// only difference from [`Self::refresh`]: the same shared lock, the same
-    /// writer yields, and the same exclusive recheck of a parse failure.
+    /// A step never splits a record, and the budget is the only difference
+    /// from [`Self::refresh`]: the same shared lock, the same writer yields,
+    /// and the same exclusive recheck of a parse failure.
     /// [`Self::snapshot_replayed`] then observes exactly the applied prefix,
     /// so consecutive steps are snapshots of one lineage whose differences
     /// are appends.
-    pub fn refresh_step(&mut self, max_bytes: u64) -> Result<bool, ReadError> {
-        let until = self
-            .applied_length
-            .saturating_add(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+    pub fn refresh_step(&mut self, budget: Budget) -> Result<Progress, ReadError> {
+        let mut meter = Meter::new(budget);
         self.lock_shared()?;
-        let res = self.refresh_shared_locked(until);
+        let res = self.refresh_shared_locked(&mut meter);
         let unlock_res = self.file.unlock();
-        let reached_end = res?;
+        res?;
         unlock_res?;
-        Ok(reached_end)
+        Ok(meter.progress())
     }
 
     /// The bytes replayed so far: the length of the prefix the next
@@ -4196,7 +4198,7 @@ impl PileFile {
     fn apply_next(&mut self) -> Result<Option<Applied>, ReadError> {
         let file_len = self.observed_file_len()?;
         self.ensure_mapped(file_len)?;
-        self.apply_next_bounded(file_len)
+        self.apply_next_bounded(file_len, &mut Meter::new(Budget::Full))
     }
 
     /// The length every replay bound is taken from. For a bounded handle it
@@ -4247,7 +4249,14 @@ impl PileFile {
     /// a complete observed prefix with one metadata lookup instead of one
     /// syscall per record. Appends after the snapshot are picked up by the
     /// next refresh, while post-write readback continues to use `apply_next`.
-    fn apply_next_bounded(&mut self, file_len: usize) -> Result<Option<Applied>, ReadError> {
+    /// [`Self::apply_next`] up to `file_len`, if `meter` permits the next
+    /// record: `None` at the end, or when it does not (the record is decoded,
+    /// not applied).
+    fn apply_next_bounded(
+        &mut self,
+        file_len: usize,
+        meter: &mut Meter,
+    ) -> Result<Option<Applied>, ReadError> {
         if file_len < self.applied_length {
             // Truncation below `applied_length` invalidates previously issued
             // `Bytes` handles, so there is no safe recovery path.
@@ -4269,6 +4278,9 @@ impl PileFile {
         // Single decoder shared with [`PileRecords`] — understands every
         // record format ever written (V1, unenveloped V3/V4, and envelope).
         let record = decode_record(slice, start_offset)?;
+        if !meter.permits(record.len as u64, false) {
+            return Ok(None);
+        }
         let next_applied_length = start_offset + record.len;
         let legacy_collection_header = matches!(
             record.content,
@@ -4406,16 +4418,16 @@ impl PileFile {
             }
         };
         self.applied_length = next_applied_length;
+        meter.spend(record.len as u64);
         Ok(Some(applied))
     }
 
     /// Replay with a shared lock already held. On a parse failure, replace it
     /// with an exclusive lock and replay once more. The caller must unlock on
     /// every return path; successful recovery retains the stronger lock.
-    /// Replay stops at the first record boundary at or past `until`; the
-    /// result says whether it reached the end of the observed file.
-    fn refresh_shared_locked(&mut self, until: usize) -> Result<bool, ReadError> {
-        match self.replay_observed(self.turnstile, until) {
+    /// Replay stops before a record `meter` does not permit.
+    fn refresh_shared_locked(&mut self, meter: &mut Meter) -> Result<(), ReadError> {
+        match self.replay_observed(self.turnstile, meter) {
             // A bounded handle never rechecks: its replay bound is the fixed
             // prefix, not a fresh length an in-flight append could move, and
             // the recheck would take the exclusive lock.
@@ -4430,14 +4442,14 @@ impl PileFile {
                 // Do not retry the append, truncate, or suppress a stable error.
                 self.file.unlock()?;
                 self.lock_exclusive()?;
-                self.replay_observed(false, until)
+                self.replay_observed(false, meter)
             }
             result => result,
         }
     }
 
     fn refresh_locked(&mut self) -> Result<(), ReadError> {
-        self.replay_observed(false, usize::MAX).map(|_| ())
+        self.replay_observed(false, &mut Meter::new(Budget::Full))
     }
 
     /// Replays the observed prefix with the pile lock already held.
@@ -4465,10 +4477,9 @@ impl PileFile {
     ///   the same way: an exclusive recheck at a fresh length.
     ///   `turnstile_tests::amputation_gap_during_a_yield` drives this schedule.
     ///
-    /// Replay also stops at the first record boundary at or past `until`
-    /// (`usize::MAX` for none). The result says whether it reached the end of
-    /// the observed file.
-    fn replay_observed(&mut self, yield_shared: bool, until: usize) -> Result<bool, ReadError> {
+    /// Replay also stops before a record `meter` does not permit, which it
+    /// then records as work left.
+    fn replay_observed(&mut self, yield_shared: bool, meter: &mut Meter) -> Result<(), ReadError> {
         // A fixed bound avoids a metadata syscall per record. Under a shared
         // lock this can end inside an in-flight append; refresh_shared_locked
         // confirms a parse failure after excluding all participating writers.
@@ -4481,10 +4492,7 @@ impl PileFile {
         let mut held_since = Instant::now();
         let mut stride = 0u32;
         loop {
-            if self.applied_length >= until {
-                return Ok(self.applied_length == file_len);
-            }
-            match self.apply_next_bounded(file_len) {
+            match self.apply_next_bounded(file_len, meter) {
                 Ok(Some(_)) if yield_shared => {
                     stride += 1;
                     let due = stride >= SHARED_REPLAY_STRIDE && {
@@ -4508,7 +4516,8 @@ impl PileFile {
                     held_since = Instant::now();
                 }
                 Ok(Some(_)) => {}
-                Ok(None) => return Ok(true),
+                // The end of the observed file, or a record `meter` declined.
+                Ok(None) => return Ok(()),
                 Err(ReadError::CorruptPile { valid_length }) if self.prefix.is_some() => {
                     return Err(ReadError::PrefixNotRecordBoundary {
                         prefix: self.prefix.unwrap_or(file_len),
@@ -5538,7 +5547,7 @@ impl PileFile {
         }
         let res = (|| {
             if use_atomic {
-                self.refresh_shared_locked(usize::MAX)
+                self.refresh_shared_locked(&mut Meter::new(Budget::Full))
                     .map_err(InsertError::from)?;
             } else {
                 self.refresh_locked().map_err(InsertError::from)?;
@@ -12973,16 +12982,79 @@ mod tests {
 
         let mut replay = Pile::open(&path).unwrap();
         assert!(matches!(
-            replay.apply_next_bounded(first_end).unwrap(),
+            replay
+                .apply_next_bounded(first_end, &mut Meter::new(Budget::Full))
+                .unwrap(),
             Some(Applied::Blob { hash }) if hash.raw == first.raw
         ));
-        assert!(replay.apply_next_bounded(first_end).unwrap().is_none());
+        assert!(replay
+            .apply_next_bounded(first_end, &mut Meter::new(Budget::Full))
+            .unwrap()
+            .is_none());
         assert_eq!(replay.applied_length, first_end);
         assert!(replay.blobs.has_prefix(&first.raw));
         assert!(!replay.blobs.has_prefix(&second.raw));
 
         replay.refresh().unwrap();
         assert!(replay.blobs.has_prefix(&second.raw));
+        replay.close().unwrap();
+    }
+
+    #[test]
+    fn a_bounded_refresh_replays_one_record_per_spent_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh_empty_pile_path(&dir, "budgeted-refresh.pile");
+        {
+            let mut writer = Pile::open(&path).unwrap();
+            for content in [&b"first"[..], b"second", b"third"] {
+                writer
+                    .put::<UnknownBlob, _>(Bytes::from_source(content.to_vec()))
+                    .unwrap();
+            }
+            writer.close().unwrap();
+        }
+        let file_len = std::fs::metadata(&path).unwrap().len() as usize;
+
+        for budget in [Budget::SourceBytes(0), Budget::Time(Duration::ZERO)] {
+            let mut replay = Pile::open(&path).unwrap();
+            let mut steps = Vec::new();
+            loop {
+                let before = replay.applied_length;
+                let progress = replay.refresh_step(budget).unwrap();
+                steps.push(progress);
+                assert!(replay.applied_length > before, "{budget:?}: no progress");
+                if progress.is_complete() {
+                    break;
+                }
+                assert!(replay.applied_length < file_len, "{budget:?}");
+            }
+            assert_eq!(replay.applied_length, file_len, "{budget:?}");
+            assert_eq!(
+                steps,
+                [Progress::Partial, Progress::Partial, Progress::Complete],
+                "{budget:?}"
+            );
+            assert_eq!(
+                replay.refresh_step(budget).unwrap(),
+                Progress::Complete,
+                "{budget:?}: nothing left"
+            );
+            replay.close().unwrap();
+        }
+
+        let mut replay = Pile::open(&path).unwrap();
+        let fits = (file_len - 1) as u64;
+        assert_eq!(
+            replay.refresh_step(Budget::SourceBytes(fits)).unwrap(),
+            Progress::Partial,
+            "the last record does not fit"
+        );
+        assert!(replay.applied_length < file_len);
+        assert_eq!(
+            replay.refresh_step(Budget::SourceBytes(fits)).unwrap(),
+            Progress::Complete
+        );
+        assert_eq!(replay.applied_length, file_len);
         replay.close().unwrap();
     }
 

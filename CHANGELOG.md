@@ -53,6 +53,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only. Repairing snapshots forward keyed replay evidence, and a keyed-only
   append wakes a reader of the collection's foundations.
 
+- Expose a read-only live health observer on Peer and NetSender, so callers can
+  sample current host observations while reconciliation holds a mutable borrow.
+
+- Fix the reactive live example's display of PATCH-backed selected revision IDs.
+
+- One bounded-work interface: `budget::Budget` (`Full`, `SourceBytes(n)`,
+  `Time(d)`) and `budget::Progress` (`Complete`, `Partial`). Pile replay
+  (`PileFile::refresh_step`, `SnapshotStep::snapshot_step`), attachment upkeep
+  (`ensure_attached_limited(_with)`, `prepare_attached(_with)`) and derived
+  upkeep (`maintain_limited_with`) take a `Budget` and report a `Progress`.
+  The first unit of a call always runs; a byte budget counts source bytes and
+  is asked before each unit with its size. Removed: `AttachmentLimit`,
+  `refresh_step(max_bytes) -> bool`, `maintain_until_with`'s stop closure
+  (renamed `maintain_limited_with`), and `CLIMB_STEP_BYTES` (now
+  `CLIMB_STEP: Budget`). `refresh_step(SourceBytes(0))` now replays one
+  record instead of none. A unit the budget declines is reported as work
+  left, except a merged node larger than the whole byte budget, whose finer
+  nodes are its work instead; once a time budget stops a call, attachment
+  and derived upkeep stop looking for further units.
+- Maintenance drivers spend a separate 8 MiB input allowance on each attached
+  target per tick, then visit the other targets. Cold indexes descend oversized
+  merged source nodes and resume from published ATTACHes on subsequent ticks.
+  One oversized indivisible foundation can still make progress. Text BM25 and
+  trigram mappings include referenced UTF-8 payload sizes in that allowance,
+  before tokenizing the texts. Explicit full maintenance remains
+  available; the allowance bounds input work, not heap usage or elapsed time.
+  This allowance uses the shared `Budget`; bounded attachment APIs and
+  registrations return `Progress`, and `Partial` schedules another driver tick
+  even when the pass published nothing.
+
 - `Peer::subscribe_snapshots()` streams the latest frozen backing-store
   snapshot to local consumers, including publications from incoming landing.
 

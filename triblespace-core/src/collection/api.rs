@@ -23,6 +23,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::blob::Blob;
+use crate::budget::{Budget, Progress};
 use crate::capability::{
     capability_quorum_authorized_subjects, capability_quorum_decide, CapabilityHandle,
     CapabilityProof, CapabilityRequest, CapabilityResource, QuorumOutcome,
@@ -1964,7 +1965,12 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Self: Store + AsyncBlobStoreAcquire + Send,
         Handle<M::Target>: InlineEncoding,
     {
-        self.ensure_attached_limited_with::<M>(attached, signing_key, super::AttachmentLimit::Full)
+        async move {
+            let (snapshot, _) = self
+                .ensure_attached_limited_with::<M>(attached, signing_key, Budget::Full)
+                .await?;
+            Ok(snapshot)
+        }
     }
 
     /// Maintain one attached collection: carry its parent first, then give
@@ -1997,6 +2003,30 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Handle<M::Target>: InlineEncoding,
     {
         async move {
+            let (snapshot, _) = self
+                .maintain_attached_limited_with::<M>(attached, signing_key, Budget::Full)
+                .await?;
+            Ok(snapshot)
+        }
+    }
+
+    /// Maintain an attached collection with a fresh work budget.
+    /// Oversized merge nodes are descended, while one oversized foundation
+    /// can always progress. Earlier images are published before continuing.
+    /// The budget applies to attachments; parent compaction uses ordinary upkeep.
+    /// Returns `Partial` when the budget leaves useful attachment work for another call.
+    fn maintain_attached_limited_with<'a, M>(
+        &'a mut self,
+        attached: Collection<M::Target>,
+        signing_key: &'a SigningKey,
+        limit: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        M: AttachMapping,
+        Self: Store + AsyncBlobStoreAcquire + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
             super::exact_derived::acquire_attached_lineage(self, attached).await?;
             let snapshot = self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("observe attached parent", error)
@@ -2004,16 +2034,17 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
             let (parent, _, _) = super::maintenance::attached_lineage(&snapshot, attached)?;
             drop(snapshot);
             realize_root(self, parent, signing_key, true).await?;
-            super::exact_derived::attach_acquiring_with::<Self, M>(
+            let progress = super::exact_derived::attach_acquiring_with::<Self, M>(
                 self,
                 attached,
                 signing_key,
-                super::AttachmentLimit::Full,
+                limit,
             )
             .await?;
-            self.snapshot().map_err(|error| {
+            let snapshot = self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("freeze post-attach snapshot", error)
-            })
+            })?;
+            Ok((snapshot, progress))
         }
     }
 
@@ -2053,11 +2084,11 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         async move {
             super::maintenance::refuse_unbelieved_keyed_signer(self, signer)?;
             super::exact_derived::acquire_attached_lineage(self, attached).await?;
-            super::exact_derived::attach_keyed_acquiring_with::<Self, M>(
+            let _: Progress = super::exact_derived::attach_keyed_acquiring_with::<Self, M>(
                 self,
                 attached,
                 signer,
-                super::AttachmentLimit::Full,
+                Budget::Full,
             )
             .await?;
             self.snapshot().map_err(|error| {
@@ -2066,24 +2097,25 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         }
     }
 
-    /// The existing durable attachment operation with an explicit work limit.
-    /// No new merge is published. Oversized merged inputs descend to finer
-    /// nodes; the first successful leaf may exceed a source-byte limit, so a
-    /// single large leaf is not permanently starved. Missing work spends no
-    /// successful-source budget. The same budget survives acquisition retries.
-    /// This is not a memory, output-byte or failed-work bound.
+    /// [`Self::ensure_attached`] within a [`Budget`], one attachment image
+    /// a unit. No new merge is published. Under a byte budget an oversized
+    /// merged input descends to finer nodes, and the first leaf may exceed
+    /// the budget, so a single large leaf is not starved. Missing work spends
+    /// nothing. The same budget survives acquisition retries. The
+    /// [`Progress`] says whether the budget left attachments for a later
+    /// call; a merged node left for its finer nodes is not counted.
     fn ensure_attached_limited<'a, T>(
         &'a mut self,
         attached: Collection<T>,
         signing_key: &'a SigningKey,
-        limit: super::AttachmentLimit,
-    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+        budget: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
     where
         T: CollectionAttachment,
         Self: Store + AsyncBlobStoreAcquire + Send,
         Handle<T>: InlineEncoding,
     {
-        self.ensure_attached_limited_with::<CanonicalAttachment<T>>(attached, signing_key, limit)
+        self.ensure_attached_limited_with::<CanonicalAttachment<T>>(attached, signing_key, budget)
     }
 
     /// [`Self::ensure_attached_limited`] through an explicit mapping.
@@ -2094,8 +2126,8 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         &'a mut self,
         attached: Collection<M::Target>,
         signing_key: &'a SigningKey,
-        limit: super::AttachmentLimit,
-    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+        budget: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
     where
         M: AttachMapping,
         Self: Store + AsyncBlobStoreAcquire + Send,
@@ -2103,16 +2135,17 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
     {
         async move {
             super::exact_derived::acquire_attached_lineage(self, attached).await?;
-            super::exact_derived::attach_acquiring_with::<Self, M>(
+            let progress = super::exact_derived::attach_acquiring_with::<Self, M>(
                 self,
                 attached,
                 signing_key,
-                limit,
+                budget,
             )
             .await?;
-            self.snapshot().map_err(|error| {
+            let snapshot = self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("freeze post-attach snapshot", error)
-            })
+            })?;
+            Ok((snapshot, progress))
         }
     }
 
@@ -2237,12 +2270,43 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Handle<M::Target>: InlineEncoding,
     {
         async move {
-            super::exact_derived::acquire_authority(self, target).await?;
-            super::exact_derived::maintain_acquiring_with::<Self, M>(self, target, signing_key)
+            let (snapshot, _) = self
+                .maintain_limited_with::<M>(target, signing_key, Budget::Full)
                 .await?;
-            self.snapshot().map_err(|error| {
+            Ok(snapshot)
+        }
+    }
+
+    /// [`Self::maintain_with`] within a [`Budget`], one derived leaf a unit;
+    /// a leaf's source bytes are its foundation's payload. Leaves derived in
+    /// this call are carried into the target before it returns, so readers
+    /// see them and a caller can interleave latency-sensitive work (serving
+    /// live queries) with a long backfill. The [`Progress`] says whether the
+    /// budget left leaves for a later call.
+    fn maintain_limited_with<'a, M>(
+        &'a mut self,
+        target: Collection<M::Target>,
+        signing_key: &'a SigningKey,
+        budget: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        M: DeriveMapping,
+        Self: Store + AsyncBlobStoreAcquire + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
+            super::exact_derived::acquire_authority(self, target).await?;
+            let progress = super::exact_derived::maintain_acquiring_with::<Self, M>(
+                self,
+                target,
+                signing_key,
+                budget,
+            )
+            .await?;
+            let snapshot = self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("freeze post-maintenance snapshot", error)
-            })
+            })?;
+            Ok((snapshot, progress))
         }
     }
 

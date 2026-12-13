@@ -27,6 +27,7 @@ use std::time::Instant;
 use ed25519_dalek::SigningKey;
 
 use crate::blob::encodings::simplearchive::SimpleArchive;
+use crate::budget::{Budget, Progress};
 use crate::id::Id;
 use crate::inline::encodings::hash::Handle;
 use crate::inline::InlineEncoding;
@@ -87,6 +88,25 @@ pub trait Mappings: Send + Sync {
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send;
+
+    /// Maintain with a per-target attachment allowance. Derived registrations
+    /// retain their own scheduling; attached registrations honor this budget.
+    /// `Partial` requests another pass even when this one published nothing.
+    fn maintain_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        algorithm: Id,
+        signer: &'a SigningKey,
+        _limit: Budget,
+    ) -> impl Future<Output = Result<(S::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        let work = self.maintain(pile, snapshot, handle, algorithm, signer);
+        async move { work.await.map(|snapshot| (snapshot, Progress::Complete)) }
+    }
 
     /// When work these deferred (a bind that failed, a model that waits for
     /// the next pass) is due again, if any: a maintainer passes then even if
@@ -181,6 +201,33 @@ impl<A: Mappings, B: Mappings> Mappings for (A, B) {
         }
     }
 
+    fn maintain_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        algorithm: Id,
+        signer: &'a SigningKey,
+        limit: Budget,
+    ) -> impl Future<Output = Result<(S::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        let first = self.0.runs(algorithm);
+        let snapshot = snapshot.clone();
+        async move {
+            if first {
+                self.0
+                    .maintain_limited(pile, &snapshot, handle, algorithm, signer, limit)
+                    .await
+            } else {
+                self.1
+                    .maintain_limited(pile, &snapshot, handle, algorithm, signer, limit)
+                    .await
+            }
+        }
+    }
+
     fn due(&self) -> Option<Instant> {
         match (self.0.due(), self.1.due()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -266,6 +313,25 @@ where
         let attached = Collection::<M::Target>::open(snapshot, handle)
             .map_err(|error| resolution("open attached collection descriptor", error));
         Box::pin(async move { pile.maintain_attached_with::<M>(attached?, signer).await })
+    }
+    fn maintain_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        _algorithm: Id,
+        signer: &'a SigningKey,
+        limit: Budget,
+    ) -> impl Future<Output = Result<(S::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        let attached = Collection::<M::Target>::open(snapshot, handle)
+            .map_err(|error| resolution("open attached collection descriptor", error));
+        Box::pin(async move {
+            pile.maintain_attached_limited_with::<M>(attached?, signer, limit)
+                .await
+        })
     }
 }
 

@@ -144,7 +144,7 @@ pub struct Covered<S: SnapshotSource> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Memo {
     index: CoverageIndex,
-    settled: BTreeSet<CollectionHandle>,
+    settled: PATCH<32, IdentitySchema>,
     keyed_settled: PATCH<32, IdentitySchema>,
     /// Fingerprints of keyed records whose signatures this memo's lineage
     /// verified: keyed ATTACH records, and keyed COMMIT records whose key is
@@ -357,7 +357,7 @@ where
         }
         if !memo.settled.is_empty() {
             now.for_each_record_since(Some(fed), &mut |record| {
-                if memo.settled.contains(&record.collection()) {
+                if memo.settled.get(&record.collection().raw).is_some() {
                     memo.index.park_record(record);
                 }
             });
@@ -668,12 +668,13 @@ where
     S: SnapshotStep,
     S::Snapshot: HeldSource,
 {
-    /// One step of a climb: replay at most about `max_bytes` more of the
-    /// store ([`SnapshotStep`]; for a pile,
+    /// One step of a climb: replay more of the store within `budget`
+    /// ([`SnapshotStep`]; for a pile,
     /// [`PileFile::refresh_step`](crate::repo::pile::PileFile::refresh_step))
     /// and hand out a snapshot of exactly that prefix, as
-    /// [`SnapshotSource::snapshot`] would hand out the whole file. The flag
-    /// says whether this step reached the end of the file it observed.
+    /// [`SnapshotSource::snapshot`] would hand out the whole file.
+    /// [`Progress::Complete`](crate::budget::Progress::Complete) says this
+    /// step reached the end of the file it observed.
     ///
     /// Every step is an ordinary snapshot of one lineage: the coverage memo
     /// catches up by difference, as between any two snapshots. The held sets
@@ -686,10 +687,10 @@ where
     /// because of them, nor the closures the held sets compute.
     pub fn snapshot_step(
         &mut self,
-        max_bytes: u64,
-    ) -> Result<(CoveredSnapshot<S::Snapshot>, bool), S::SnapshotError> {
-        let (now, reached_end) = self.inner.snapshot_step(max_bytes)?;
-        Ok((self.observe(now, reached_end), reached_end))
+        budget: crate::budget::Budget,
+    ) -> Result<(CoveredSnapshot<S::Snapshot>, crate::budget::Progress), S::SnapshotError> {
+        let (now, progress) = self.inner.snapshot_step(budget)?;
+        Ok((self.observe(now, progress.is_complete()), progress))
     }
 }
 
@@ -926,14 +927,16 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     ) -> Result<(), T::RecordsError> {
         let unseen: BTreeSet<_> = collections
             .iter()
-            .filter(|collection| !memo.settled.contains(*collection))
+            .filter(|collection| memo.settled.get(&collection.raw).is_none())
             .map(|collection| CollectionRecordSelector::Collection(*collection))
             .collect();
         if !unseen.is_empty() {
             for record in self.inner.select_records(&unseen)? {
                 memo.index.park_record(&record);
             }
-            memo.settled.extend(collections.iter().copied());
+            for collection in collections {
+                memo.settled.insert(&Entry::new(&collection.raw));
+            }
         }
         let writers = StoreWriters::new(&self.inner);
         memo.index.settle_collections(&writers, collections);
@@ -962,16 +965,17 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// Decide every collection of this prefix into `memo`; whether a keyed
     /// acceptance the memo carried was lost (see [`Self::settle_keyed`]).
     fn settle_everything(&self, memo: &mut Memo) -> bool {
-        let mut all = BTreeSet::new();
+        let mut newly_settled: PATCH<32, IdentitySchema> = PATCH::new();
         if let Ok(records) = self.inner.records() {
             for record in records.flatten() {
-                if !memo.settled.contains(&record.collection()) {
+                let raw = record.collection().raw;
+                if memo.settled.get(&raw).is_none() {
                     memo.index.park_record(&record);
                 }
-                all.insert(record.collection());
+                newly_settled.insert(&Entry::new(&raw));
             }
         }
-        memo.settled.extend(all.iter().copied());
+        memo.settled.union(newly_settled);
         let writers = StoreWriters::new(&self.inner);
         memo.index.settle(&writers, std::iter::empty(), false);
         // As with the legacy diagnostic enumeration, ordinary scoped reads
@@ -1386,7 +1390,8 @@ mod tests {
             .lock()
             .unwrap()
             .settled
-            .contains(&collection.handle()));
+            .get(&collection.handle().raw)
+            .is_some());
         assert_eq!(residency.memo.lock().unwrap().index, warmed);
         let next = store.snapshot().unwrap();
         assert!(next
@@ -1394,7 +1399,8 @@ mod tests {
             .lock()
             .unwrap()
             .settled
-            .contains(&collection.handle()));
+            .get(&collection.handle().raw)
+            .is_some());
         assert_eq!(next.index(&lineage).unwrap(), warmed);
     }
 
@@ -1528,14 +1534,16 @@ mod tests {
             .lock()
             .unwrap()
             .settled
-            .contains(&collection.handle()));
+            .get(&collection.handle().raw)
+            .is_some());
         let next = store.snapshot().unwrap();
         assert!(next
             .memo
             .lock()
             .unwrap()
             .settled
-            .contains(&collection.handle()));
+            .get(&collection.handle().raw)
+            .is_some());
         assert_eq!(next.index(&lineage).unwrap(), warmed);
     }
 

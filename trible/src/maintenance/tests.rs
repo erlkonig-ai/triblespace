@@ -733,7 +733,7 @@ async fn native_name_selection_preserves_literal_whitespace() {
     assert_eq!(pass.failures, 0);
 }
 
-use triblespace_core::collection::{registered_targets, AttachedMapping, AttachMapping};
+use triblespace_core::collection::{registered_targets, AttachMapping, AttachedMapping};
 
 /// An attached mapping this crate does not define, onto a representation it
 /// knows: the supersedes id set under its own algorithm id. Minted with
@@ -774,9 +774,11 @@ impl AttachMapping for RenamedIdSet {
     ) -> Result<Self, triblespace_core::collection::CollectionOperationError> {
         match descriptor::mapping_algorithm(attached.facts()) {
             Ok(Some(algorithm)) if algorithm == RENAMED_ID_SET => Ok(Self),
-            other => Err(triblespace_core::collection::CollectionOperationError::Fatal(
-                format!("not the renamed id set: {other:?}"),
-            )),
+            other => Err(
+                triblespace_core::collection::CollectionOperationError::Fatal(format!(
+                    "not the renamed id set: {other:?}"
+                )),
+            ),
         }
     }
 
@@ -823,15 +825,27 @@ async fn a_registered_attached_mapping_runs_by_its_algorithm() {
         .unwrap()
         .is_empty());
 
-    let mut plain = Driver::new([Target::Handle(target.handle())], false, SuccinctBackend::Cpu)
+    let mut plain = Driver::new(
+        [Target::Handle(target.handle())],
+        false,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap();
+    let pass = plain
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
         .unwrap();
-    let pass = plain.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().unwrap();
     assert_eq!((pass.maintained, pass.failures), (0, 1));
     drop(plain);
 
-    let mut driver = Driver::new([Target::Handle(target.handle())], false, SuccinctBackend::Cpu)
-        .unwrap()
-        .with_registered(registration);
+    let mut driver = Driver::new(
+        [Target::Handle(target.handle())],
+        false,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap()
+    .with_registered(registration);
     let mut events = Vec::new();
     let pass = driver
         .tick(&mut pile, &signer, &mut |event| events.push(event))
@@ -852,11 +866,25 @@ async fn a_registered_attached_mapping_runs_by_its_algorithm() {
     drop((attached, snapshot));
 
     // A new commit: the next tick attaches it.
-    pile.commit(source, &signer, entity! { metadata::supersedes: &triblespace_core::id::genid() })
+    pile.commit(
+        source,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    let pass = driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
         .unwrap();
-    let pass = driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().unwrap();
     assert_eq!((pass.maintained, pass.failures), (1, 0));
-    assert!(pile.snapshot().unwrap().attached(target).unwrap().residual().is_empty());
+    assert!(pile
+        .snapshot()
+        .unwrap()
+        .attached(target)
+        .unwrap()
+        .residual()
+        .is_empty());
     drop(driver);
     pile.close().unwrap();
 }
@@ -901,9 +929,11 @@ impl triblespace_core::collection::DeriveMapping for CopyNodes {
     ) -> Result<Self, triblespace_core::collection::CollectionOperationError> {
         match descriptor::mapping_algorithm(target.facts()) {
             Ok(Some(algorithm)) if algorithm == COPY_NODES => Ok(Self),
-            other => Err(triblespace_core::collection::CollectionOperationError::Fatal(
-                format!("not the copy: {other:?}"),
-            )),
+            other => Err(
+                triblespace_core::collection::CollectionOperationError::Fatal(format!(
+                    "not the copy: {other:?}"
+                )),
+            ),
         }
     }
 
@@ -958,7 +988,8 @@ impl Mappings for Counted {
     where
         S: Store + AsyncBlobStoreAcquire + Send,
     {
-        self.inner.maintain(pile, snapshot, handle, algorithm, signer)
+        self.inner
+            .maintain(pile, snapshot, handle, algorithm, signer)
     }
 
     fn due(&self) -> Option<Instant> {
@@ -984,8 +1015,12 @@ async fn attached_and_derived_registrations_run_in_one_driver() {
     let source = pile.collection("both", policy.clone()).unwrap();
     let attached = pile.attach(source, RenamedIdSet).unwrap();
     let copy = pile.derive_with(source, CopyNodes, policy).unwrap();
-    pile.commit(source, &signer, entity! { metadata::supersedes: &triblespace_core::id::genid() })
-        .unwrap();
+    pile.commit(
+        source,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
     let targets = || {
         [
             Target::Handle(attached.handle()),
@@ -996,13 +1031,25 @@ async fn attached_and_derived_registrations_run_in_one_driver() {
     let mut plain = Driver::new(targets(), false, SuccinctBackend::Cpu)
         .unwrap()
         .with_registered(AttachedMapping::<RenamedIdSet>::new(RENAMED_ID_SET));
-    let pass = plain.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().unwrap();
-    assert_eq!((pass.maintained, pass.failures), (1, 1), "the copy is not registered");
+    let pass = plain
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (pass.maintained, pass.failures),
+        (1, 1),
+        "the copy is not registered"
+    );
     drop(plain);
     // New input for both: a registered hop runs when its registration says
     // it has work, and the plain Driver already attached the first commit.
-    pile.commit(source, &signer, entity! { metadata::supersedes: &triblespace_core::id::genid() })
-        .unwrap();
+    pile.commit(
+        source,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
 
     let mut driver = Driver::new(targets(), false, SuccinctBackend::Cpu)
         .unwrap()
@@ -1012,7 +1059,11 @@ async fn attached_and_derived_registrations_run_in_one_driver() {
             passes: Default::default(),
             due: Default::default(),
         });
-    let pass = driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().unwrap();
+    let pass = driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((pass.maintained, pass.failures), (2, 0));
     let snapshot = pile.snapshot().unwrap();
     assert!(snapshot.attached(attached).unwrap().residual().is_empty());
@@ -1033,12 +1084,23 @@ async fn attached_and_derived_registrations_run_in_one_driver() {
     for _ in 0..3 {
         driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap();
     }
-    assert!(driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().is_none());
+    assert!(driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .is_none());
     let passes = driver.registered().1.passes.load(Ordering::SeqCst);
     // Deferred work due now: the next tick passes although nothing changed.
     *driver.registered().1.due.lock().unwrap() = Some(Instant::now());
-    assert!(driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().is_some());
-    assert_eq!(driver.registered().1.passes.load(Ordering::SeqCst), passes + 1);
+    assert!(driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        driver.registered().1.passes.load(Ordering::SeqCst),
+        passes + 1
+    );
     drop(driver);
     pile.close().unwrap();
 }
@@ -1091,7 +1153,8 @@ impl Mappings for Deferring {
             });
         }
         *self.due.lock().unwrap() = None;
-        self.inner.maintain(pile, snapshot, handle, algorithm, signer)
+        self.inner
+            .maintain(pile, snapshot, handle, algorithm, signer)
     }
 
     fn due(&self) -> Option<Instant> {
@@ -1115,8 +1178,12 @@ async fn a_due_registration_is_maintained_on_an_unchanged_store() {
     let policy = direct_policy(signer.verifying_key());
     let source = pile.collection("deferred", policy.clone()).unwrap();
     let copy = pile.derive_with(source, CopyNodes, policy).unwrap();
-    pile.commit(source, &signer, entity! { metadata::supersedes: &triblespace_core::id::genid() })
-        .unwrap();
+    pile.commit(
+        source,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
     let mut driver = Driver::new([Target::Handle(copy.handle())], false, SuccinctBackend::Cpu)
         .unwrap()
         .with_registered(Deferring {
@@ -1130,14 +1197,325 @@ async fn a_due_registration_is_maintained_on_an_unchanged_store() {
             .unwrap()
     };
     // The first pass defers: nothing derived, the work due now.
-    driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().unwrap();
+    driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 1);
     assert_eq!(pending(&mut pile), 1);
     // Nothing has changed in the store; the due pass maintains it anyway.
-    let pass = driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap().unwrap();
+    let pass = driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 2);
     assert_eq!((pass.maintained, pass.failures), (1, 0));
     assert_eq!(pending(&mut pile), 0);
     drop(driver);
     pile.close().unwrap();
+}
+
+/// A registration can spend a bounded turn without publishing. Its explicit
+/// Partial result, not a store delta or timer, requests the next turn.
+#[tokio::test]
+async fn registered_partial_without_publication_retries_then_complete_idles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use triblespace_core::collection::{CollectionRealizationError, DerivedMapping, Maintenance};
+
+    struct BoundedRegistration {
+        inner: DerivedMapping<CopyNodes>,
+        attempts: AtomicUsize,
+    }
+
+    impl Mappings for BoundedRegistration {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.inner.runs(algorithm)
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            _snapshot: &R,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+        ) -> Result<usize, CollectionRealizationError> {
+            // After the first attempt only Progress::Partial requests work.
+            Ok(usize::from(self.attempts.load(Ordering::SeqCst) == 0))
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            _pile: &'a mut S,
+            _snapshot: &S::Snapshot,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+            _signer: &'a SigningKey,
+        ) -> Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            panic!("bounded registration must retain its limited dispatch")
+        }
+
+        fn maintain_limited<'a, S>(
+            &'a self,
+            _pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+            _signer: &'a SigningKey,
+            budget: Budget,
+        ) -> impl std::future::Future<
+            Output = Result<(S::Snapshot, Progress), CollectionRealizationError>,
+        > + Send
+               + 'a
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            assert_eq!(budget, Budget::SourceBytes(17));
+            let progress = if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Progress::Partial
+            } else {
+                Progress::Complete
+            };
+            let snapshot = snapshot.clone();
+            async move { Ok((snapshot, progress)) }
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("partial-without-publication.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[91; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+    let source = pile
+        .collection("partial without publication", policy.clone())
+        .unwrap();
+    let copy = pile.derive_with(source, CopyNodes, policy).unwrap();
+    let mut driver = Driver::new([Target::Handle(copy.handle())], false, SuccinctBackend::Cpu)
+        .unwrap()
+        .with_registered(BoundedRegistration {
+            inner: DerivedMapping::new(COPY_NODES),
+            attempts: AtomicUsize::new(0),
+        })
+        // Nest the registration on the left of another tuple, exercising
+        // forwarding rather than only direct Mappings dispatch.
+        .with_registered(())
+        .with_attachment_limit(Budget::SourceBytes(17));
+    let before = std::fs::read(&path).unwrap();
+    for attempts in 1..=2 {
+        let pass = driver
+            .tick(&mut pile, &signer, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((pass.maintained, pass.published, pass.failures), (1, 0, 0));
+        assert_eq!(
+            driver.registered().0 .1.attempts.load(Ordering::SeqCst),
+            attempts
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a bounded turn published bytes"
+        );
+    }
+    assert!(driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(driver.registered().0 .1.attempts.load(Ordering::SeqCst), 2);
+    drop(driver);
+    pile.close().unwrap();
+}
+
+/// The source is already one merge, but its tiny rows name much larger texts.
+/// Limiting only the SimpleArchive bytes would still build the whole index.
+async fn bounded_bm25_backfill<M: Mappings>(
+    tokenizer: triblespace_search::text_bm25::Bm25Tokenizer,
+    registration: M,
+    budget: u64,
+) {
+    use triblespace_core::collection::{CollectionMerge, CollectionSnapshotExt};
+    use triblespace_core::macros::entity;
+    use triblespace_search::text_bm25::TextAttributeToBm25;
+
+    const FOUNDATIONS: usize = 8;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bounded-bm25.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[92; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+    let source = pile
+        .collection("cold text backlog", policy.clone())
+        .unwrap();
+    let target = pile
+        .attach(
+            source,
+            TextAttributeToBm25 {
+                attribute: metadata::description.id(),
+                tokenizer,
+            },
+        )
+        .unwrap();
+    let mut nodes = Vec::new();
+    let mut union = TribleSet::new();
+    let mut text_bytes = 0;
+    for index in 0..FOUNDATIONS {
+        let text = format!("document{index} {}", "haystack ".repeat(1024));
+        text_bytes += text.len() as u64;
+        let fragment = entity! { metadata::description: text.as_str() };
+        union += fragment.facts().clone();
+        nodes.push(pile.commit(source, &signer, fragment).unwrap().data());
+    }
+    let merged: Blob<SimpleArchive> = union.to_blob();
+    if budget > 0 {
+        assert!(
+            (merged.bytes.len() as u64) < budget,
+            "this case must exercise referenced text, not source-row size"
+        );
+    }
+    assert!(text_bytes > budget);
+    let top = Handle::<SimpleArchive>::to_hash(pile.put::<SimpleArchive, _>(merged).unwrap());
+    pile.insert(CollectionRecord::Merge(
+        CollectionMerge::sign(&signer, source.handle(), nodes, top).unwrap(),
+    ))
+    .unwrap();
+    let before = pile.snapshot().unwrap();
+    assert_eq!(
+        before.attached(target).unwrap().residual().len(),
+        FOUNDATIONS
+    );
+    assert_eq!(cover_census(&before, source.handle()).unwrap().1, 1);
+    drop(before);
+
+    // A second target must become readable in the first tick, while the
+    // cold text collection still has unfinished attachment work.
+    let urgent_source = pile.collection("small urgent source", policy).unwrap();
+    let urgent = pile
+        .attach(
+            urgent_source,
+            genid_attribute_values(metadata::supersedes.id()),
+        )
+        .unwrap();
+    pile.commit(
+        urgent_source,
+        &signer,
+        entity! {
+            metadata::supersedes: &triblespace_core::id::genid()
+        },
+    )
+    .unwrap();
+    let mut driver = Driver::new(
+        [
+            Target::Handle(target.handle()),
+            Target::Handle(urgent.handle()),
+        ],
+        false,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap()
+    .with_registered(registration)
+    .with_attachment_limit(Budget::SourceBytes(budget));
+    let first = driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.failures, 0);
+    let first_snapshot = pile.snapshot().unwrap();
+    let remaining = first_snapshot.attached(target).unwrap().residual().len();
+    assert!(
+        remaining > 0 && remaining < FOUNDATIONS,
+        "one bounded tick must publish partial coverage, leaving backlog; remaining={remaining}"
+    );
+    assert!(
+        first_snapshot
+            .attached(urgent)
+            .unwrap()
+            .residual()
+            .is_empty(),
+        "the second target must not wait for the cold index to finish"
+    );
+    drop(first_snapshot);
+
+    // No new writes arrive. The driver itself must keep retrying the
+    // residual rather than mistaking a frozen source frontier for idle.
+    let mut previous = remaining;
+    for _ in 0..FOUNDATIONS {
+        if previous == 0 {
+            break;
+        }
+        let pass = driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap();
+        assert!(
+            pass.is_some(),
+            "unfinished attachment work must schedule another tick"
+        );
+        assert_eq!(pass.unwrap().failures, 0);
+        let snapshot = pile.snapshot().unwrap();
+        let remaining = snapshot.attached(target).unwrap().residual().len();
+        assert!(
+            remaining < previous,
+            "each bounded tick must make progress: {previous} -> {remaining}"
+        );
+        previous = remaining;
+    }
+    assert_eq!(
+        previous, 0,
+        "all source foundations eventually become readable"
+    );
+    let snapshot = pile.snapshot().unwrap();
+    assert_eq!(
+        snapshot.attached(target).unwrap().support().len(),
+        FOUNDATIONS
+    );
+    assert!(!snapshot.records().unwrap().any(|record| matches!(
+        record.unwrap(),
+        CollectionRecord::Attach(record) if record.attached() == target.handle() && record.node() == top
+    )), "the over-budget top merge must never be mapped, even after its children complete");
+    drop(snapshot);
+    // One post-publication catch-up is allowed; then the unchanged store
+    // must stop causing passes.
+    driver.tick(&mut pile, &signer, &mut |_| {}).await.unwrap();
+    assert!(driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .is_none());
+    drop(driver);
+    pile.close().unwrap();
+}
+
+#[tokio::test]
+async fn bounded_word_backfill_descends_referenced_text_and_keeps_other_targets_current() {
+    bounded_bm25_backfill(
+        triblespace_search::text_bm25::Bm25Tokenizer::Word,
+        (),
+        16 * 1024,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bounded_trigram_registration_descends_referenced_text_and_keeps_retrying() {
+    use triblespace_search::text_bm25::{
+        Bm25Tokenizer, TextAttributeToBm25, TEXT_ATTRIBUTE_TO_BM25,
+    };
+    bounded_bm25_backfill(
+        Bm25Tokenizer::Trigram,
+        AttachedMapping::<TextAttributeToBm25>::new(TEXT_ATTRIBUTE_TO_BM25),
+        16 * 1024,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bounded_word_backfill_descends_source_bytes_and_allows_oversized_foundations() {
+    // Zero is deliberately below every leaf's source and text size.
+    // Only the first indivisible foundation can progress in each tick.
+    bounded_bm25_backfill(triblespace_search::text_bm25::Bm25Tokenizer::Word, (), 0).await;
 }

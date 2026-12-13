@@ -159,7 +159,9 @@ impl Session {
                     output,
                     "reading {}; selected {}",
                     display_reading(&reading),
-                    display_ids(self.environment.selected().iter().copied())
+                    display_ids(self.environment.selected().iter().map(|raw| {
+                        Id::new(*raw).expect("selected revisions came from non-nil IDs")
+                    }))
                 )?;
                 writeln!(output, "demo projection: metadata::description")?;
                 for (item, description) in find!((item: Id, description: Inline<Handle<UTF8String>>),

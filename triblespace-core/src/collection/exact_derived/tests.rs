@@ -2635,6 +2635,97 @@ fn optional_target_dependency_keeps_the_finer_cover() {
     )));
 }
 
+/// A budget on derived upkeep: the first leaf of a call always runs, the
+/// budget stops the rest, and the call says whether leaves are left.
+fn derives_one_leaf_per_call_and_converges(budget: crate::budget::Budget) {
+    use crate::budget::Progress;
+    let (mut store, root, first, _second) = collections();
+    let expected: BTreeSet<_> = (1u8..=5)
+        .map(|member| {
+            let payload = archive(member, member);
+            publish_root(&mut store, root, &payload, 31);
+            first_image(&payload)
+        })
+        .collect();
+    let signer = equation_signer();
+
+    for step in 1..=5 {
+        reset_mapping_calls();
+        let (snapshot, progress) = block_on(
+            store.maintain_limited_with::<CanonicalDerivation<FirstEncoding>>(
+                first, &signer, budget,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            FIRST_MAP_CALLS.get(),
+            1,
+            "step {step} must derive exactly one leaf before yielding"
+        );
+        assert_eq!(
+            snapshot.collection(first).unwrap().cover().len(),
+            step,
+            "step {step} derived leaf must be immediately readable"
+        );
+        let left = if step < 5 {
+            Progress::Partial
+        } else {
+            Progress::Complete
+        };
+        assert_eq!(progress, left, "step {step}");
+    }
+
+    // One more call with no backlog derives nothing and has nothing left.
+    reset_mapping_calls();
+    let (final_snap, progress) = block_on(
+        store.maintain_limited_with::<CanonicalDerivation<FirstEncoding>>(first, &signer, budget),
+    )
+    .unwrap();
+    assert_eq!(FIRST_MAP_CALLS.get(), 0);
+    assert_eq!(progress, Progress::Complete);
+    assert_eq!(
+        final_snap
+            .collection(first)
+            .unwrap()
+            .cover()
+            .data_members()
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn a_time_budget_derives_one_leaf_per_call_and_converges() {
+    derives_one_leaf_per_call_and_converges(crate::budget::Budget::Time(std::time::Duration::ZERO));
+}
+
+#[test]
+fn a_byte_budget_derives_one_leaf_per_call_and_converges() {
+    derives_one_leaf_per_call_and_converges(crate::budget::Budget::SourceBytes(0));
+}
+
+/// A byte budget takes every leaf whose payload fits, and a full budget
+/// all of them; neither leaves anything.
+#[test]
+fn a_byte_budget_that_fits_derives_everything() {
+    let (mut store, root, first, _second) = collections();
+    for member in 1u8..=5 {
+        publish_root(&mut store, root, &archive(member, member), 31);
+    }
+    reset_mapping_calls();
+    let (snapshot, progress) = block_on(
+        store.maintain_limited_with::<CanonicalDerivation<FirstEncoding>>(
+            first,
+            &equation_signer(),
+            crate::budget::Budget::SourceBytes(u64::MAX),
+        ),
+    )
+    .unwrap();
+    assert_eq!(FIRST_MAP_CALLS.get(), 5);
+    assert_eq!(snapshot.collection(first).unwrap().cover().len(), 5);
+    assert_eq!(progress, crate::budget::Progress::Complete);
+}
+
 #[test]
 fn target_maintenance_publishes_only_horizontal_target_merges() {
     let (mut store, root, first, second) = collections();
@@ -6882,9 +6973,7 @@ mod attach_dependencies {
             &Unfetched::default(),
             &mut wanted,
             &mut frontier,
-            &mut crate::collection::maintenance::AttachmentBudget::new(
-                crate::collection::AttachmentLimit::Full,
-            ),
+            &mut crate::budget::Meter::new(crate::budget::Budget::Full),
         )
         .unwrap();
         drop(frontier);
@@ -6910,13 +6999,14 @@ mod attach_dependencies {
     fn dependencies_arriving_turn_the_residual_into_attachments() {
         let (store, _, attached, payloads) = rooted(3);
         let mut holders = Holders::new(store);
-        block_on(attach_acquiring_with::<_, Witnessed>(
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
             &mut holders,
             attached,
             &host(),
-            crate::collection::AttachmentLimit::Full,
+            crate::budget::Budget::Full,
         ))
         .unwrap();
+        assert!(progress.is_complete());
         assert_eq!(holders.asked.len(), 3, "each absence asked once");
         assert_eq!(holders.maps, 0);
         assert_eq!(
@@ -6930,13 +7020,14 @@ mod attach_dependencies {
         }
         holders.asked.clear();
         holders.maps_when_asked.clear();
-        block_on(attach_acquiring_with::<_, Witnessed>(
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
             &mut holders,
             attached,
             &host(),
-            crate::collection::AttachmentLimit::Full,
+            crate::budget::Budget::Full,
         ))
         .unwrap();
+        assert!(progress.is_complete());
         let mut asked = holders.asked.clone();
         asked.sort();
         let mut expected: Vec<_> = payloads.iter().map(|p| data(&witness(p))).collect();
@@ -6958,13 +7049,14 @@ mod attach_dependencies {
         for payload in &payloads {
             holders.offer(&witness(payload));
         }
-        block_on(attach_acquiring_with::<_, Witnessed>(
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
             &mut holders,
             attached,
             &host(),
-            crate::collection::AttachmentLimit::SourceBytes(0),
+            crate::budget::Budget::SourceBytes(0),
         ))
         .unwrap();
+        assert_eq!(progress, crate::budget::Progress::Partial);
         assert_eq!(
             holders.asked.len(),
             2,
@@ -6975,13 +7067,14 @@ mod attach_dependencies {
             "retry does not reset the first-success allowance"
         );
         assert_eq!(residual(&mut holders.inner, attached).len(), 1);
-        block_on(attach_acquiring_with::<_, Witnessed>(
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
             &mut holders,
             attached,
             &host(),
-            crate::collection::AttachmentLimit::SourceBytes(0),
+            crate::budget::Budget::SourceBytes(0),
         ))
         .unwrap();
+        assert_eq!(progress, crate::budget::Progress::Complete);
         assert_eq!(holders.maps, 2);
         assert!(residual(&mut holders.inner, attached).is_empty());
     }
@@ -6996,13 +7089,14 @@ mod attach_dependencies {
         let mut holders = Holders::new(store);
         for _ in 0..2 {
             holders.asked.clear();
-            block_on(attach_acquiring_with::<_, Witnessed>(
+            let progress = block_on(attach_acquiring_with::<_, Witnessed>(
                 &mut holders,
                 attached,
                 &host(),
-                crate::collection::AttachmentLimit::Full,
+                crate::budget::Budget::Full,
             ))
             .unwrap();
+            assert!(progress.is_complete());
             assert_eq!(holders.asked.len(), OPTIONAL_FETCH_FAILURES);
             assert_eq!(
                 holders.asked.iter().collect::<BTreeSet<_>>().len(),
@@ -7042,13 +7136,14 @@ mod attach_dependencies {
         assert_eq!(merged.len(), 1, "one merged node over every commit");
 
         let mut holders = Holders::new(store);
-        block_on(attach_acquiring_with::<_, Witnessed>(
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
             &mut holders,
             attached,
             &host(),
-            crate::collection::AttachmentLimit::Full,
+            crate::budget::Budget::Full,
         ))
         .unwrap();
+        assert!(progress.is_complete());
         assert_eq!(holders.asked, vec![data(&witness(&merged_payload))]);
         assert_eq!(holders.maps, MERGE_FAN_IN, "every commit attached instead");
         {
@@ -7059,13 +7154,14 @@ mod attach_dependencies {
         }
 
         holders.offer(&witness(&merged_payload));
-        block_on(attach_acquiring_with::<_, Witnessed>(
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
             &mut holders,
             attached,
             &host(),
-            crate::collection::AttachmentLimit::Full,
+            crate::budget::Budget::Full,
         ))
         .unwrap();
+        assert!(progress.is_complete());
         assert_eq!(holders.maps, MERGE_FAN_IN + 1, "the merged node attached");
         assert_eq!(maps(&mut holders.inner, attached), MERGE_FAN_IN + 1);
         let snapshot = holders.inner.snapshot().unwrap();

@@ -650,6 +650,12 @@ impl TribleSet {
         self.eav.has_prefix(trible.as_raw())
     }
 
+    /// Returns `true` when at least one trible in the set has the given attribute.
+    pub fn contains_attribute(&self, attribute: Id) -> bool {
+        let raw: RawId = attribute.into();
+        self.aev.has_prefix(&raw)
+    }
+
     /// Creates a constraint over the intersection of the set's V-axis domain
     /// and the inclusive byte range `[min, max]`, using the VEA index with
     /// `infixes_range`.
@@ -1108,5 +1114,24 @@ mod tests {
         for trible in &non_existent_trible {
             assert!(!kb.contains(trible));
         }
+    }
+
+    #[test]
+    fn test_contains_attribute() {
+        let mut kb = TribleSet::new();
+        assert!(!kb.contains_attribute(literature::firstname.id()));
+        assert!(!kb.contains_attribute(literature::title.id()));
+
+        let author = ufoid();
+        let author_tribles = entity! { &author @
+            literature::firstname: FirstName(EN).fake::<String>(),
+        };
+        kb += author_tribles.clone();
+        assert!(kb.contains_attribute(literature::firstname.id()));
+        assert!(!kb.contains_attribute(literature::lastname.id()));
+        assert!(!kb.contains_attribute(literature::title.id()));
+
+        let empty_diff = kb.difference(&author_tribles);
+        assert!(!empty_diff.contains_attribute(literature::firstname.id()));
     }
 }

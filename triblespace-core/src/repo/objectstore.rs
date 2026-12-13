@@ -37,6 +37,7 @@ use crate::inline::encodings::hash::{Blake3, Handle, Hash};
 use crate::inline::Inline;
 use crate::inline::InlineEncoding;
 use crate::inline::RawInline;
+use crate::patch::{Entry, IdentitySchema, PATCH};
 
 const BLOB_INFIX: &str = "blobs";
 const COLLECTION_RECORD_INFIX: &str = "collection-records";
@@ -105,7 +106,7 @@ impl fmt::Debug for ObjectStoreSnapshot {
 pub struct ObjectStoreSnapshot {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
-    blobs: Arc<BTreeMap<RawInline, ObservedBlob>>,
+    blobs: PATCH<32, IdentitySchema, ObservedBlob>,
     collection_records: Arc<Vec<CollectionRecord>>,
 }
 
@@ -118,7 +119,12 @@ struct ObservedBlob {
 impl StoreSnapshot for ObjectStoreSnapshot {
     fn changes_since(&self, previous: &Self) -> StoreChanges {
         let mut changes = StoreChanges::NONE;
-        if self.blobs != previous.blobs {
+        if self.blobs != previous.blobs
+            || self
+                .blobs
+                .iter_entries_ordered()
+                .ne(previous.blobs.iter_entries_ordered())
+        {
             changes = changes.union(StoreChanges::BLOBS);
         }
         if self.collection_records != previous.collection_records {
@@ -218,25 +224,25 @@ impl AsyncSnapshotSource for ObjectStoreRemote {
             let collection_records = collection_records.into_values().collect();
 
             let blob_prefix = self.prefix.child(BLOB_INFIX);
-            let mut blobs = BTreeMap::new();
+            let mut blobs = PATCH::<32, IdentitySchema, ObservedBlob>::new();
             let mut listed_blobs = self.store.list(Some(&blob_prefix));
             while let Some(item) = listed_blobs.next().await {
                 let meta = item.map_err(ListBlobsErr::List)?;
                 let raw = blob_handle_from_path(&blob_prefix, &meta.location)?;
                 let timestamp = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
-                blobs.insert(
-                    raw,
+                blobs.replace(&Entry::with_value(
+                    &raw,
                     ObservedBlob {
                         length: meta.size,
                         timestamp,
                     },
-                );
+                ));
             }
 
             Ok(ObjectStoreSnapshot {
                 store: self.store.clone(),
                 prefix: self.prefix.clone(),
-                blobs: Arc::new(blobs),
+                blobs,
                 collection_records: Arc::new(collection_records),
             })
         }
@@ -385,7 +391,7 @@ impl AsyncBlobStoreList for ObjectStoreSnapshot {
     fn blobs(&self) -> impl Future<Output = Vec<Result<BlobInfo, Self::Err>>> + Send {
         let blobs = self
             .blobs
-            .iter()
+            .iter_entries_ordered()
             .map(|(raw, observed)| {
                 Ok(BlobInfo {
                     handle: Inline::new(*raw),
@@ -1157,5 +1163,43 @@ mod tests {
         let odd = aligned_blob_bytes(bytes::Bytes::from_static(b"odd"));
         assert_eq!(&odd[..], b"odd");
         assert!(aligned_blob_bytes(bytes::Bytes::new()).is_empty());
+    }
+
+    #[test]
+    fn snapshot_changes_since_detects_observed_blob_metadata_change_for_same_handle() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let handle = [42u8; 32];
+        let mut blobs_a = PATCH::<32, IdentitySchema, ObservedBlob>::new();
+        blobs_a.replace(&Entry::with_value(
+            &handle,
+            ObservedBlob {
+                length: 16,
+                timestamp: 1000,
+            },
+        ));
+        let mut blobs_b = PATCH::<32, IdentitySchema, ObservedBlob>::new();
+        blobs_b.replace(&Entry::with_value(
+            &handle,
+            ObservedBlob {
+                length: 16,
+                timestamp: 2000,
+            },
+        ));
+        assert_eq!(blobs_a, blobs_b);
+
+        let snap_a = ObjectStoreSnapshot {
+            store: store.clone(),
+            prefix: Path::from("test"),
+            blobs: blobs_a,
+            collection_records: Arc::new(Vec::new()),
+        };
+        let snap_b = ObjectStoreSnapshot {
+            store,
+            prefix: Path::from("test"),
+            blobs: blobs_b,
+            collection_records: Arc::new(Vec::new()),
+        };
+        assert!(snap_a.changes_since(&snap_a).is_empty());
+        assert_eq!(snap_b.changes_since(&snap_a), StoreChanges::BLOBS);
     }
 }

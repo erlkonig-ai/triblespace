@@ -23,6 +23,7 @@ use triblespace_core::collection::{
     CollectionStore, CollectionStoreExt, CoverageRead,
 };
 use triblespace_core::inline::Inline;
+use triblespace_core::patch::{IdentitySchema, PATCH};
 use triblespace_core::repo::memoryrepo::MemoryRepo;
 use triblespace_core::repo::pile::PileFile;
 use triblespace_core::repo::{
@@ -100,6 +101,11 @@ fn descriptor_of(origin: &mut MemoryRepo, collection: CollectionHandle) -> Bytes
         .unwrap()
 }
 
+/// A hydration set (roots or missing) read back as a set of hashes.
+fn hashes(set: &PATCH<32, IdentitySchema>) -> BTreeSet<RawHash> {
+    set.iter().copied().collect()
+}
+
 fn handle_of(bytes: &Bytes) -> RawHash {
     Blob::<UnknownBlob>::new(bytes.clone()).get_handle().raw
 }
@@ -109,12 +115,13 @@ async fn fresh_missing(
     snapshot: &PileSnapshot,
     selection: &[CollectionHandle],
 ) -> BTreeSet<RawHash> {
-    Hydration::new()
-        .advance(snapshot, selection)
-        .await
-        .unwrap()
-        .missing()
-        .clone()
+    hashes(
+        Hydration::new()
+            .advance(snapshot, selection)
+            .await
+            .unwrap()
+            .missing(),
+    )
 }
 
 /// A pile holding B's descriptor and a COMMIT of B, and nothing B's
@@ -166,15 +173,15 @@ async fn a_collection_joining_over_a_reopened_pile_names_its_awaited_lineage() {
     );
     let grown = answered_a.advance(&second, &[a, b]).await.unwrap();
     assert_eq!(
-        grown.missing(),
-        &fresh,
+        hashes(grown.missing()),
+        fresh,
         "the grown memo asks for what a fresh advance asks for"
     );
     let third = observe(&path);
     let quiet = grown.advance(&third, &[a, b]).await.unwrap();
     assert_eq!(
-        quiet.missing(),
-        &fresh_missing(&third, &[a, b]).await,
+        hashes(quiet.missing()),
+        fresh_missing(&third, &[a, b]).await,
         "and still after a quiet advance over the pile reopened again"
     );
     eprintln!("grow, reopened: {:?}", quiet.counts());
@@ -186,11 +193,11 @@ async fn a_collection_joining_over_a_reopened_pile_names_its_awaited_lineage() {
     let second = store.snapshot().unwrap();
     let grown = answered_a.advance(&second, &[a, b]).await.unwrap();
     assert_eq!(
-        grown.missing(),
-        &fresh_missing(&second, &[a, b]).await,
+        hashes(grown.missing()),
+        fresh_missing(&second, &[a, b]).await,
         "grown over one open store, as a fresh advance"
     );
-    assert!(awaited.is_subset(grown.missing()));
+    assert!(awaited.is_subset(&hashes(grown.missing())));
     store.close().unwrap();
     eprintln!("grow, one open store: {:?}", grown.counts());
 }
@@ -266,11 +273,11 @@ async fn admission_evidence_leaving_a_reopened_pile_withdraws_the_payloads_it_ad
         let held = observe(&held_path);
         let before = Hydration::new().advance(&held, &selection).await.unwrap();
         assert!(
-            before.missing().contains(&absent_data),
+            hashes(before.missing()).contains(&absent_data),
             "the believed COMMIT's absent data is requested ({name})"
         );
         assert!(
-            !before.missing().contains(&metadata),
+            !hashes(before.missing()).contains(&metadata),
             "its landed metadata is not ({name})"
         );
 
@@ -282,8 +289,8 @@ async fn admission_evidence_leaving_a_reopened_pile_withdraws_the_payloads_it_ad
         );
         let gone = before.advance(&lost, &selection).await.unwrap();
         assert_eq!(
-            gone.missing(),
-            &fresh_lost,
+            hashes(gone.missing()),
+            fresh_lost,
             "the advance to the pile without the {name} asks for what a fresh one does"
         );
 
@@ -292,8 +299,8 @@ async fn admission_evidence_leaving_a_reopened_pile_withdraws_the_payloads_it_ad
         let fresh_held = fresh_missing(&held_again, &selection).await;
         assert!(fresh_held.contains(&absent_data));
         assert_eq!(
-            back.missing(),
-            &fresh_held,
+            hashes(back.missing()),
+            fresh_held,
             "and back once the {name} returns, the held pile reopened"
         );
         eprintln!("evidence ({name}): {:?}", back.counts());
