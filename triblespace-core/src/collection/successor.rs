@@ -89,6 +89,38 @@ pub fn quorum_binding(
     Ok(binding)
 }
 
+/// The keyed form of [`private_policy`](crate::collection::private_policy)
+/// for the role `name`: a named root descriptor whose READ and WRITE are each
+/// one ML-DSA-44 quorum binding with `key` as the only root at threshold 1.
+///
+/// Register this whole fragment: it carries the key blob and both capability
+/// definitions, which admission reads. Refused unless `key` is a valid
+/// ML-DSA-44 key, because no other scheme may be a successor root. The keyed
+/// configuration ([`crate::collection::selection::keyed_config_descriptor`]) is
+/// this descriptor under the configuration's name.
+pub fn keyed_private_descriptor(
+    name: &str,
+    key: &Blob<SigningPublicKey>,
+) -> Result<Fragment, BindingError> {
+    let read = quorum_binding(super::policy::read_definition(), [key.clone()], 1)?;
+    let write = quorum_binding(super::policy::write_definition(), [key.clone()], 1)?;
+    Ok(descriptor::named_with_policies::<SimpleArchive>(
+        name,
+        read + write,
+    ))
+}
+
+/// The handle of [`keyed_private_descriptor`] for `name` and `key`: a pure
+/// function of the two, so a process holding the key derives it without
+/// registering anything.
+pub fn keyed_private_handle(
+    name: &str,
+    key: &Blob<SigningPublicKey>,
+) -> Result<CollectionHandle, BindingError> {
+    let descriptor = keyed_private_descriptor(name, key)?;
+    Ok(IntoBlob::<SimpleArchive>::to_blob(descriptor.facts().clone()).get_handle())
+}
+
 /// Locally unreadable inputs that could change the decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AdmissionDependency {
@@ -143,12 +175,16 @@ pub(crate) fn write_signature<R: BlobStoreGet>(
 ) -> Result<(), Decision> {
     match commit.verified_scheme(blobs) {
         Ok(scheme) if scheme == SCHEME_ML_DSA_44.raw() => Ok(()),
-        Err(KeyedCommitVerificationError::KeyUnavailable) => Err(Decision::Undefined(vec![
-            AdmissionDependency::Key(commit.public_key()),
-        ])),
-        Err(KeyedCommitVerificationError::SignatureUnavailable) => Err(Decision::Undefined(vec![
-            AdmissionDependency::Signature(commit.signature()),
-        ])),
+        Err(KeyedCommitVerificationError::KeyUnavailable) => {
+            Err(Decision::Undefined(vec![AdmissionDependency::Key(
+                commit.public_key(),
+            )]))
+        }
+        Err(KeyedCommitVerificationError::SignatureUnavailable) => {
+            Err(Decision::Undefined(vec![AdmissionDependency::Signature(
+                commit.signature(),
+            )]))
+        }
         _ => Err(Decision::Unmet),
     }
 }

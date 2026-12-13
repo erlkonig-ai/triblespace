@@ -3,6 +3,7 @@ use super::*;
 use crate::capability::keyed::Principal;
 use crate::capability::policy::{admission_invoke_threshold, capability_handle, resource_policy};
 use crate::capability::{CapabilityHandle, QuorumOutcome};
+use crate::collection::descriptor;
 use crate::collection::selection::{sync_selection, Selection};
 use crate::collection::successor::{
     admission_key_root, decide_authenticated_peer, ml_dsa_44_quorum_roots, KIND_ML_DSA_44_QUORUM,

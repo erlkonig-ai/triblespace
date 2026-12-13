@@ -35,12 +35,11 @@ use std::net::SocketAddr;
 use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::blob::{Blob, IntoBlob};
 use crate::capability::keyed::Principal;
-use crate::collection::policy::{read_definition, write_definition};
 use crate::collection::simplearchive_union::FactViewError;
-use crate::collection::successor::{quorum_binding, BindingError};
+use crate::collection::successor::{keyed_private_descriptor, BindingError};
 use crate::collection::{
-    descriptor, Collection, CollectionHandle, CollectionReadError, CollectionSnapshotExt,
-    KeyedCommitStoreExt, KeyedCommitWriteError,
+    Collection, CollectionHandle, CollectionReadError, CollectionSnapshotExt, KeyedCommitStoreExt,
+    KeyedCommitWriteError,
 };
 use crate::id::{genid, Id};
 use crate::inline::encodings::hash::Handle;
@@ -75,12 +74,7 @@ attributes! {
 /// definitions, which admission reads. Refused unless `key` is a valid
 /// ML-DSA-44 key, because no other scheme may be a successor root.
 pub fn keyed_config_descriptor(key: &Blob<SigningPublicKey>) -> Result<Fragment, BindingError> {
-    let read = quorum_binding(read_definition(), [key.clone()], 1)?;
-    let write = quorum_binding(write_definition(), [key.clone()], 1)?;
-    Ok(descriptor::named_with_policies::<SimpleArchive>(
-        CONFIG_COLLECTION_NAME,
-        read + write,
-    ))
+    keyed_private_descriptor(CONFIG_COLLECTION_NAME, key)
 }
 
 /// The keyed configuration collection of the node whose key is `key`.
@@ -269,7 +263,9 @@ where
     S: SnapshotSource + BlobStorePut + KeyedCommitStore,
     <S as SnapshotSource>::Snapshot: StoreRead,
 {
-    let snapshot = store.snapshot().map_err(KeyedSelectionWriteError::Snapshot)?;
+    let snapshot = store
+        .snapshot()
+        .map_err(KeyedSelectionWriteError::Snapshot)?;
     snapshot
         .collection(config)
         .map_err(|error| KeyedSelectionWriteError::Read(CollectionReadError::Realization(error)))?

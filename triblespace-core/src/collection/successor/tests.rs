@@ -609,3 +609,66 @@ fn quorum_roots_list_linked_ml_dsa_bindings_only_and_admit_nobody() {
     let second = proof(&mut store, collection, &b, &a, read_capability());
     assert_eq!(read(&mut store, &[second]), Decision::Met);
 }
+
+/// The keyed form of `private_policy` for any role name: READ and WRITE each
+/// bound to the node's own key alone at threshold 1, the handle a pure
+/// function of the name and the key, and refused for anything but ML-DSA-44.
+/// The configuration collection is this descriptor under the name `config`.
+#[test]
+fn a_keyed_private_descriptor_binds_read_and_write_to_its_own_key_only() {
+    let key = pq(1);
+    let own: Principal = key.public_key().get_handle();
+    let spawn = keyed_private_descriptor("spawn", &key.public_key()).unwrap();
+    let facts = spawn.facts().clone();
+    assert_eq!(ml_dsa_44_quorum_roots(&facts), BTreeSet::from([own]));
+    assert_eq!(
+        ml_dsa_44_grant_roots(&facts),
+        BTreeSet::from([own]),
+        "both actions name only the node's own key"
+    );
+
+    let mut store = MemoryRepo::default();
+    let registered = store
+        .register_collection::<SimpleArchive>(spawn)
+        .unwrap()
+        .handle();
+    assert_eq!(
+        registered,
+        keyed_private_handle("spawn", &key.public_key()).unwrap()
+    );
+    assert_ne!(
+        registered,
+        keyed_private_handle("archive", &key.public_key()).unwrap(),
+        "the role name enters the handle"
+    );
+    assert_ne!(
+        registered,
+        keyed_private_handle("spawn", &pq(2).public_key()).unwrap(),
+        "one node's private collection is not another's"
+    );
+    assert_eq!(
+        keyed_private_handle(
+            crate::collection::selection::CONFIG_COLLECTION_NAME,
+            &key.public_key()
+        )
+        .unwrap(),
+        crate::collection::selection::keyed_config_handle(&key.public_key()).unwrap(),
+        "the keyed configuration is the keyed private descriptor named config"
+    );
+    assert!(matches!(
+        keyed_private_descriptor("spawn", &ed(1).public_key()),
+        Err(BindingError::InvalidRoot(_))
+    ));
+
+    // Only the node's own key may write; another ML-DSA-44 key gets Unmet.
+    let mine = commit(&mut store, &key, registered);
+    assert_eq!(
+        decide(&mut store, registered, &mine, &[]),
+        QuorumOutcome::Met
+    );
+    let theirs = commit(&mut store, &pq(2), registered);
+    assert_eq!(
+        decide(&mut store, registered, &theirs, &[]),
+        QuorumOutcome::Unmet
+    );
+}
