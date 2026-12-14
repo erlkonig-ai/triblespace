@@ -4,7 +4,7 @@
 //! is only a one-way image of that handle: it can be disclosed for discovery
 //! and reference summaries without disclosing the bearer capability itself.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::patch::{Entry, IdentitySchema, PATCH};
 use crate::repo::{BlobStoreList, StoreChanges};
@@ -17,10 +17,13 @@ use crate::repo::{BlobStoreList, StoreChanges};
 pub type BlobLocatorIndex = PATCH<32, IdentitySchema, [u8; 32]>;
 
 /// Build an association for a backend without a native shared index.
+///
+/// Only handles are listed: a store that holds its resident set as an index
+/// answers without reading a record header (see [`BlobStoreList::blob_handles`]).
 pub(crate) fn index<R: BlobStoreList + ?Sized>(snapshot: &R) -> Result<BlobLocatorIndex, R::Err> {
     let mut index = BlobLocatorIndex::new();
-    for info in snapshot.blobs() {
-        let handle = info?.handle.raw;
+    for handle in snapshot.blob_handles() {
+        let handle = handle?;
         index.insert(&Entry::with_value(&blob_locator(handle), handle));
     }
     Ok(index)
@@ -34,27 +37,68 @@ fn update<R: BlobStoreList>(
     let mut next = index.clone();
     // Remove before adding: list-only backends conservatively offer both whole
     // inventories. Native Pile/Yard differences skip shared PATCH subtrees.
-    for info in previous.blobs_diff(now) {
-        next.remove(&blob_locator(info?.handle.raw));
+    for handle in previous.blob_handles_diff(now) {
+        next.remove(&blob_locator(handle?));
     }
-    for info in now.blobs_diff(previous) {
-        let handle = info?.handle.raw;
+    for handle in now.blob_handles_diff(previous) {
+        let handle = handle?;
         next.replace(&Entry::with_value(&blob_locator(handle), handle));
     }
     Ok(next)
 }
 
+/// The association of one frozen inventory, built at most once, by the first
+/// reader that needs it; later readers of it wait for that build.
+///
+/// A slot holds only an index, never a cell, snapshot or other slot, so
+/// sharing one can never form a chain.
+#[derive(Debug, Default)]
+struct Baseline(Mutex<Option<BlobLocatorIndex>>);
+
+impl Baseline {
+    fn built(index: BlobLocatorIndex) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some(index))))
+    }
+
+    /// The association of the slot's inventory, listing `inventory` (that
+    /// same inventory) if it isn't built yet. A failed listing leaves it
+    /// unbuilt, so the next reader retries.
+    fn index<R: BlobStoreList>(&self, inventory: &R) -> Result<BlobLocatorIndex, R::Err> {
+        let mut built = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = &*built {
+            return Ok(index.clone());
+        }
+        let ready = index(inventory)?;
+        *built = Some(ready.clone());
+        Ok(ready)
+    }
+}
+
+/// An earlier, frozen inventory and the slot of its association.
+#[derive(Debug)]
+struct Frozen<R> {
+    source: R,
+    baseline: Arc<Baseline>,
+}
+
 #[derive(Debug)]
 enum LocatorState<R> {
     Cold,
-    // At most one warm baseline, never a chain of deferred snapshot deltas.
-    Delta(R, BlobLocatorIndex),
+    /// This cell's own inventory, being built (or failed) in the slot.
+    Building(Arc<Baseline>),
+    /// An earlier inventory with its association, built or in flight; this
+    /// cell's association is that one plus the difference to its own
+    /// inventory. Every changed observation in between shares the same
+    /// frozen inventory: one, never a chain.
+    Delta(Arc<Frozen<R>>),
     Ready(BlobLocatorIndex),
 }
 
-/// Lazy association owned by one snapshot family. Failed enumeration leaves the
-/// state unchanged. Clones and observations with unchanged blob inventories share
-/// the same cell; a changed observation only forks a baseline, doing no scan.
+/// Lazy association owned by one snapshot family. Clones and observations
+/// with unchanged blob inventories share the same cell; a changed observation
+/// forks a cell that shares the current baseline, built or still in flight,
+/// doing no scan. The state lock is only held to read or replace the state,
+/// never across a listing, so a snapshot capture never waits for a build.
 #[derive(Debug)]
 pub(crate) struct LocatorCache<R>(Mutex<LocatorState<R>>);
 
@@ -64,25 +108,35 @@ impl<R> Default for LocatorCache<R> {
     }
 }
 
+impl<R> LocatorCache<R> {
+    fn state(&self) -> std::sync::MutexGuard<'_, LocatorState<R>> {
+        // No listing runs under this lock, so a panic can't leave it half
+        // written: every state it holds is whole.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl<R: Clone> LocatorCache<R> {
     pub(crate) fn advance(self: &Arc<Self>, previous: &R, changes: StoreChanges) -> Arc<Self> {
         if !changes.contains(StoreChanges::BLOBS) {
             return self.clone();
         }
-        // Snapshot capture may hold the writer's lock. Never wait here for a
-        // reader's cold inventory or delta walk. A changed snapshot can start
-        // cold instead; unchanged inventories already shared the cell above.
-        let state = match self.0.try_lock() {
-            Ok(state) => state,
-            Err(std::sync::TryLockError::WouldBlock) => return Arc::default(),
-            Err(std::sync::TryLockError::Poisoned(_)) => panic!("locator cache is poisoned"),
-        };
-        let next = match &*state {
+        // Snapshot capture may hold the writer's lock. This lock is only ever
+        // held for a clone or an assignment, never for a reader's cold
+        // inventory or delta walk, so taking it does not wait for one.
+        let next = match &*self.state() {
             LocatorState::Cold => LocatorState::Cold,
-            LocatorState::Delta(baseline, index) => {
-                LocatorState::Delta(baseline.clone(), index.clone())
-            }
-            LocatorState::Ready(index) => LocatorState::Delta(previous.clone(), index.clone()),
+            // A build in flight is shared with the new observation, which
+            // applies its own difference once the build is done.
+            LocatorState::Building(baseline) => LocatorState::Delta(Arc::new(Frozen {
+                source: previous.clone(),
+                baseline: baseline.clone(),
+            })),
+            LocatorState::Delta(frozen) => LocatorState::Delta(frozen.clone()),
+            LocatorState::Ready(index) => LocatorState::Delta(Arc::new(Frozen {
+                source: previous.clone(),
+                baseline: Baseline::built(index.clone()),
+            })),
         };
         Arc::new(Self(Mutex::new(next)))
     }
@@ -90,14 +144,58 @@ impl<R: Clone> LocatorCache<R> {
 
 impl<R: BlobStoreList> LocatorCache<R> {
     pub(crate) fn get(&self, now: &R) -> Result<BlobLocatorIndex, R::Err> {
-        let mut state = self.0.lock().expect("locator cache is not poisoned");
-        let ready = match &*state {
-            LocatorState::Ready(index) => return Ok(index.clone()),
-            LocatorState::Cold => index(now)?,
-            LocatorState::Delta(previous, index) => update(now, previous, index)?,
+        let ready = {
+            let mut state = self.state();
+            match &*state {
+                LocatorState::Ready(index) => return Ok(index.clone()),
+                LocatorState::Building(baseline) => {
+                    let baseline = baseline.clone();
+                    drop(state);
+                    baseline.index(now)?
+                }
+                LocatorState::Cold => {
+                    let baseline = Arc::<Baseline>::default();
+                    *state = LocatorState::Building(baseline.clone());
+                    drop(state);
+                    baseline.index(now)?
+                }
+                LocatorState::Delta(frozen) => {
+                    // The delta stays in place while it is resolved, so a
+                    // changed observation meanwhile still shares its baseline.
+                    let frozen = frozen.clone();
+                    drop(state);
+                    resolve(now, &frozen)?
+                }
+            }
         };
-        *state = LocatorState::Ready(ready.clone());
+        let mut state = self.state();
+        if let LocatorState::Ready(published) = &*state {
+            // A concurrent reader of this cell published first: share its
+            // answer. Ours is dropped after the guard.
+            let published = published.clone();
+            drop(state);
+            return Ok(published);
+        }
+        let retired = std::mem::replace(&mut *state, LocatorState::Ready(ready.clone()));
+        drop(state);
+        // The retired state may hold the last frozen snapshot and a large
+        // index; dropping it is work that must not hold up `advance`.
+        drop(retired);
         Ok(ready)
+    }
+}
+
+/// Wait for the frozen inventory's association (another reader may be
+/// building it), then apply `now`'s difference. An old frozen inventory that
+/// can't be listed doesn't stop a newer one being indexed on its own.
+fn resolve<R: BlobStoreList>(now: &R, frozen: &Frozen<R>) -> Result<BlobLocatorIndex, R::Err> {
+    match frozen
+        .baseline
+        .index(&frozen.source)
+        .and_then(|index| update(now, &frozen.source, &index))
+    {
+        Ok(ready) => Ok(ready),
+        Err(_) => index(now),
     }
 }
 
@@ -458,10 +556,18 @@ mod tests {
         for generation in &generations[1..generations.len() - 1] {
             assert_eq!(Arc::strong_count(&generation.life), 1);
         }
-        assert_eq!(Arc::strong_count(&g0.life), 3, "test copies plus one baseline");
+        assert_eq!(
+            Arc::strong_count(&g0.life),
+            3,
+            "test copies plus one baseline"
+        );
         let index = last.get(generations.last().unwrap()).unwrap();
         assert!(has(&index, 9) && !has(&index, 1) && index.len() == 1);
-        assert_eq!(Arc::strong_count(&g0.life), 2, "the baseline outlived its use");
+        assert_eq!(
+            Arc::strong_count(&g0.life),
+            2,
+            "the baseline outlived its use"
+        );
         assert_eq!(g0.cold_listings(), 1);
     }
 
