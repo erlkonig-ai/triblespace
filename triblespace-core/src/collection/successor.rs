@@ -340,6 +340,33 @@ pub fn ml_dsa_44_quorum_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
         .collect()
 }
 
+/// Whether the descriptor's own collection links, by `resource_policy`, a
+/// binding tagged [`KIND_ML_DSA_44_QUORUM`]: what makes it a keyed successor
+/// rather than a legacy collection, whatever else the binding holds or lacks
+/// (a threshold, a definition, roots). A malformed binding makes a successor
+/// nobody is admitted to, never a legacy collection. A tagged entity the
+/// descriptor does not link counts for nothing. `false` when the facts have
+/// no sole descriptor entity.
+///
+/// Classification only: admission and discovery still read the well-formed
+/// bindings alone ([`ml_dsa_44_bindings`], [`ml_dsa_44_quorum_roots`]). The
+/// one predicate a switched node's fold, its legacy maintenance and its READ
+/// decide by, so they agree.
+pub fn links_ml_dsa_44_quorum(descriptor: &TribleSet) -> bool {
+    let Some(resource) = descriptor::sole_descriptor_entity(descriptor) else {
+        return false;
+    };
+    find!(
+        binding: Id,
+        pattern!(descriptor, [
+            { resource @ resource_policy: ?binding },
+            { ?binding @ metadata::tag: KIND_ML_DSA_44_QUORUM },
+        ])
+    )
+    .next()
+    .is_some()
+}
+
 /// One ML-DSA-44 quorum binding as admission reads it.
 ///
 /// `roots` is `None` when the binding's threshold does not fit its distinct

@@ -49,10 +49,10 @@
 //! node's retained key, whose MERGEs and legacy ATTACHes it believes on
 //! legacy collections only (DESIGN §4.2; §4.4 requires the typed key on
 //! successors). Which collections those are is read from descriptors
-//! ([`RecordAdmission::succession`]): a keyed successor links ML-DSA-44
-//! quorum bindings, and an attached collection is a successor's when its
-//! parent is. Only such an index reads them, and a join or an attachment
-//! whose descriptor is not resident waits on it, like a leaf. An index
+//! ([`RecordAdmission::succession`]): a keyed successor links a binding
+//! tagged as an ML-DSA-44 quorum, and an attached collection is the
+//! retained key's only when its one root parent is legacy. Only such an
+//! index reads them, and a join or an attachment whose descriptor is not resident waits on it, like a leaf. An index
 //! with one identity reads no descriptor for a join or an attachment.
 //!
 //! An attached collection has no foundations and no lattice of its own. A
@@ -698,16 +698,19 @@ pub trait RecordAdmission {
 ///
 /// DESIGN §4.2 lets the retained key maintain legacy collections; §4.4
 /// requires the typed key on successors. A keyed successor is a collection
-/// whose descriptor links ML-DSA-44 quorum bindings
-/// ([`super::successor::ml_dsa_44_quorum_roots`] non-empty). An attached
-/// collection has no policy of its own: it is a successor when the
-/// collection it indexes is, through every parent its descriptor names.
-/// Decided from descriptors only, never from dates or record order.
+/// whose descriptor links a binding tagged as an ML-DSA-44 quorum
+/// ([`super::successor::links_ml_dsa_44_quorum`]), however malformed. An
+/// attached collection has no policy of its own: it is the retained key's
+/// only when it attaches exactly one legacy root parent, the shape
+/// maintenance and attached reads accept. Decided from descriptors only,
+/// never from dates or record order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Succession {
     /// A legacy collection, or one attached to legacy collections only.
     Legacy,
-    /// A keyed successor, or a collection attached to one.
+    /// Not the retained key's: a keyed successor, a collection attached to
+    /// one, or an attached collection whose parent is not one root, which no
+    /// attached read walks.
     Successor,
     /// This descriptor, the collection's own or a parent's, is not
     /// resident or not readable, so the question has no answer yet.
@@ -2273,57 +2276,50 @@ impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
     }
 
     /// Whether `collection` is a legacy collection or a keyed successor,
-    /// from its descriptor and, for an attached collection, its parents'
-    /// ([`super::descriptor::parents`]; never the DERIVE source), cached
-    /// once resolved. `depth` bounds a chain of attached parents: attaching
-    /// names one root parent, so a longer chain is refused rather than
-    /// walked.
-    fn succession_at(&self, collection: CollectionHandle, depth: usize) -> Succession {
-        if let Some(cached) = self.successions.borrow().get(&collection.raw) {
-            return *cached;
-        }
-        let resolved = self.read_succession(collection, depth);
-        if !matches!(resolved, Succession::Missing(_)) {
-            self.successions
-                .borrow_mut()
-                .insert(&Entry::with_value(&collection.raw, resolved));
-        }
-        resolved
-    }
-
-    fn read_succession(&self, collection: CollectionHandle, depth: usize) -> Succession {
+    /// from its own descriptor and, for an attached collection, its one
+    /// root parent's ([`super::descriptor::parents`], never the DERIVE
+    /// source), as `bind_attached` reads them. Nothing here depends on how
+    /// the collection was reached, so the answer is cached for the
+    /// collection asked about, once resolved; a parent's descriptor is read
+    /// for its child and nothing is cached for the parent.
+    fn read_succession(&self, collection: CollectionHandle) -> Succession {
+        use super::successor::links_ml_dsa_44_quorum;
         // A descriptor that is absent, or resident and unreadable, answers
         // nothing, as for the kind: the record waits on it.
         let Ok(descriptor) = super::api::load_collection_descriptor(self.reader, collection) else {
             return Succession::Missing(collection);
         };
         let facts = descriptor.fragment.facts();
-        if !super::successor::ml_dsa_44_quorum_roots(facts).is_empty() {
+        if links_ml_dsa_44_quorum(facts) {
             return Succession::Successor;
         }
         let Ok(parents) = super::descriptor::parents(facts) else {
             return Succession::Missing(collection);
         };
-        if parents.is_empty() {
-            return Succession::Legacy;
-        }
-        if depth == 0 {
+        let parent = match parents.as_slice() {
+            [] => return Succession::Legacy,
+            [parent] => *parent,
+            // Attaching names one parent; no attached read walks several.
+            _ => return Succession::Successor,
+        };
+        let Ok(parent_descriptor) = super::api::load_collection_descriptor(self.reader, parent)
+        else {
+            return Succession::Missing(parent);
+        };
+        let parent_facts = parent_descriptor.fragment.facts();
+        if links_ml_dsa_44_quorum(parent_facts) {
             return Succession::Successor;
         }
-        // Legacy only when every parent is: one successor parent decides it
-        // whatever else is missing, and otherwise the first missing
-        // descriptor is what the record waits on.
-        let mut answer = Succession::Legacy;
-        for parent in parents {
-            match self.succession_at(parent, depth - 1) {
-                Succession::Successor => return Succession::Successor,
-                Succession::Missing(missing) if answer == Succession::Legacy => {
-                    answer = Succession::Missing(missing)
-                }
-                _ => {}
-            }
+        match (
+            super::descriptor::parents(parent_facts),
+            super::descriptor::source(parent_facts),
+        ) {
+            (Ok(grandparents), Ok(None)) if grandparents.is_empty() => Succession::Legacy,
+            (Err(_), _) | (_, Err(_)) => Succession::Missing(parent),
+            // An index of an index, or of a derived collection: no attached
+            // read walks it, and the retained key maintains none.
+            _ => Succession::Successor,
         }
-        answer
     }
 
     /// Resolve and cache who may WRITE this collection.
@@ -2441,14 +2437,18 @@ impl<R: BlobStoreGet + CapabilityProofRead> RecordAdmission for StoreWriters<'_,
     }
 
     fn succession(&self, collection: CollectionHandle) -> Succession {
-        self.succession_at(collection, ATTACHED_DEPTH)
+        if let Some(cached) = self.successions.borrow().get(&collection.raw) {
+            return *cached;
+        }
+        let resolved = self.read_succession(collection);
+        if !matches!(resolved, Succession::Missing(_)) {
+            self.successions
+                .borrow_mut()
+                .insert(&Entry::with_value(&collection.raw, resolved));
+        }
+        resolved
     }
 }
-
-/// How many attached parents [`StoreWriters`] follows up to a root before
-/// it refuses the chain: attaching names one root parent, so one suffices;
-/// the margin costs nothing.
-const ATTACHED_DEPTH: usize = 4;
 
 /// Fold one store's whole record set into a coverage index from scratch.
 ///
