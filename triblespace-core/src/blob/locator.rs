@@ -128,11 +128,76 @@ mod tests {
     use crate::repo::BlobInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Stops the first cold listing that passes through it until released.
+    #[derive(Default)]
+    struct Gate {
+        state: Mutex<(bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn pass(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            self.changed.notify_all();
+            while !state.1 {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+        fn wait_entered(&self) {
+            let mut state = self.state.lock().unwrap();
+            while !state.0 {
+                state = self
+                    .changed
+                    .wait_timeout(state, Duration::from_secs(10))
+                    .unwrap()
+                    .0;
+            }
+        }
+        fn release(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+        }
+    }
+
     #[derive(Clone)]
     struct Inventory {
         handles: Vec<[u8; 32]>,
         counts: Arc<[AtomicUsize; 2]>,
         fail: bool,
+        gate: Option<Arc<Gate>>,
+        /// One token per generation: its strong count is how many copies of
+        /// this inventory are alive.
+        life: Arc<()>,
+    }
+
+    impl Inventory {
+        fn new(handles: &[u8]) -> Self {
+            Self {
+                handles: handles.iter().map(|byte| [*byte; 32]).collect(),
+                counts: Arc::default(),
+                fail: false,
+                gate: None,
+                life: Arc::default(),
+            }
+        }
+        /// A later generation of the same store: same counters, own token.
+        fn next(&self, handles: &[u8]) -> Self {
+            Self {
+                counts: self.counts.clone(),
+                ..Self::new(handles)
+            }
+        }
+        fn cold_listings(&self) -> usize {
+            self.counts[0].load(Ordering::Relaxed)
+        }
+    }
+
+    fn has(index: &BlobLocatorIndex, byte: u8) -> bool {
+        index.get(&blob_locator([byte; 32])) == Some(&[byte; 32])
     }
 
     impl BlobStoreList for Inventory {
@@ -140,6 +205,9 @@ mod tests {
         type Iter<'a> = std::vec::IntoIter<Result<BlobInfo, Self::Err>>;
         fn blobs(&self) -> Self::Iter<'_> {
             self.counts[0].fetch_add(1, Ordering::Relaxed);
+            if let Some(gate) = &self.gate {
+                gate.pass();
+            }
             if self.fail {
                 return vec![Err(std::io::Error::other("inventory failed"))].into_iter();
             }
@@ -177,6 +245,8 @@ mod tests {
             handles: vec![[1; 32], [2; 32]],
             counts: counts.clone(),
             fail: false,
+            gate: None,
+            life: Arc::default(),
         };
         let cache: Arc<LocatorCache<Inventory>> = Arc::default();
         let equal = cache.advance(&old, StoreChanges::COLLECTION_RECORDS);
@@ -220,6 +290,8 @@ mod tests {
             handles: vec![[1; 32], [2; 32]],
             counts: Arc::default(),
             fail: false,
+            gate: None,
+            life: Arc::default(),
         };
         let counts = snapshot.counts.clone();
         let observed = crate::repo::ObservedStore::new(snapshot);
@@ -261,6 +333,8 @@ mod tests {
             handles: vec![[1; 32], [2; 32]],
             counts: Arc::default(),
             fail: false,
+            gate: None,
+            life: Arc::default(),
         });
         let after = ListOnly(Inventory {
             handles: vec![[2; 32], [3; 32]],
@@ -281,21 +355,153 @@ mod tests {
 
     #[test]
     fn snapshot_advance_does_not_wait_for_a_locator_build() {
-        let snapshot = Inventory {
-            handles: vec![],
-            counts: Arc::default(),
-            fail: false,
-        };
+        let mut stalled = Inventory::new(&[]);
+        let gate = Arc::new(Gate::default());
+        stalled.gate = Some(gate.clone());
         let cache: Arc<LocatorCache<Inventory>> = Arc::default();
-        let _held_build = cache.0.lock().unwrap();
-        // The previous implementation's blocking lock would deadlock here.
-        let changed = cache.advance(&snapshot, StoreChanges::BLOBS);
+        let builder = {
+            let (cache, stalled) = (cache.clone(), stalled.clone());
+            std::thread::spawn(move || cache.get(&stalled).map(|index| index.len()))
+        };
+        gate.wait_entered();
+        // The builder is stopped inside its cold listing. A writer's snapshot
+        // capture must still advance, within a bound, with the builder stopped.
+        let (sent, advanced) = mpsc::channel();
+        {
+            let (cache, stalled) = (cache.clone(), stalled.clone());
+            std::thread::spawn(move || {
+                let changed = cache.advance(&stalled, StoreChanges::BLOBS);
+                let same = cache.advance(&stalled, StoreChanges::NONE);
+                sent.send((changed, same)).unwrap();
+            });
+        }
+        let (changed, same) = advanced
+            .recv_timeout(Duration::from_secs(10))
+            .expect("advance waited for a stopped locator build");
         assert!(!Arc::ptr_eq(&cache, &changed));
-        assert!(changed.get(&snapshot).unwrap().is_empty());
-        assert!(Arc::ptr_eq(
-            &cache,
-            &cache.advance(&snapshot, StoreChanges::NONE)
-        ));
+        assert!(Arc::ptr_eq(&cache, &same));
+        gate.release();
+        assert_eq!(builder.join().unwrap().unwrap(), 0);
+        let next = stalled.next(&[5]);
+        assert!(has(&changed.get(&next).unwrap(), 5));
+        assert_eq!(stalled.cold_listings(), 1);
+    }
+
+    #[test]
+    fn a_stalled_build_is_shared_by_later_generations_not_restarted_cold() {
+        let mut g0 = Inventory::new(&[1, 2]);
+        let gate = Arc::new(Gate::default());
+        g0.gate = Some(gate.clone());
+        let (g1, g2, g3) = (g0.next(&[2, 3]), g0.next(&[3, 4]), g0.next(&[3, 4, 5]));
+        let c0: Arc<LocatorCache<Inventory>> = Arc::default();
+        let builder = {
+            let (c0, g0) = (c0.clone(), g0.clone());
+            std::thread::spawn(move || c0.get(&g0))
+        };
+        gate.wait_entered();
+        // Several changed generations arrive while the first build is stalled.
+        let c1 = c0.advance(&g0, StoreChanges::BLOBS);
+        let c2 = c1.advance(&g1, StoreChanges::BLOBS);
+        let c3 = c2.advance(&g2, StoreChanges::BLOBS);
+        // A reader of the newest generation joins the in-flight build.
+        let reader = {
+            let (c3, g3) = (c3.clone(), g3.clone());
+            std::thread::spawn(move || c3.get(&g3))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        gate.release();
+        let i0 = builder.join().unwrap().unwrap();
+        let i3 = reader.join().unwrap().unwrap();
+        assert_eq!(g0.cold_listings(), 1, "a later generation started cold");
+
+        // Each answer is its own inventory's: new handles only in the right
+        // snapshot, removed ones gone from later ones.
+        assert!(has(&i0, 1) && has(&i0, 2) && !has(&i0, 3));
+        assert_eq!(i0.len(), 2);
+        assert!(has(&i3, 3) && has(&i3, 4) && has(&i3, 5));
+        assert!(!has(&i3, 1) && !has(&i3, 2));
+        assert_eq!(i3.len(), 3);
+        let i1 = c1.get(&g1).unwrap();
+        assert!(has(&i1, 2) && has(&i1, 3) && !has(&i1, 1) && !has(&i1, 4));
+        let i2 = c2.get(&g2).unwrap();
+        assert!(has(&i2, 3) && has(&i2, 4) && !has(&i2, 2) && !has(&i2, 5));
+        assert_eq!(g0.cold_listings(), 1);
+
+        // Resolved cells keep their answers, not the inventories behind them:
+        // only the test's own copies of g0 and g2 are left.
+        for (index, cache, now) in [(&i0, &c0, &g0), (&i3, &c3, &g3)] {
+            assert!(index.shares_root(&cache.get(now).unwrap()));
+        }
+        assert_eq!(Arc::strong_count(&g0.life), 1);
+        assert_eq!(Arc::strong_count(&g2.life), 1);
+    }
+
+    #[test]
+    fn changed_generations_retain_one_baseline_not_a_chain() {
+        let g0 = Inventory::new(&[1]);
+        let c0: Arc<LocatorCache<Inventory>> = Arc::default();
+        c0.get(&g0).unwrap();
+        let mut cells = vec![c0.clone()];
+        let mut generations = vec![g0.clone()];
+        for byte in 2..10 {
+            let previous = generations.last().unwrap();
+            cells.push(cells.last().unwrap().advance(previous, StoreChanges::BLOBS));
+            generations.push(g0.next(&[byte]));
+        }
+        // Eight unread writes retain one baseline inventory (the Ready cell's
+        // observation) and no cell: dropping the old cells frees them.
+        let first = Arc::downgrade(&cells[0]);
+        let last = cells.pop().unwrap();
+        drop(cells);
+        drop(c0);
+        assert!(first.upgrade().is_none(), "a newer cell kept an older cell");
+        for generation in &generations[1..generations.len() - 1] {
+            assert_eq!(Arc::strong_count(&generation.life), 1);
+        }
+        assert_eq!(Arc::strong_count(&g0.life), 3, "test copies plus one baseline");
+        let index = last.get(generations.last().unwrap()).unwrap();
+        assert!(has(&index, 9) && !has(&index, 1) && index.len() == 1);
+        assert_eq!(Arc::strong_count(&g0.life), 2, "the baseline outlived its use");
+        assert_eq!(g0.cold_listings(), 1);
+    }
+
+    #[test]
+    fn a_failed_baseline_build_does_not_poison_a_readable_generation() {
+        let mut g0 = Inventory::new(&[1]);
+        g0.fail = true;
+        let c0: Arc<LocatorCache<Inventory>> = Arc::default();
+        assert!(c0.get(&g0).is_err());
+        let g1 = g0.next(&[1, 2]);
+        let c1 = c0.advance(&g0, StoreChanges::BLOBS);
+        let i1 = c1.get(&g1).unwrap();
+        assert!(has(&i1, 1) && has(&i1, 2));
+        // The failed generation itself is retried on the next read.
+        g0.fail = false;
+        assert!(has(&c0.get(&g0).unwrap(), 1));
+        // A newer generation whose whole listing would fail still resolves
+        // from its delta against the readable baseline.
+        let mut g2 = g0.next(&[3]);
+        g2.fail = true;
+        let c2 = c1.advance(&g1, StoreChanges::BLOBS);
+        let listings = g0.cold_listings();
+        let i2 = c2.get(&g2).unwrap();
+        // The delta from g1 needs no listing of g2's whole inventory.
+        assert!(has(&i2, 3) && !has(&i2, 1));
+        assert_eq!(g0.cold_listings(), listings);
+    }
+
+    #[test]
+    fn an_unchanged_inventory_reuses_its_cache() {
+        let g0 = Inventory::new(&[1, 2]);
+        let c0: Arc<LocatorCache<Inventory>> = Arc::default();
+        let first = c0.get(&g0).unwrap();
+        for changes in [StoreChanges::NONE, StoreChanges::COLLECTION_RECORDS] {
+            let same = c0.advance(&g0, changes);
+            assert!(Arc::ptr_eq(&c0, &same));
+            assert!(first.shares_root(&same.get(&g0).unwrap()));
+        }
+        assert_eq!(g0.cold_listings(), 1);
+        assert_eq!(g0.counts[1].load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -304,6 +510,8 @@ mod tests {
             handles: vec![[7; 32]],
             counts: Arc::default(),
             fail: true,
+            gate: None,
+            life: Arc::default(),
         };
         let cache = LocatorCache::default();
         assert!(cache.get(&snapshot).is_err());

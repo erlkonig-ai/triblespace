@@ -566,6 +566,12 @@ thread_local! {
     static COLLECTION_RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Blob record headers decoded from the mapping by this thread.
+    pub(crate) static BLOB_HEADER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn collection_record_at(mmap: &MmapRaw, applied_length: usize, offset: usize) -> CollectionRecord {
     #[cfg(test)]
     COLLECTION_RECORD_READS.with(|reads| reads.set(reads.get() + 1));
@@ -2741,6 +2747,8 @@ fn indexed_blob_header(
     entry: IndexEntry,
     expected: &Inline<Hash<Blake3>>,
 ) -> IndexedBlobHeader {
+    #[cfg(test)]
+    BLOB_HEADER_READS.with(|reads| reads.set(reads.get() + 1));
     assert!(
         entry.record_offset < covered_len,
         "blob index offset lies outside its accepted pile prefix"
@@ -13347,6 +13355,58 @@ mod tests {
 
         assert!(current.blobs_diff(&baseline).next().is_none());
         assert!(baseline.blobs_diff(&current).next().is_none());
+
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn locator_index_reads_no_blob_record_header_cold_or_delta() {
+        use crate::blob::locator::{blob_locator, LocatorCache};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh_empty_pile_path(&dir, "locator-headers.pile");
+        let blob = |payload: &[u8]| {
+            let handle = Blob::<UnknownBlob>::new(Bytes::from_source(payload.to_vec())).get_handle();
+            let hash: Inline<Hash<Blake3>> = handle.into();
+            (hash, payload.to_vec())
+        };
+        let (twice, twice_bytes) = blob(b"a blob that occurs twice");
+        let (kept, kept_bytes) = blob(b"a blob present from the start");
+        let (added, added_bytes) = blob(b"a blob added after the baseline");
+        append_v3_blob_candidate(&path, twice, &twice_bytes, 1);
+        append_v3_blob_candidate(&path, kept, &kept_bytes, 2);
+        let mut pile = Pile::open(&path).unwrap();
+        let before = pile.snapshot().unwrap();
+        let reads = || BLOB_HEADER_READS.with(|reads| reads.get());
+
+        // Positive control: the generic listing does decode headers, so a
+        // zero below is the locator path not reading them, not a dead counter.
+        let start = reads();
+        assert_eq!(before.blobs().count(), 2);
+        assert_eq!(reads() - start, 2);
+
+        let cache: Arc<LocatorCache<PileFileSnapshot>> = Arc::default();
+        let start = reads();
+        let cold = cache.get(&before).unwrap();
+        assert_eq!(reads() - start, 0, "a cold locator build decoded blob headers");
+        assert_eq!(cold.len(), 2);
+        assert_eq!(cold.get(&blob_locator(twice.raw)), Some(&twice.raw));
+        assert_eq!(cold.get(&blob_locator(kept.raw)), Some(&kept.raw));
+
+        // A second occurrence of an old blob and one new blob.
+        append_v3_blob_candidate(&path, twice, &twice_bytes, 3);
+        append_v3_blob_candidate(&path, added, &added_bytes, 4);
+        let after = pile.snapshot().unwrap();
+        assert_eq!(after.blobs.segmented_len(&twice.raw), 2);
+        let changes = after.changes_since(&before);
+        assert!(changes.contains(StoreChanges::BLOBS));
+        let start = reads();
+        let delta = cache.advance(&before, changes).get(&after).unwrap();
+        assert_eq!(reads() - start, 0, "a locator delta decoded blob headers");
+        assert_eq!(delta.len(), 3);
+        assert_eq!(delta.get(&blob_locator(added.raw)), Some(&added.raw));
+        assert_eq!(delta.get(&blob_locator(twice.raw)), Some(&twice.raw));
+        assert_eq!(cache.get(&before).unwrap().len(), 2);
 
         pile.close().unwrap();
     }

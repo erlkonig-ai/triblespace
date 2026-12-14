@@ -1698,6 +1698,37 @@ mod tests {
     }
 
     #[test]
+    fn yard_locator_index_reads_no_blob_record_header() {
+        use crate::blob::locator::blob_locator;
+        use crate::repo::pile::BLOB_HEADER_READS;
+
+        let reads = || BLOB_HEADER_READS.with(|reads| reads.get());
+        let (_dir, mut yard) = yard_with(1, YardConfig::default());
+        let first = yard
+            .put::<RawBytes, _>(raw_blob(b"first yard locator blob"))
+            .unwrap();
+        let start = reads();
+        let cold = yard.snapshot().unwrap();
+        assert_eq!(
+            cold.find_blob(blob_locator(first.raw)).unwrap(),
+            Some(first.raw)
+        );
+        assert_eq!(reads() - start, 0, "a cold Yard locator build decoded headers");
+
+        let second = yard
+            .put::<RawBytes, _>(raw_blob(b"second yard locator blob"))
+            .unwrap();
+        let start = reads();
+        let delta = yard.snapshot().unwrap();
+        assert_eq!(
+            delta.find_blob(blob_locator(second.raw)).unwrap(),
+            Some(second.raw)
+        );
+        assert_eq!(reads() - start, 0, "a Yard locator delta decoded headers");
+        drop(cold);
+    }
+
+    #[test]
     fn physical_reclaim_drops_the_yards_locator_baseline() {
         use crate::blob::locator::blob_locator;
 
