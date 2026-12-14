@@ -1519,3 +1519,58 @@ async fn bounded_word_backfill_descends_source_bytes_and_allows_oversized_founda
     // Only the first indivisible foundation can progress in each tick.
     bounded_bm25_backfill(triblespace_search::text_bm25::Bm25Tokenizer::Word, (), 0).await;
 }
+
+#[tokio::test]
+async fn skipping_the_census_preserves_publications_and_wakeups() {
+    for census in [true, false] {
+        let (_directory, mut pile, signer, target) = driver_fixture();
+        let mut driver = Driver::new(
+            [Target::Handle(target.handle())],
+            true,
+            SuccinctBackend::Cpu,
+        )
+        .unwrap();
+        if !census {
+            driver = driver.without_census();
+        }
+        let mut attaches = 0;
+        let mut reported = 0;
+        let first = driver
+            .tick(&mut pile, &signer, &mut |event| {
+                if let Event::HopFinished {
+                    census: counts,
+                    publications,
+                    error,
+                    ..
+                } = event
+                {
+                    assert!(error.is_none());
+                    assert_eq!(counts.is_some(), census);
+                    attaches += publications.attaches;
+                    reported += 1;
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.failures, 0);
+        assert_eq!(first.maintained, reported);
+        assert!(attaches > 0);
+        assert!(driver
+            .interests
+            .records
+            .contains(&CollectionRecordSelector::Collection(target.handle())));
+        assert!(driver
+            .tick(&mut pile, &signer, &mut |_| {})
+            .await
+            .unwrap()
+            .is_some());
+        assert!(driver
+            .tick(&mut pile, &signer, &mut |_| {})
+            .await
+            .unwrap()
+            .is_none());
+        drop(driver);
+        pile.close().unwrap();
+    }
+}

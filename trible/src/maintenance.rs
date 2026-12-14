@@ -162,6 +162,12 @@ pub enum Event {
     },
 }
 
+struct CompletedHop {
+    census: Option<(Census, Census)>,
+    elapsed: Duration,
+    progress: Progress,
+}
+
 struct HopObservation<'a> {
     observer: &'a mut (dyn FnMut(Event) + Send),
     collection: CollectionHandle,
@@ -180,22 +186,15 @@ impl<'a> HopObservation<'a> {
         }
     }
 
-    fn finish(
-        mut self,
-        result: &Result<(Census, Census, Duration, Progress)>,
-        publications: Publications,
-    ) {
+    fn finish(mut self, result: &Result<CompletedHop>, publications: Publications) {
         self.finished = true;
         (self.observer)(Event::HopFinished {
             collection: self.collection,
             elapsed: result
                 .as_ref()
-                .map(|(_, _, elapsed, _)| *elapsed)
+                .map(|hop| hop.elapsed)
                 .unwrap_or_else(|_| self.started.elapsed()),
-            census: result
-                .as_ref()
-                .ok()
-                .map(|(before, after, _, _)| (*before, *after)),
+            census: result.as_ref().ok().and_then(|hop| hop.census),
             publications,
             error: result.as_ref().err().map(|error| format!("{error:#}")),
         });
@@ -306,6 +305,14 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             passes: self.passes,
             telemetry: self.telemetry,
         }
+    }
+
+    /// Skip the two diagnostic record scans per hop. Successful HopFinished
+    /// events then report no census. Publication counts and the target's
+    /// record dependency are preserved.
+    pub fn without_census(mut self) -> Self {
+        self.state.census = false;
+        self
     }
 
     /// Work allowed per attached target per tick. The default is 8 MiB of
@@ -720,6 +727,7 @@ struct MaintenanceHop<R> {
 }
 
 struct MaintenanceState<R> {
+    census: bool,
     planning: StoreDependencies,
     hops: BTreeMap<CollectionHandle, MaintenanceHop<R>>,
 }
@@ -727,6 +735,7 @@ struct MaintenanceState<R> {
 impl<R> Default for MaintenanceState<R> {
     fn default() -> Self {
         Self {
+            census: true,
             planning: StoreDependencies::default(),
             hops: BTreeMap::new(),
         }
@@ -1015,7 +1024,10 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                 let representation = descriptor::representation(&facts)?;
                 let algorithm = descriptor::mapping_algorithm(&facts)?;
                 let attached = !descriptor::parents(&facts)?.is_empty();
-                let before = cover_census(&snapshot, handle)?;
+                let before = state
+                    .census
+                    .then(|| cover_census(&snapshot, handle))
+                    .transpose()?;
                 let started = Instant::now();
                 let mut counted = maintenance_telemetry::CountedStore {
                     inner: &mut observed,
@@ -1034,13 +1046,18 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     registered,
                 )
                 .await?;
-                let after = cover_census(&after, handle)?;
-                Ok::<_, anyhow::Error>((
-                    Census::from(before),
-                    Census::from(after),
-                    started.elapsed(),
+                let census = match before {
+                    Some(before) => Some((
+                        Census::from(before),
+                        Census::from(cover_census(&after, handle)?),
+                    )),
+                    None => None,
+                };
+                Ok::<_, anyhow::Error>(CompletedHop {
+                    census,
+                    elapsed: started.elapsed(),
                     progress,
-                ))
+                })
             }
             .await;
             // A hop that failed after publishing still published.
@@ -1052,7 +1069,13 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
             if *publications != published_before {
                 pass.published += 1;
             }
-            let interests = observed.dependencies();
+            let mut interests = observed.dependencies();
+            if !state.census {
+                // Keep the same wake-up route even when a mapping reads no records.
+                interests
+                    .records
+                    .insert(CollectionRecordSelector::Collection(handle));
+            }
             drop(observed);
             if let (Some(telemetry), Some(started)) = (telemetry.as_deref_mut(), hop_started) {
                 telemetry.finish_hop(started, result.is_ok());
@@ -1070,7 +1093,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     retry_on_pass: result.is_err(),
                     progress: result
                         .as_ref()
-                        .map(|(_, _, _, progress)| *progress)
+                        .map(|hop| hop.progress)
                         .unwrap_or(Progress::Complete),
                 },
             );
