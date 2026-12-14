@@ -43,6 +43,8 @@ libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
+# Exercise a legacy peer independently of the current iroh preset.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # `test-utils` exposes `iroh::test_utils::test_transport::TestNetwork`,
 # the in-memory simulated transport that lets two endpoints talk
 # without DNS or relays. The mpsc-channel transport itself lives

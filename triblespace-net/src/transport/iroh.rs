@@ -319,7 +319,7 @@ async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<ir
 /// first and plain X25519 second. A peer that also offers the hybrid group
 /// agrees on it, so traffic recorded today cannot be decrypted later by
 /// breaking X25519 alone. A peer that only knows X25519, such as one built on
-/// iroh's ring preset, still connects, on X25519. Authentication is unchanged:
+/// the original ring-only preset, still connects on X25519. Authentication is unchanged:
 /// endpoint identities remain Ed25519 keys.
 pub fn transport_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
@@ -545,11 +545,12 @@ mod tests {
         kx_loopback(n0_endpoint_builder(SecretKey::from_bytes(&[byte; 32]))).await
     }
 
-    /// An endpoint as every deployed peer before this change builds it:
-    /// the N0 preset alone, which installs rustls's ring provider.
+    /// Model the original ring-only peer explicitly. Iroh 1.7's N0 preset
+    /// enables hybrid key exchange by default, even with the ring backend.
     async fn kx_ring_preset(byte: u8) -> iroh::Endpoint {
         kx_loopback(
             iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+                .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .secret_key(SecretKey::from_bytes(&[byte; 32])),
         )
         .await
