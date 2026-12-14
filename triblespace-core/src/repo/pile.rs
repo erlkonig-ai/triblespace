@@ -2997,6 +2997,23 @@ impl Pile {
         PileFile::open(path).map(|file| Self::with_keyed_host(file, keyed_host))
     }
 
+    /// Open the pile at `path` as a switched node: the fold believes the
+    /// keyed ATTACHes `keyed_host` signed, and the MERGEs and legacy
+    /// ATTACHes of `retained`, the node's retained Ed25519 key, on legacy
+    /// collections only
+    /// ([`Covered::with_switched_hosts`](crate::collection::covered::Covered::with_switched_hosts)).
+    /// A MERGE or an ATTACH `retained` signed on a keyed successor is never
+    /// believed, and legacy maintenance with `retained` refuses to publish
+    /// one.
+    pub fn open_as_switched(
+        path: &Path,
+        retained: VerifyingKey,
+        keyed_host: Inline<Handle<crate::signing::SigningPublicKey>>,
+    ) -> Result<Self, ReadError> {
+        PileFile::open(path)
+            .map(|file| Self::with_switched_hosts(file, retained, keyed_host))
+    }
+
     /// Open exactly the first `prefix` bytes of the pile at `path`,
     /// read-only, replayed: see [`PileFile::open_prefix`]. The coverage
     /// index is fed at the first snapshot, from that prefix alone.

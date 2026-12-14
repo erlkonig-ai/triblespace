@@ -599,4 +599,6 @@ impl KeyedProofRead for PileFileSnapshot {
 #[cfg(test)]
 mod attach_tests;
 #[cfg(test)]
+mod switched_tests;
+#[cfg(test)]
 mod tests;

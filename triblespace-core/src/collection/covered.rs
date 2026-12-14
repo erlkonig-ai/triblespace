@@ -186,7 +186,26 @@ impl<S: SnapshotSource> Covered<S> {
         Self::with_identities(inner, None, Some(keyed_host))
     }
 
-    /// The one constructor: the public ones each name a single host.
+    /// A switched node's store: its fold believes the keyed ATTACH records
+    /// `keyed_host` signed, each verified before it is first believed, and
+    /// the MERGEs and legacy ATTACHes of `retained`, the node's retained
+    /// Ed25519 key, on legacy collections only. A MERGE of `retained` on a
+    /// keyed successor, or its ATTACH into a collection attached to one, is
+    /// never believed (DESIGN §4.2, §4.4); which one a collection is comes
+    /// from its descriptor ([`super::coverage::Succession`]), and a record
+    /// whose descriptor is not resident waits for it. `retained` is the
+    /// validated retained key from the node's own key directory, never an
+    /// alias.
+    pub fn with_switched_hosts(
+        inner: S,
+        retained: VerifyingKey,
+        keyed_host: Inline<Handle<SigningPublicKey>>,
+    ) -> Self {
+        Self::with_identities(inner, Some(retained), Some(keyed_host))
+    }
+
+    /// The one constructor: the public ones each name a single host, or
+    /// both for a switched node.
     fn with_identities(
         inner: S,
         host: Option<VerifyingKey>,
@@ -211,8 +230,10 @@ impl<S: SnapshotSource> Covered<S> {
     /// believes, if any.
     ///
     /// A store believes one host's records: an Ed25519 host's MERGEs and
-    /// ATTACHes, or a typed key's keyed ATTACHes. No public constructor names
-    /// both at once:
+    /// ATTACHes, or a typed key's keyed ATTACHes. Only a switched node's
+    /// store names both ([`Self::with_switched_hosts`]), each required, and
+    /// its Ed25519 host is believed on legacy collections only. No public
+    /// constructor takes both as options:
     ///
     /// ```compile_fail
     /// use triblespace_core::collection::covered::Covered;
