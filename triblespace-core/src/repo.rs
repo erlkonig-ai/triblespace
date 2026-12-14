@@ -760,9 +760,34 @@ pub trait BlobStoreList {
     /// Lists all blobs in the repository.
     fn blobs<'a>(&'a self) -> Self::Iter<'a>;
 
+    /// The raw handles of the resident blobs, each once, without their
+    /// storage metadata.
+    ///
+    /// The default projects [`blobs`](Self::blobs). Stores that hold their
+    /// resident set as an index override it, so that a consumer which needs
+    /// only handles (the locator index) reads no record headers.
+    fn blob_handles<'a>(
+        &'a self,
+    ) -> Box<dyn Iterator<Item = Result<[u8; INLINE_LEN], Self::Err>> + 'a> {
+        Box::new(self.blobs().map(|info| info.map(|info| info.handle.raw)))
+    }
+
+    /// The raw handles resident in `self` and not in `old`, as
+    /// [`blobs_diff`](Self::blobs_diff) lists them, without their metadata.
+    /// Like it, a list-only backend may conservatively return every handle.
+    fn blob_handles_diff<'a>(
+        &'a self,
+        old: &Self,
+    ) -> Box<dyn Iterator<Item = Result<[u8; INLINE_LEN], Self::Err>> + 'a> {
+        Box::new(
+            self.blobs_diff(old)
+                .map(|info| info.map(|info| info.handle.raw)),
+        )
+    }
+
     /// Local association of locators with resident handles in this snapshot.
     /// Native snapshots share a lazy immutable index. The fallback enumerates
-    /// storage metadata; it never reads payloads, acquires bytes or publishes.
+    /// resident handles; it never reads payloads, acquires bytes or publishes.
     /// Handles are bearer capabilities: this is not a remote resolver API.
     fn blob_locators(&self) -> Result<crate::blob::locator::BlobLocatorIndex, Self::Err> {
         crate::blob::locator::index(self)

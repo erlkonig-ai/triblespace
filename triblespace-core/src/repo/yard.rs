@@ -1241,6 +1241,24 @@ impl BlobStoreList for YardSnapshot {
         }
     }
 
+    /// The live union's handles: no generation's record header is read.
+    fn blob_handles<'a>(&'a self) -> Box<dyn Iterator<Item = Result<[u8; 32], Self::Err>> + 'a> {
+        Box::new(self.live_set().into_iter().map(Ok))
+    }
+
+    /// The live unions' PATCH difference of [`Self::blobs_diff`], without headers.
+    fn blob_handles_diff<'a>(
+        &'a self,
+        old: &Self,
+    ) -> Box<dyn Iterator<Item = Result<[u8; 32], Self::Err>> + 'a> {
+        Box::new(
+            self.live_set()
+                .difference(&old.live_set())
+                .into_iter()
+                .map(Ok),
+        )
+    }
+
     /// PATCH-level difference across the immutable live unions of two Yard
     /// observations. This keeps locator/publication refresh proportional to
     /// the changed handles instead of relisting both complete inventories.
@@ -1695,6 +1713,41 @@ mod tests {
             let actual = yard.put::<UnknownBlob, _>(blob).unwrap();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn yard_locator_index_reads_no_blob_record_header() {
+        use crate::blob::locator::blob_locator;
+        use crate::repo::pile::BLOB_HEADER_READS;
+
+        let reads = || BLOB_HEADER_READS.with(|reads| reads.get());
+        let (_dir, mut yard) = yard_with(1, YardConfig::default());
+        let first = yard
+            .put::<RawBytes, _>(raw_blob(b"first yard locator blob"))
+            .unwrap();
+        let start = reads();
+        let cold = yard.snapshot().unwrap();
+        assert_eq!(
+            cold.find_blob(blob_locator(first.raw)).unwrap(),
+            Some(first.raw)
+        );
+        assert_eq!(
+            reads() - start,
+            0,
+            "a cold Yard locator build decoded headers"
+        );
+
+        let second = yard
+            .put::<RawBytes, _>(raw_blob(b"second yard locator blob"))
+            .unwrap();
+        let start = reads();
+        let delta = yard.snapshot().unwrap();
+        assert_eq!(
+            delta.find_blob(blob_locator(second.raw)).unwrap(),
+            Some(second.raw)
+        );
+        assert_eq!(reads() - start, 0, "a Yard locator delta decoded headers");
+        drop(cold);
     }
 
     #[test]

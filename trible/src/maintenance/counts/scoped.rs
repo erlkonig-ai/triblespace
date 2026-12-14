@@ -606,3 +606,28 @@ fn append_during_frozen_hop_is_not_absorbed_by_end_baseline() {
     fixture.assert_value_and_support(&[fixture.first_value, new_value], 2);
     fixture.close();
 }
+
+#[test]
+fn opting_out_removes_both_census_reads_per_hop() {
+    let mut fixture = Fixture::new();
+    fixture.warm();
+    let references = references(&fixture);
+    let mut with = State::default();
+    let mut without = State {
+        census: false,
+        ..State::default()
+    };
+    let (a, counted) = pass(&mut fixture, &references, true, &mut with, None);
+    let (b, quiet) = pass(&mut fixture, &references, true, &mut without, None);
+    assert_eq!((a, b), (0, 0));
+    assert_eq!(with.interests(), without.interests());
+    assert_eq!(with.hops.len(), 4);
+    for handle in with.hops.keys() {
+        assert_eq!(
+            counted.selected_calls[handle],
+            quiet.selected_calls.get(handle).copied().unwrap_or(0) + 2
+        );
+    }
+    drop((with, without));
+    fixture.close();
+}

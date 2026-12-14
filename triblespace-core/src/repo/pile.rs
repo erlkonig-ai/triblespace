@@ -566,6 +566,12 @@ thread_local! {
     static COLLECTION_RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Blob record headers decoded from the mapping by this thread.
+    pub(crate) static BLOB_HEADER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn collection_record_at(mmap: &MmapRaw, applied_length: usize, offset: usize) -> CollectionRecord {
     #[cfg(test)]
     COLLECTION_RECORD_READS.with(|reads| reads.set(reads.get() + 1));
@@ -2741,6 +2747,8 @@ fn indexed_blob_header(
     entry: IndexEntry,
     expected: &Inline<Hash<Blake3>>,
 ) -> IndexedBlobHeader {
+    #[cfg(test)]
+    BLOB_HEADER_READS.with(|reads| reads.set(reads.get() + 1));
     assert!(
         entry.record_offset < covered_len,
         "blob index offset lies outside its accepted pile prefix"
@@ -4748,9 +4756,9 @@ impl Iterator for PileBlobStoreIter {
     }
 }
 
-/// Adapter that yields semantic blob information from an occurrence snapshot.
-pub struct PileBlobStoreListIter {
-    snapshot: PileFileSnapshot,
+/// The resident hashes of an occurrence relation, each once, read from its
+/// keys alone: no record header is decoded.
+pub struct PileBlobHandleIter {
     inner: crate::patch::PATCHIntoPrefixSetIterator<
         40,
         32,
@@ -4764,8 +4772,24 @@ pub struct PileBlobStoreListIter {
     old: Option<PileBlobIndex>,
 }
 
-impl Iterator for PileBlobStoreListIter {
-    type Item = Result<BlobInfo, GetBlobError<Infallible>>;
+impl PileBlobHandleIter {
+    fn all(blobs: &PileBlobIndex) -> Self {
+        Self {
+            inner: blobs.clone().into_prefixes(),
+            old: None,
+        }
+    }
+
+    fn new_since(blobs: &PileBlobIndex, old: &PileBlobIndex) -> Self {
+        Self {
+            inner: blobs.difference(old).into_prefixes(),
+            old: Some(old.clone()),
+        }
+    }
+}
+
+impl Iterator for PileBlobHandleIter {
+    type Item = [u8; 32];
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -4773,12 +4797,25 @@ impl Iterator for PileBlobStoreListIter {
             if self.old.as_ref().is_some_and(|old| old.has_prefix(&key)) {
                 continue;
             }
-            let hash = Inline::<Hash<Blake3>>::new(key);
-            let handle = hash.into();
-            return Some(Ok(self.snapshot.unvalidated_blob_info(handle).expect(
-                "key from PATCH iterator must resolve in the same snapshot",
-            )));
+            return Some(key);
         }
+    }
+}
+
+/// Adapter that yields semantic blob information from an occurrence snapshot.
+pub struct PileBlobStoreListIter {
+    snapshot: PileFileSnapshot,
+    handles: PileBlobHandleIter,
+}
+
+impl Iterator for PileBlobStoreListIter {
+    type Item = Result<BlobInfo, GetBlobError<Infallible>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let hash = Inline::<Hash<Blake3>>::new(self.handles.next()?);
+        Some(Ok(self.snapshot.unvalidated_blob_info(hash.into()).expect(
+            "key from PATCH iterator must resolve in the same snapshot",
+        )))
     }
 }
 
@@ -4789,9 +4826,21 @@ impl BlobStoreList for PileFileSnapshot {
     fn blobs(&self) -> Self::Iter<'_> {
         PileBlobStoreListIter {
             snapshot: self.clone(),
-            inner: self.blobs.clone().into_prefixes(),
-            old: None,
+            handles: PileBlobHandleIter::all(&self.blobs),
         }
+    }
+
+    /// The occurrence relation's hash prefixes: no record header is read.
+    fn blob_handles<'a>(&'a self) -> Box<dyn Iterator<Item = Result<[u8; 32], Self::Err>> + 'a> {
+        Box::new(PileBlobHandleIter::all(&self.blobs).map(Ok))
+    }
+
+    /// The PATCH-level difference of [`Self::blobs_diff`], without headers.
+    fn blob_handles_diff<'a>(
+        &'a self,
+        old: &Self,
+    ) -> Box<dyn Iterator<Item = Result<[u8; 32], Self::Err>> + 'a> {
+        Box::new(PileBlobHandleIter::new_since(&self.blobs, &old.blobs).map(Ok))
     }
 
     fn contains_blob<S>(&self, handle: Inline<Handle<S>>) -> Result<bool, Self::Err>
@@ -4814,8 +4863,7 @@ impl BlobStoreList for PileFileSnapshot {
     fn blobs_diff(&self, old: &Self) -> Self::Iter<'_> {
         PileBlobStoreListIter {
             snapshot: self.clone(),
-            inner: self.blobs.difference(&old.blobs).into_prefixes(),
-            old: Some(old.blobs.clone()),
+            handles: PileBlobHandleIter::new_since(&self.blobs, &old.blobs),
         }
     }
 }
@@ -13364,6 +13412,74 @@ mod tests {
 
         assert!(current.blobs_diff(&baseline).next().is_none());
         assert!(baseline.blobs_diff(&current).next().is_none());
+
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn locator_index_reads_no_blob_record_header_cold_or_delta() {
+        use crate::blob::locator::{blob_locator, LocatorCache};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh_empty_pile_path(&dir, "locator-headers.pile");
+        let blob = |payload: &[u8]| {
+            let handle =
+                Blob::<UnknownBlob>::new(Bytes::from_source(payload.to_vec())).get_handle();
+            let hash: Inline<Hash<Blake3>> = handle.into();
+            (hash, payload.to_vec())
+        };
+        let (twice, twice_bytes) = blob(b"a blob that occurs twice");
+        let (kept, kept_bytes) = blob(b"a blob present from the start");
+        let (added, added_bytes) = blob(b"a blob added after the baseline");
+        append_v3_blob_candidate(&path, twice, &twice_bytes, 1);
+        append_v3_blob_candidate(&path, kept, &kept_bytes, 2);
+        let mut pile = Pile::open(&path).unwrap();
+        let before = pile.snapshot().unwrap();
+        let reads = || BLOB_HEADER_READS.with(|reads| reads.get());
+
+        // Positive control: the generic listing does decode headers, so a
+        // zero below is the locator path not reading them, not a dead counter.
+        let start = reads();
+        assert_eq!(before.blobs().count(), 2);
+        assert_eq!(reads() - start, 2);
+
+        let cache: Arc<LocatorCache<PileFileSnapshot>> = Arc::default();
+        let start = reads();
+        let cold = cache.get(&before).unwrap();
+        assert_eq!(
+            reads() - start,
+            0,
+            "a cold locator build decoded blob headers"
+        );
+        assert_eq!(cold.len(), 2);
+        assert_eq!(cold.get(&blob_locator(twice.raw)), Some(&twice.raw));
+        assert_eq!(cold.get(&blob_locator(kept.raw)), Some(&kept.raw));
+
+        // A second occurrence of an old blob and one new blob.
+        append_v3_blob_candidate(&path, twice, &twice_bytes, 3);
+        append_v3_blob_candidate(&path, added, &added_bytes, 4);
+        let after = pile.snapshot().unwrap();
+        assert_eq!(after.blobs.segmented_len(&twice.raw), 2);
+        let changes = after.changes_since(&before);
+        assert!(changes.contains(StoreChanges::BLOBS));
+        let start = reads();
+        let delta = cache.advance(&before, changes).get(&after).unwrap();
+        assert_eq!(reads() - start, 0, "a locator delta decoded blob headers");
+        assert_eq!(delta.len(), 3);
+        assert_eq!(delta.get(&blob_locator(added.raw)), Some(&added.raw));
+        assert_eq!(delta.get(&blob_locator(twice.raw)), Some(&twice.raw));
+        assert_eq!(cache.get(&before).unwrap().len(), 2);
+
+        // The handle listings agree with the generic ones, duplicates once.
+        let handles: BTreeSet<_> = after.blob_handles().map(Result::unwrap).collect();
+        let listed: BTreeSet<_> = after.blobs().map(|info| info.unwrap().handle.raw).collect();
+        assert_eq!(handles, listed);
+        let new: Vec<_> = after
+            .blob_handles_diff(&before)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(new, vec![added.raw]);
+        assert!(before.blob_handles_diff(&after).next().is_none());
 
         pile.close().unwrap();
     }

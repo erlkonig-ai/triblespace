@@ -647,11 +647,12 @@ mod tests {
         kx_loopback(n0_endpoint_builder(ml(byte), &[])).await
     }
 
-    /// An endpoint as every deployed peer before this change builds it:
-    /// the N0 preset alone, which installs rustls's ring provider.
+    /// Model the original ring-only peer explicitly. Iroh 1.7's N0 preset
+    /// enables hybrid key exchange by default, even with the ring backend.
     async fn kx_ring_preset(byte: u8) -> iroh::Endpoint {
         kx_loopback(
             iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+                .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .secret_key(SecretKey::from_bytes(&[byte; 32])),
         )
         .await

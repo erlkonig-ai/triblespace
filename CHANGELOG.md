@@ -68,6 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only. Repairing snapshots forward keyed replay evidence, and a keyed-only
   append wakes a reader of the collection's foundations.
 
+- Allow native maintenance drivers to skip diagnostic record counts with
+  `Driver::without_census()`.
+
 - Expose a read-only live health observer on Peer and NetSender, so callers can
   sample current host observations while reconciliation holds a mutable borrow.
 
