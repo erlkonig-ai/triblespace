@@ -704,3 +704,91 @@ fn work_prepared_elsewhere_is_not_published_onto_a_switched_stores_successor() {
     assert!(seen.successor_attached.is_empty(), "{seen:?}");
     pile.close().unwrap();
 }
+
+/// A descriptor whose own policy links a binding tagged as an ML-DSA-44
+/// quorum is a keyed successor however malformed that binding is (here it
+/// has no threshold, definition or root), even beside an otherwise working
+/// legacy policy: the retained key's legacy COMMITs are still admitted by
+/// that policy, but its MERGE and ATTACH are not believed and maintenance
+/// with it is refused. A tagged entity the descriptor does not link counts
+/// for nothing: that collection stays legacy.
+#[test]
+fn a_linked_malformed_quorum_binding_makes_a_successor_and_an_unlinked_tag_does_not() {
+    use crate::collection::successor::KIND_ML_DSA_44_QUORUM;
+    use crate::collection::successor::{ml_dsa_44_bindings, ml_dsa_44_quorum_roots};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("malformed.pile");
+    std::fs::File::create(&path).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let linked = descriptor::named_with_policies::<SimpleArchive>(
+        "malformed linked binding",
+        legacy_policy().fragment() + entity! { metadata::tag: KIND_ML_DSA_44_QUORUM },
+    );
+    let unlinked = descriptor::named_with_policies::<SimpleArchive>(
+        "unlinked tag",
+        legacy_policy().fragment(),
+    ) + entity! { metadata::tag: KIND_ML_DSA_44_QUORUM };
+    for facts in [linked.facts(), unlinked.facts()] {
+        assert!(ml_dsa_44_quorum_roots(facts).is_empty());
+        assert!(ml_dsa_44_bindings(facts).is_empty());
+    }
+    let malformed = pile.register_collection::<SimpleArchive>(linked).unwrap();
+    let control = pile.register_collection::<SimpleArchive>(unlinked).unwrap();
+    let mut nodes = Vec::new();
+    for (collection, attachment) in [(malformed, 0xD1), (control, 0xD2)] {
+        let attached = pile.attach(collection, simple_to_succinct()).unwrap();
+        let data: Vec<_> = (0..8)
+            .map(|n| {
+                pile.commit(collection, &retained(), document("malformed", n))
+                    .unwrap()
+                    .data()
+            })
+            .collect();
+        let merge = CollectionMerge::sign(
+            &retained(),
+            collection.handle(),
+            data.iter().copied(),
+            marker(attachment),
+        )
+        .unwrap();
+        pile.insert(CollectionRecord::Merge(merge)).unwrap();
+        pile.insert(CollectionRecord::Attach(CollectionAttach::sign(
+            &retained(),
+            attached.handle(),
+            data[0],
+            marker(attachment),
+        )))
+        .unwrap();
+        nodes.push((collection, attached, data));
+    }
+    pile.close().unwrap();
+
+    let mut pile = switched(&path);
+    let snapshot = pile.snapshot().unwrap();
+    for (collection, attached, data) in &nodes {
+        let is_malformed = *collection == malformed;
+        let lineage = BTreeSet::from([collection.handle(), attached.handle()]);
+        let index = snapshot.index(&lineage).unwrap();
+        let frontier: BTreeSet<_> = index.published().frontier(collection.handle()).collect();
+        let attachments = index.published().attachments(attached.handle(), data[0]);
+        if is_malformed {
+            assert_eq!(
+                frontier,
+                data.iter().copied().collect(),
+                "the legacy COMMITs are admitted and the retained MERGE is not believed"
+            );
+            assert!(attachments.is_empty(), "{attachments:?}");
+        } else {
+            assert_eq!(frontier, BTreeSet::from([marker(0xD2)]));
+            assert_eq!(attachments, vec![marker(0xD2)]);
+        }
+    }
+    drop(snapshot);
+    let records = record_count(&mut pile);
+    assert!(matches!(
+        block_on(pile.maintain(malformed, &retained())),
+        Err(CollectionRealizationError::HostMismatch { host: None, .. })
+    ));
+    assert_eq!(record_count(&mut pile), records, "nothing was appended");
+    pile.close().unwrap();
+}

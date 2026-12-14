@@ -1623,3 +1623,65 @@ fn a_switched_index_scopes_its_retained_keys_joins_by_descriptor() {
     assert_eq!(index.stored_joins(), 2);
     assert!(index.published().producers(lost, data(9)).is_empty());
 }
+
+/// An attached collection is the retained key's only when it attaches one
+/// root parent that is legacy, as maintenance and attached reads require
+/// (`bind_attached`). An index of an index is not, however long the chain.
+/// The answer for each collection is the same whichever is asked first, by
+/// one reader.
+#[test]
+fn an_attached_collections_succession_does_not_depend_on_what_was_asked_first() {
+    use crate::collection::succinctarchive_union::simple_to_succinct;
+    use crate::collection::{descriptor, AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
+    use crate::repo::memoryrepo::MemoryRepo;
+    use crate::repo::SnapshotSource;
+
+    let key = signer(1);
+    let mut store = MemoryRepo::default();
+    let root = store
+        .collection(
+            "succession order",
+            CollectionPolicy::new(
+                AdmissionPolicy::direct(key.verifying_key()),
+                AdmissionPolicy::direct(key.verifying_key()),
+            ),
+        )
+        .unwrap();
+    let mut chain = vec![store.attach(root, simple_to_succinct()).unwrap().handle()];
+    for _ in 0..5 {
+        let parent = *chain.last().unwrap();
+        let attached = store
+            .register_collection::<crate::blob::encodings::succinctarchive::SuccinctArchiveBlob>(
+                descriptor::attaching_with(parent, &simple_to_succinct()),
+            )
+            .unwrap();
+        chain.push(attached.handle());
+    }
+    let snapshot = store.snapshot().unwrap();
+    let expected = |collection: CollectionHandle| {
+        if collection == chain[0] {
+            Succession::Legacy
+        } else {
+            Succession::Successor
+        }
+    };
+    let deepest = *chain.last().unwrap();
+    for order in [
+        vec![deepest, chain[0], chain[1], deepest],
+        vec![chain[0], chain[1], deepest, chain[0]],
+    ] {
+        let writers = StoreWriters::new(&snapshot);
+        for collection in order {
+            assert_eq!(
+                writers.succession(collection),
+                expected(collection),
+                "chain position {}",
+                chain.iter().position(|c| *c == collection).unwrap()
+            );
+        }
+    }
+    assert_eq!(
+        StoreWriters::new(&snapshot).succession(root.handle()),
+        Succession::Legacy
+    );
+}
