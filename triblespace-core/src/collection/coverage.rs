@@ -44,6 +44,17 @@
 //! Whether its node is believed is the reader's question, answered by
 //! reaching the node in the parent's lattice; the fold stays collection-local.
 //!
+//! A switched node's index has two identities: a keyed host, whose keyed
+//! ATTACHes it believes after verifying each, and an Ed25519 host, the
+//! node's retained key, whose MERGEs and legacy ATTACHes it believes on
+//! legacy collections only (DESIGN §4.2; §4.4 requires the typed key on
+//! successors). Which collections those are is read from descriptors
+//! ([`RecordAdmission::succession`]): a keyed successor links ML-DSA-44
+//! quorum bindings, and an attached collection is a successor's when its
+//! parent is. Only such an index reads them, and a join or an attachment
+//! whose descriptor is not resident waits on it, like a leaf. An index
+//! with one identity reads no descriptor for a join or an attachment.
+//!
 //! An attached collection has no foundations and no lattice of its own. A
 //! COMMIT, DERIVE or MERGE aimed at one attests nothing and is dropped, not
 //! parked: its descriptor names no policy, so nothing could ever admit it.
@@ -667,6 +678,40 @@ pub trait RecordAdmission {
 
     /// Whether attestations this signer makes about this collection count.
     fn admits(&self, collection: CollectionHandle, signer: Inline<ED25519PublicKey>) -> Admittance;
+
+    /// Whether this collection is a legacy collection or a keyed successor:
+    /// asked only by a switched index ([`CoverageIndex`] with both an
+    /// Ed25519 host and a keyed host), before it believes a MERGE or an
+    /// ATTACH its retained Ed25519 host signed. A single-identity index
+    /// never asks.
+    ///
+    /// The default believes nothing of the retained key: an implementor
+    /// that cannot read descriptors answers [`Succession::Successor`] for
+    /// every collection, which is the keyed host's view alone.
+    fn succession(&self, _collection: CollectionHandle) -> Succession {
+        Succession::Successor
+    }
+}
+
+/// What a collection's descriptor says about who maintains it on a switched
+/// node: the retained Ed25519 key, or the typed key alone.
+///
+/// DESIGN §4.2 lets the retained key maintain legacy collections; §4.4
+/// requires the typed key on successors. A keyed successor is a collection
+/// whose descriptor links ML-DSA-44 quorum bindings
+/// ([`super::successor::ml_dsa_44_quorum_roots`] non-empty). An attached
+/// collection has no policy of its own: it is a successor when the
+/// collection it indexes is, through every parent its descriptor names.
+/// Decided from descriptors only, never from dates or record order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Succession {
+    /// A legacy collection, or one attached to legacy collections only.
+    Legacy,
+    /// A keyed successor, or a collection attached to one.
+    Successor,
+    /// This descriptor, the collection's own or a parent's, is not
+    /// resident or not readable, so the question has no answer yet.
+    Missing(CollectionHandle),
 }
 
 /// What a collection's descriptor says about where it derives from.
@@ -704,6 +749,11 @@ impl RecordAdmission for AdmitEveryRecord {
         _signer: Inline<ED25519PublicKey>,
     ) -> Admittance {
         Admittance::Admitted
+    }
+
+    /// No descriptor names a quorum binding, so nothing is a successor.
+    fn succession(&self, _collection: CollectionHandle) -> Succession {
+        Succession::Legacy
     }
 }
 
@@ -857,7 +907,9 @@ pub struct CoverageIndex {
     /// replay parks records before any admission exists, and one index is
     /// shared by every snapshot and reader of a store, so the key is one
     /// value per store. `None` believes no MERGE: the lattice is its
-    /// foundations and the frontier is all of them.
+    /// foundations and the frontier is all of them. Beside a `keyed_host`
+    /// it is a switched node's retained key, believed on legacy
+    /// collections only.
     host: Option<Inline<ED25519PublicKey>>,
     /// The typed key handle whose keyed ATTACH records this index believes,
     /// after verifying each one, constant for its life. Like `host`, it is
@@ -1407,7 +1459,10 @@ impl CoverageIndex {
                 // its joins: no WRITE check and no descriptor. It reads no
                 // row; whether its node is believed is the reader's
                 // question, answered by reaching the node in the parent.
-                if self.folds(&entry.attestation, entry.signer) {
+                // A switched index asks the descriptors first: its retained
+                // key's attachment counts only on a legacy lineage.
+                if self.folds(&entry.attestation, entry.signer) && self.in_scope(&entry, admission)
+                {
                     self.believe(entry.collection, entry.attestation, Some(entry.signer));
                 }
                 return;
@@ -1437,7 +1492,8 @@ impl CoverageIndex {
                         .remove(&join_key(entry.collection, &edge_key(&entry.attestation)));
                     return;
                 }
-                if self.folds(&entry.attestation, entry.signer) {
+                if self.folds(&entry.attestation, entry.signer) && self.in_scope(&entry, admission)
+                {
                     self.believe(entry.collection, entry.attestation, Some(entry.signer));
                 }
                 return;
@@ -1488,6 +1544,69 @@ impl CoverageIndex {
         self.believe(entry.collection, entry.attestation, Some(entry.signer));
     }
 
+    /// Whether this index is a switched node's: an Ed25519 host, the
+    /// retained key, beside a keyed host. Only such an index scopes its
+    /// Ed25519 host's joins and attachments to legacy collections; a
+    /// single-identity index never asks whose collection it is.
+    fn switched(&self) -> bool {
+        self.host.is_some() && self.keyed_host.is_some()
+    }
+
+    /// Whether a host join or attachment may be believed in its collection:
+    /// always in a single-identity index; in a switched one only on a
+    /// legacy lineage (DESIGN §4.2, §4.4), decided from the descriptors
+    /// ([`RecordAdmission::succession`]). A keyed successor's is refused for
+    /// good, and a join's parked inputs are released. A descriptor that is
+    /// not resident parks the record on it, as a leaf waits for its
+    /// collection's: its arrival re-offers the record, which is decided
+    /// again, and a join keeps its inputs until then.
+    fn in_scope<A: RecordAdmission>(&mut self, entry: &Parked, admission: &A) -> bool {
+        if !self.switched() {
+            return true;
+        }
+        match admission.succession(entry.collection) {
+            Succession::Legacy => true,
+            Succession::Successor => {
+                if matches!(entry.attestation, Attestation::Join { .. }) {
+                    self.fresh_joins
+                        .remove(&join_key(entry.collection, &edge_key(&entry.attestation)));
+                }
+                false
+            }
+            Succession::Missing(descriptor) => {
+                // `attest` decides without parking first, so its join's
+                // inputs are kept here; a join believed already has them
+                // published and needs nothing more.
+                if self.keep_fresh_join(entry.collection, &entry.attestation) {
+                    self.hold(Awaiting::Lineage(descriptor), *entry);
+                }
+                false
+            }
+        }
+    }
+
+    /// The Ed25519 key whose MERGEs and ATTACHes this index believes in
+    /// `collection`, if any: the host, except that a switched index
+    /// believes its retained key's only on a legacy lineage, and names no
+    /// key for a keyed successor or for a collection whose descriptors are
+    /// not all resident. What maintenance checks before it signs, so it
+    /// never publishes what the fold would not believe. A single-identity
+    /// index answers its host without reading anything.
+    pub(crate) fn host_in<A: RecordAdmission>(
+        &self,
+        collection: CollectionHandle,
+        admission: &A,
+    ) -> Option<Inline<ED25519PublicKey>> {
+        let host = self.host?;
+        if !self.switched() {
+            return Some(host);
+        }
+        match admission.succession(collection) {
+            Succession::Legacy => Some(host),
+            Succession::Successor | Succession::Missing(_) => None,
+        }
+    }
+
     fn hold(&mut self, awaiting: Awaiting, entry: Parked) {
         let (waiters, key) = match awaiting {
             Awaiting::Lineage(descriptor) => (&mut self.awaiting_lineage, descriptor.raw),
@@ -1496,8 +1615,10 @@ impl CoverageIndex {
         // The inner map is a persistent root: cloning it is constant time,
         // and `insert` keeps an existing entry, so the same attestation parked
         // twice is held once. `replace` on the outer map, because `insert`
-        // would keep the old inner map. Only a foundation or a leaf is ever
-        // held here: a host join is believed as soon as it is decided.
+        // would keep the old inner map. A foundation or a leaf is held here,
+        // and in a switched index a retained-key join or attachment waiting
+        // on a descriptor; a single-identity host join is believed as soon
+        // as it is decided.
         let mut entries = waiters.get(&key).cloned().unwrap_or_default();
         entries.insert(&Entry::new(&parked_key(&entry)));
         waiters.replace(&Entry::with_value(&key, entries));
@@ -2107,6 +2228,9 @@ pub(crate) struct StoreWriters<'a, R> {
     /// and the definitions that are not resident yet.
     evidence: RefCell<PATCH<32, IdentitySchema, CachedEvidence>>,
     sources: RefCell<PATCH<32, IdentitySchema, SourceResolution>>,
+    /// Per collection, whether it is a legacy collection or a keyed
+    /// successor. Asked by a switched index only; resolved answers only.
+    successions: RefCell<PATCH<32, IdentitySchema, Succession>>,
     /// One answer per (collection, signer) for the life of this reader. A
     /// fold asks once per record and a lattice holds thousands of records per
     /// signer, while the quorum check behind the answer walks and verifies
@@ -2121,6 +2245,7 @@ impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
             reader,
             evidence: RefCell::new(PATCH::new()),
             sources: RefCell::new(PATCH::new()),
+            successions: RefCell::new(PATCH::new()),
             admitted: RefCell::new(PATCH::new()),
         }
     }
@@ -2145,6 +2270,60 @@ impl<'a, R: BlobStoreGet + CapabilityProofRead> StoreWriters<'a, R> {
             Ok(None) => SourceResolution::Root,
             Err(_) => SourceResolution::Missing(collection),
         }
+    }
+
+    /// Whether `collection` is a legacy collection or a keyed successor,
+    /// from its descriptor and, for an attached collection, its parents'
+    /// ([`super::descriptor::parents`]; never the DERIVE source), cached
+    /// once resolved. `depth` bounds a chain of attached parents: attaching
+    /// names one root parent, so a longer chain is refused rather than
+    /// walked.
+    fn succession_at(&self, collection: CollectionHandle, depth: usize) -> Succession {
+        if let Some(cached) = self.successions.borrow().get(&collection.raw) {
+            return *cached;
+        }
+        let resolved = self.read_succession(collection, depth);
+        if !matches!(resolved, Succession::Missing(_)) {
+            self.successions
+                .borrow_mut()
+                .insert(&Entry::with_value(&collection.raw, resolved));
+        }
+        resolved
+    }
+
+    fn read_succession(&self, collection: CollectionHandle, depth: usize) -> Succession {
+        // A descriptor that is absent, or resident and unreadable, answers
+        // nothing, as for the kind: the record waits on it.
+        let Ok(descriptor) = super::api::load_collection_descriptor(self.reader, collection) else {
+            return Succession::Missing(collection);
+        };
+        let facts = descriptor.fragment.facts();
+        if !super::successor::ml_dsa_44_quorum_roots(facts).is_empty() {
+            return Succession::Successor;
+        }
+        let Ok(parents) = super::descriptor::parents(facts) else {
+            return Succession::Missing(collection);
+        };
+        if parents.is_empty() {
+            return Succession::Legacy;
+        }
+        if depth == 0 {
+            return Succession::Successor;
+        }
+        // Legacy only when every parent is: one successor parent decides it
+        // whatever else is missing, and otherwise the first missing
+        // descriptor is what the record waits on.
+        let mut answer = Succession::Legacy;
+        for parent in parents {
+            match self.succession_at(parent, depth - 1) {
+                Succession::Successor => return Succession::Successor,
+                Succession::Missing(missing) if answer == Succession::Legacy => {
+                    answer = Succession::Missing(missing)
+                }
+                _ => {}
+            }
+        }
+        answer
     }
 
     /// Resolve and cache who may WRITE this collection.
@@ -2260,7 +2439,16 @@ impl<R: BlobStoreGet + CapabilityProofRead> RecordAdmission for StoreWriters<'_,
             .insert(&Entry::with_value(&key, answer.clone()));
         answer
     }
+
+    fn succession(&self, collection: CollectionHandle) -> Succession {
+        self.succession_at(collection, ATTACHED_DEPTH)
+    }
 }
+
+/// How many attached parents [`StoreWriters`] follows up to a root before
+/// it refuses the chain: attaching names one root parent, so one suffices;
+/// the margin costs nothing.
+const ATTACHED_DEPTH: usize = 4;
 
 /// Fold one store's whole record set into a coverage index from scratch.
 ///

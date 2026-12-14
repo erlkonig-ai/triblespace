@@ -1458,3 +1458,168 @@ fn store_writers_cache_distinguishes_signers_on_same_collection() {
     );
     assert_eq!(writers_rev.admits(coll, owner_inline), Admittance::Admitted);
 }
+
+/// Two collections' kinds and successions, as a switched index asks them:
+/// every collection a root that admits every signer.
+struct Switched(std::cell::RefCell<std::collections::BTreeMap<CollectionHandle, Succession>>);
+
+impl Switched {
+    fn new(answers: impl IntoIterator<Item = (CollectionHandle, Succession)>) -> Self {
+        Self(std::cell::RefCell::new(answers.into_iter().collect()))
+    }
+
+    fn answer(&self, collection: CollectionHandle, succession: Succession) {
+        self.0.borrow_mut().insert(collection, succession);
+    }
+}
+
+impl RecordAdmission for Switched {
+    fn source(&self, _collection: CollectionHandle) -> SourceResolution {
+        SourceResolution::Root
+    }
+
+    fn admits(
+        &self,
+        _collection: CollectionHandle,
+        _signer: Inline<crate::inline::encodings::ed25519::ED25519PublicKey>,
+    ) -> Admittance {
+        Admittance::Admitted
+    }
+
+    fn succession(&self, collection: CollectionHandle) -> Succession {
+        self.0.borrow()[&collection]
+    }
+}
+
+/// An admission that must never be asked whose a collection is.
+struct NeverAsked;
+
+impl RecordAdmission for NeverAsked {
+    fn source(&self, _collection: CollectionHandle) -> SourceResolution {
+        SourceResolution::Root
+    }
+
+    fn admits(
+        &self,
+        _collection: CollectionHandle,
+        _signer: Inline<crate::inline::encodings::ed25519::ED25519PublicKey>,
+    ) -> Admittance {
+        Admittance::Admitted
+    }
+
+    fn succession(&self, collection: CollectionHandle) -> Succession {
+        panic!("a single-identity index asked whose {collection:?} is")
+    }
+}
+
+fn keyed(byte: u8) -> Inline<Handle<crate::signing::SigningPublicKey>> {
+    Inline::new([byte; 32])
+}
+
+fn legacy_attach(key: u8, attached: CollectionHandle, node: CollectionData) -> CollectionRecord {
+    CollectionRecord::Attach(crate::collection::CollectionAttach::sign(
+        &signer(key),
+        attached,
+        node,
+        data(0xB0),
+    ))
+}
+
+/// A hostless, a legacy and a keyed index fold the same MERGEs and
+/// ATTACHes, the host's and a stranger's, on the attest and the replay
+/// path, and none of them reads a descriptor for it: only a switched index
+/// asks.
+#[test]
+fn a_single_identity_index_never_asks_whose_collection_it_is() {
+    let c = collection(0);
+    let attached = collection(1);
+    let records: Vec<_> = (1..=8)
+        .map(|id| commit(1, c, data(id)))
+        .chain([
+            merge(1, c, &payloads(1..=8), data(9)),
+            merge(2, c, &payloads(1..=8), data(10)),
+            legacy_attach(1, attached, data(1)),
+            legacy_attach(2, attached, data(1)),
+        ])
+        .collect();
+    for (name, fresh) in [
+        ("hostless", CoverageIndex::new()),
+        ("legacy", hosted(1)),
+        ("keyed", CoverageIndex::for_keyed_host(keyed(5))),
+    ] {
+        let mut applied = fresh.clone();
+        let mut parked = fresh;
+        for record in &records {
+            applied.apply(record, &NeverAsked);
+            parked.park_record(record);
+        }
+        parked.resolve(&NeverAsked);
+        let host = name == "legacy";
+        for index in [&applied, &parked] {
+            assert_eq!(
+                index.published().frontier(c).collect::<Vec<_>>(),
+                if host { payloads([9]) } else { payloads(1..=8) },
+                "{name}"
+            );
+            assert_eq!(
+                index.published().attachments(attached, data(1)),
+                if host { vec![data(0xB0)] } else { Vec::new() },
+                "{name}"
+            );
+        }
+    }
+}
+
+/// A switched index believes its retained key's join on a legacy
+/// collection, refuses it on a successor and releases its inputs, and
+/// parks it while the descriptor is missing, keeping the inputs even when
+/// it arrived through `attest`, which parks nothing first.
+#[test]
+fn a_switched_index_scopes_its_retained_keys_joins_by_descriptor() {
+    let legacy = collection(0);
+    let successor = collection(1);
+    let late = collection(2);
+    let lost = collection(3);
+    let admission = Switched::new([
+        (legacy, Succession::Legacy),
+        (successor, Succession::Successor),
+        (late, Succession::Missing(late)),
+        (lost, Succession::Missing(lost)),
+    ]);
+    let mut index = CoverageIndex::with_hosts(Some(public(1)), Some(keyed(5)));
+    for c in [legacy, successor, late, lost] {
+        for id in 1..=8 {
+            index.apply(&commit(1, c, data(id)), &admission);
+        }
+        index.apply(&merge(1, c, &payloads(1..=8), data(9)), &admission);
+    }
+    assert_eq!(
+        index.published().frontier(legacy).collect::<Vec<_>>(),
+        payloads([9])
+    );
+    assert_eq!(
+        index.published().frontier(successor).collect::<Vec<_>>(),
+        payloads(1..=8)
+    );
+    // The legacy join is published; the two waiting ones keep their inputs
+    // apart; the refused one keeps none.
+    assert_eq!(index.stored_joins(), 3);
+    assert_eq!(index.awaiting_lineage_in(late), 1);
+    assert_eq!(index.awaiting_lineage_in(lost), 1);
+
+    // One descriptor lands legacy, the other a successor's.
+    admission.answer(late, Succession::Legacy);
+    admission.answer(lost, Succession::Successor);
+    index.settle(&admission, [late, lost], false);
+    assert_eq!(index.parked(), 0);
+    assert_eq!(
+        index.published().frontier(late).collect::<Vec<_>>(),
+        payloads([9])
+    );
+    assert_eq!(
+        index.published().frontier(lost).collect::<Vec<_>>(),
+        payloads(1..=8)
+    );
+    assert_eq!(index.stored_joins(), 2);
+    assert!(index.published().producers(lost, data(9)).is_empty());
+}

@@ -115,11 +115,14 @@ pub enum CollectionRealizationError {
         /// Repeated target cover in canonical content order.
         cover: Vec<CollectionData>,
     },
-    /// A MERGE was about to be signed with a key whose MERGEs the store
-    /// does not fold: the store was opened with another host, or with none.
-    /// Open it as the maintaining key.
+    /// A MERGE or a legacy ATTACH was about to be signed with a key whose
+    /// records the store does not fold in that collection: the store was
+    /// opened with another host, or with none, or it is a switched node's
+    /// store and the collection is a keyed successor, or attached to one,
+    /// where it folds no Ed25519 key's. Nothing was written. Open it as the
+    /// maintaining key; a successor is maintained with the typed key.
     HostMismatch {
-        /// The key whose MERGEs the store folds, if any.
+        /// The key whose MERGEs the store folds in that collection, if any.
         host: Option<Inline<ED25519PublicKey>>,
         /// The key maintenance signs with.
         signer: Inline<ED25519PublicKey>,

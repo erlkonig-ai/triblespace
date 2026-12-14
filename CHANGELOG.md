@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A switched node's store believes two identities: the typed key H's keyed
+  ATTACHes everywhere, and the retained Ed25519 key's MERGEs and legacy
+  ATTACHes on legacy collections only (DESIGN §4.2, §4.4).
+  `Pile::open_as_switched` and `Covered::with_switched_hosts` open it.
+  Whether a collection is a keyed successor (ML-DSA-44 quorum bindings in
+  its descriptor, or for an attached collection in its parent's) is read
+  from descriptors through `RecordAdmission::succession`, only by such a
+  store; a MERGE or ATTACH whose descriptor is not resident waits for it.
+  Legacy maintenance with the retained key refuses a keyed successor with
+  `HostMismatch { host: None }` before it signs anything, also for work
+  prepared on another store. Single-identity stores read no descriptor for
+  a MERGE or an ATTACH and behave as before.
+
 - A /38 endpoint runs only as the node's provisioned typed ML-DSA-44 key.
   `triblespace_net::identity::load_endpoint_identity` (for embedders),
   `trible pile net sync` and `net identity` refuse an untyped legacy

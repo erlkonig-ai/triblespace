@@ -59,7 +59,7 @@ use crate::repo::{BlobStoreGet, BlobStoreMeta, Store, StoreRead};
 use crate::signing::Signer;
 use crate::trible::Fragment;
 
-use super::coverage::{Coverage, CoverageIndex, CoverageSet, FrontierSet};
+use super::coverage::{Coverage, CoverageIndex, CoverageSet, FrontierSet, StoreWriters};
 use super::exact_derived::{
     data_identity, load_lineage, producer_is_admitted, CollectionRealizationError, Lineage,
     Unfetched,
@@ -655,13 +655,17 @@ fn reads<R: StoreRead>(
 /// believes: the frontier would not move and the carry would report a
 /// stall, or publish the same merges again on every pass. So a mismatch is
 /// an error that names both keys, raised where a merge is about to be
-/// published; a carry with nothing to merge needs no host.
-fn require_host(
+/// published; a carry with nothing to merge needs no host. A switched
+/// store folds its retained key's MERGEs on legacy collections only, so on
+/// a keyed successor it names no host here.
+fn require_host<R: StoreRead>(
+    reader: &R,
     index: &CoverageIndex,
+    collection: CollectionHandle,
     signing_key: &SigningKey,
 ) -> Result<(), CollectionRealizationError> {
     let signer = Inline::new(signing_key.verifying_key().to_bytes());
-    let host = index.host();
+    let host = index.host_in(collection, &StoreWriters::new(reader));
     if host == Some(signer) {
         Ok(())
     } else {
@@ -791,7 +795,7 @@ where
         if round.is_empty() {
             return Ok(());
         }
-        require_host(&index, signing_key)?;
+        require_host(&snapshot, &index, target.handle(), signing_key)?;
         drop(snapshot);
         for group in round {
             attempted.insert(group);
@@ -1182,26 +1186,43 @@ pub(super) enum AttachSigner<'a> {
 }
 
 impl AttachSigner<'_> {
-    /// Refuse a pass whose records the store would not believe.
-    fn check_host(&self, index: &CoverageIndex) -> Result<(), CollectionRealizationError> {
+    /// Refuse a pass into `attached` whose records the store would not
+    /// believe. A switched store believes its retained key's legacy ATTACH
+    /// only into a collection attached to a legacy one, which `reader`'s
+    /// descriptors decide; a single-identity store reads nothing here.
+    fn check_host<R: StoreRead>(
+        &self,
+        reader: &R,
+        index: &CoverageIndex,
+        attached: CollectionHandle,
+    ) -> Result<(), CollectionRealizationError> {
         match self {
             Self::Legacy(signing_key) => {
                 let signer = Inline::new(signing_key.verifying_key().to_bytes());
-                let host = index.host();
+                let host = index.host_in(attached, &StoreWriters::new(reader));
                 if host != Some(signer) {
                     return Err(CollectionRealizationError::HostMismatch { host, signer });
                 }
+                Ok(())
             }
-            Self::Keyed(keyed) => {
-                let signer = keyed.public_key().get_handle();
-                let host = index.keyed_host();
-                if host != Some(signer) {
-                    return Err(CollectionRealizationError::KeyedHostMismatch { host, signer });
-                }
-            }
+            Self::Keyed(keyed) => check_keyed_host(keyed, index),
         }
-        Ok(())
     }
+}
+
+/// Refuse a keyed pass whose records the store would not believe: the
+/// typed key must be the store's keyed host. A keyed ATTACH is believed
+/// on every collection, legacy or successor.
+fn check_keyed_host(
+    keyed: &Signer,
+    index: &CoverageIndex,
+) -> Result<(), CollectionRealizationError> {
+    let signer = keyed.public_key().get_handle();
+    let host = index.keyed_host();
+    if host != Some(signer) {
+        return Err(CollectionRealizationError::KeyedHostMismatch { host, signer });
+    }
+    Ok(())
 }
 
 /// Refuse a keyed pass whose records `store` would not believe, before
@@ -1214,7 +1235,7 @@ pub(super) fn refuse_unbelieved_keyed_signer<S: Store>(
     let snapshot = store
         .snapshot()
         .map_err(|error| CollectionRealizationError::storage("observe the keyed host", error))?;
-    AttachSigner::Keyed(signer).check_host(&index_of(&snapshot, &BTreeSet::new())?)
+    check_keyed_host(signer, &index_of(&snapshot, &BTreeSet::new())?)
 }
 
 /// Persist the image, then sign and publish its keyed ATTACH with the key
@@ -1286,7 +1307,7 @@ where
         // An ATTACH another key signed is believed nowhere: building one here
         // would be work nothing reads. Refused before anything is mapped or
         // fetched; a pass with nothing to attach needs no host.
-        signer.check_host(&index)?;
+        signer.check_host(planning, &index, attached.handle())?;
         let mut siblings = Vec::with_capacity(bound.siblings.len());
         for sibling in &bound.siblings {
             match resident_attachment(planning, &coverage, *sibling, node)? {
@@ -1353,7 +1374,10 @@ impl PreparedAttachmentUpkeep {
             CollectionRealizationError::storage("observe attachment publication host", error)
         })?;
         let scope = BTreeSet::from([self.parent, self.attached]);
-        let host = index_of(&snapshot, &scope)?.host();
+        // The destination's own view: work prepared on another store is
+        // published only where this store would believe it.
+        let host =
+            index_of(&snapshot, &scope)?.host_in(self.attached, &StoreWriters::new(&snapshot));
         let signer = Inline::new(signing_key.verifying_key().to_bytes());
         if signer != self.host {
             return Err(CollectionRealizationError::HostMismatch {
@@ -1398,7 +1422,7 @@ where
     let scope = BTreeSet::from([bound.parent.handle(), attached.handle()]);
     let index = index_of(reader, &scope)?;
     let signer = Inline::new(signing_key.verifying_key().to_bytes());
-    let host = index.host();
+    let host = index.host_in(attached.handle(), &StoreWriters::new(reader));
     if host != Some(signer) {
         return Err(CollectionRealizationError::HostMismatch { host, signer });
     }
