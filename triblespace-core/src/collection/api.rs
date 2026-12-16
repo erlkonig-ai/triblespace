@@ -1436,6 +1436,27 @@ impl<L: CollectionEncoding> Collection<L> {
         })
     }
 
+    /// Copy the linked resource-policy facts for a derivation in this store.
+    ///
+    /// No scalar decoding or admission decision is involved. The definition
+    /// and key blobs stay in this store. Grants still name the original
+    /// resource and do not transfer to the derived collection.
+    pub fn policy_bindings<S>(
+        self,
+        snapshot: &S,
+    ) -> Result<Fragment, CollectionDescriptorError<S::GetError<Infallible>>>
+    where
+        S: BlobStoreGet,
+    {
+        let loaded = load_collection_descriptor(snapshot, self.handle())?;
+        descriptor::policy_bindings(loaded.fragment.facts()).map_err(|source| {
+            CollectionDescriptorError::Invalid {
+                collection: self.handle(),
+                source,
+            }
+        })
+    }
+
     /// Decide whether `subject` is admitted as a writer in this snapshot.
     ///
     /// Open policy admits every subject. A quorum admits the subject only when
@@ -1871,7 +1892,7 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         &mut self,
         source: Collection<T::Source>,
         argument: T::Argument,
-        policy: CollectionPolicy,
+        policy: impl Into<Fragment>,
     ) -> Result<Collection<T>, CollectionRegistrationError<<Self as BlobStorePut>::PutError>>
     where
         T: CollectionDerivation,
@@ -1888,18 +1909,18 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
     /// This lower-level extension point remains available when Rust's orphan
     /// rule prevents either encoding crate from owning the canonical
     /// [`CollectionDerivation`] implementation.
+    /// Pass a [`CollectionPolicy`] or inherit [`Collection::policy_bindings`]
+    /// from a collection in this store.
     fn derive_with<M>(
         &mut self,
         source: Collection<M::Source>,
         mapping: M,
-        policy: CollectionPolicy,
+        policy: impl Into<Fragment>,
     ) -> Result<Collection<M::Target>, CollectionRegistrationError<<Self as BlobStorePut>::PutError>>
     where
         M: DeriveMapping,
     {
-        let descriptor = descriptor::deriving_with(source.handle(), &mapping, policy);
-        // The constructor already supplies the target encoding and both
-        // policies. Only target-specific context may still need checking.
+        let descriptor = descriptor::deriving_with(source.handle(), &mapping, policy.into());
         M::Target::validate_descriptor(&descriptor).map_err(|source| {
             CollectionRegistrationError::WrongType(CollectionTypeError::InvalidDescriptor(source))
         })?;

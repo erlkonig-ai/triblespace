@@ -192,7 +192,7 @@ pub fn root_handle_to_read(name: &str, policy: CollectionPolicy) -> CollectionHa
 pub(crate) fn deriving_with<M>(
     source: CollectionHandle,
     mapping: &M,
-    policy: CollectionPolicy,
+    bindings: Fragment,
 ) -> Fragment
 where
     M: DeriveMapping,
@@ -200,7 +200,7 @@ where
     entity! {
         metadata::tag: KIND_COLLECTION_DESCRIPTOR,
         collection_source: source,
-        resource_policy*: policy.fragment(),
+        resource_policy*: bindings,
         collection_representation*: <M::Target as MetaDescribe>::describe(),
         collection_mapping*: mapping.fragment(),
     }
@@ -399,6 +399,26 @@ pub fn policy(facts: &TribleSet) -> Result<CollectionPolicy, RecordDecodeError> 
         ),
         "collection WRITE capability policy",
     )?;
+    Ok(CollectionPolicy::from_bindings(
+        decode_admission_policy(facts, read)?,
+        decode_admission_policy(facts, write)?,
+        linked_bindings(facts, descriptor),
+    ))
+}
+
+/// Keep the linked binding entities opaque. Their definitions and root keys
+/// remain in the source store, addressed by the handles on those entities.
+pub(super) fn policy_bindings(facts: &TribleSet) -> Result<Fragment, RecordDecodeError> {
+    let bindings = linked_bindings(facts, entity(facts)?);
+    if bindings.exports().next().is_none() {
+        return Err(RecordDecodeError::MissingField(
+            "collection resource policy",
+        ));
+    }
+    Ok(bindings)
+}
+
+fn linked_bindings(facts: &TribleSet, descriptor: Id) -> Fragment {
     let exports: Vec<_> = find!(
         binding: Id,
         pattern!(facts, [{ descriptor @ resource_policy: ?binding }])
@@ -413,11 +433,7 @@ pub fn policy(facts: &TribleSet) -> Result<CollectionPolicy, RecordDecodeError> 
     )
     .map(|(binding, attribute, value)| crate::trible::Trible::force(&binding, &attribute, &value))
     .collect();
-    Ok(CollectionPolicy::from_bindings(
-        decode_admission_policy(facts, read)?,
-        decode_admission_policy(facts, write)?,
-        Fragment::new(exports, binding_facts),
-    ))
+    Fragment::new(exports, binding_facts)
 }
 
 /// Query every supported capability-policy interpretation of a descriptor.

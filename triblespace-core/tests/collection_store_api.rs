@@ -654,6 +654,10 @@ fn custom_capability_grants_and_audiences_do_not_borrow_read_or_write_authority(
     // source proof still cannot authorize the distinct derived resource.
     let copied_policy = source.policy(&after).unwrap();
     let derived = store.derive::<Image>(source, (), copied_policy).unwrap();
+    let inherited = store
+        .derive::<Image>(source, (), source.policy_bindings(&after).unwrap())
+        .unwrap();
+    assert_eq!(inherited.handle(), derived.handle());
     let derived_snapshot = store.snapshot().unwrap();
     assert_eq!(
         collection_action_audience(&derived_snapshot, derived.handle(), delivery_action.id)
@@ -1324,4 +1328,94 @@ fn collection_quorum_needs_support_from_distinct_roots() {
     assert!(collection
         .writer_is_admitted(&store.snapshot().unwrap(), writer.verifying_key())
         .unwrap());
+}
+
+#[test]
+fn derived_bindings_keep_keyed_quorums_and_do_not_mix_sources() {
+    use triblespace_core::{collection::successor, signing::Signer};
+    let mut store = MemoryRepo::default();
+    let a = Signer::ml_dsa_44_from_seed(&[43; 32]).unwrap().public_key();
+    let b = Signer::ml_dsa_44_from_seed(&[44; 32]).unwrap().public_key();
+    for threshold in [1, 2] {
+        let roots = [a.clone(), b.clone()];
+        let read =
+            successor::quorum_binding(entity! { capability_action: ACTION_READ }, roots.clone(), 1)
+                .unwrap();
+        let write = successor::quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            roots,
+            threshold,
+        )
+        .unwrap();
+        let bindings = read + write;
+        let source = store
+            .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+                "source",
+                bindings.clone(),
+            ))
+            .unwrap();
+        let before = store.snapshot().unwrap();
+        let inherited = source.policy_bindings(&before).unwrap();
+        assert_eq!(inherited.facts(), bindings.facts());
+        let target = store.derive::<Image>(source, (), inherited).unwrap();
+        let after = store.snapshot().unwrap();
+        assert_eq!(
+            target.policy_bindings(&after).unwrap().facts(),
+            bindings.facts()
+        );
+        for root in [&a, &b] {
+            assert_eq!(
+                successor::decide_keyed_writer(&after, target.handle(), root.get_handle(), &[]),
+                if threshold == 1 {
+                    QuorumOutcome::Met
+                } else {
+                    QuorumOutcome::Unmet
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn copying_a_keyed_policy_does_not_copy_the_sources_grants() {
+    use triblespace_core::{
+        capability::keyed::KeyedCapabilityProof,
+        collection::successor,
+        signing::{Signer, SigningPublicKey, SigningSignature},
+    };
+    let mut store = MemoryRepo::default();
+    let owner = Signer::ml_dsa_44_from_seed(&[45; 32]).unwrap();
+    let guest = Signer::ml_dsa_44_from_seed(&[46; 32]).unwrap();
+    let subject = store
+        .put::<SigningPublicKey, _>(guest.public_key())
+        .unwrap();
+    let source = store
+        .register_collection::<SimpleArchive>(
+            successor::keyed_private_descriptor("private", &owner.public_key()).unwrap(),
+        )
+        .unwrap();
+    let bindings = source.policy_bindings(&store.snapshot().unwrap()).unwrap();
+    let target = store.derive::<Image>(source, (), bindings).unwrap();
+    for resource in [source.handle(), target.handle()] {
+        let (proof, signature) =
+            KeyedCapabilityProof::new(resource.into(), &owner, write_capability(), subject)
+                .unwrap();
+        store.put::<SigningSignature, _>(signature).unwrap();
+        let reader = store.snapshot().unwrap();
+        for candidate in [source.handle(), target.handle()] {
+            assert_eq!(
+                successor::decide_keyed_writer(
+                    &reader,
+                    candidate,
+                    subject,
+                    std::slice::from_ref(&proof)
+                ),
+                if candidate == resource {
+                    QuorumOutcome::Met
+                } else {
+                    QuorumOutcome::Unmet
+                }
+            );
+        }
+    }
 }

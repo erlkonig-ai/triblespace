@@ -48,6 +48,12 @@ impl PartialEq for CollectionPolicy {
 
 impl Eq for CollectionPolicy {}
 
+impl From<CollectionPolicy> for Fragment {
+    fn from(policy: CollectionPolicy) -> Self {
+        policy.bindings
+    }
+}
+
 impl CollectionPolicy {
     /// State the two standard capability policies explicitly.
     pub fn new(read: AdmissionPolicy, write: AdmissionPolicy) -> Self {
