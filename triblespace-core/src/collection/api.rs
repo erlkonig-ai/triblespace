@@ -2082,18 +2082,37 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Handle<M::Target>: InlineEncoding,
     {
         async move {
+            let (snapshot, _) = self
+                .ensure_attached_keyed_limited_with::<M>(attached, signer, Budget::Full)
+                .await?;
+            Ok(snapshot)
+        }
+    }
+
+    /// Keyed attachment with the same per-pass budget and acquisition retries
+    /// as [`Self::ensure_attached_limited_with`]. Never carries the parent.
+    fn ensure_attached_keyed_limited_with<'a, M>(
+        &'a mut self,
+        attached: Collection<M::Target>,
+        signer: &'a crate::signing::Signer,
+        budget: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        M: AttachMapping,
+        Self: Store + AsyncBlobStoreAcquire + crate::repo::KeyedAttachStore + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
             super::maintenance::refuse_unbelieved_keyed_signer(self, signer)?;
             super::exact_derived::acquire_attached_lineage(self, attached).await?;
-            let _: Progress = super::exact_derived::attach_keyed_acquiring_with::<Self, M>(
-                self,
-                attached,
-                signer,
-                Budget::Full,
+            let progress = super::exact_derived::attach_keyed_acquiring_with::<Self, M>(
+                self, attached, signer, budget,
             )
             .await?;
-            self.snapshot().map_err(|error| {
+            let snapshot = self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("freeze post-attach snapshot", error)
-            })
+            })?;
+            Ok((snapshot, progress))
         }
     }
 

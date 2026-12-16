@@ -474,6 +474,45 @@ fn signing_with_a_key_the_store_does_not_believe_writes_nothing() {
 }
 
 #[test]
+fn keyed_budget_reports_partial_then_complete_across_reopen() {
+    use crate::budget::{Budget, Progress};
+    use crate::collection::CanonicalAttachment;
+    let witness = witness();
+    let host = host_a();
+    let mut pile = Pile::open(&witness.path).unwrap();
+    pile.commit_keyed(
+        witness.successor,
+        &root(),
+        entity! { metadata::name: "second document" },
+    )
+    .unwrap();
+    pile.close().unwrap();
+
+    for (remaining, expected) in [(1, Progress::Partial), (0, Progress::Complete)] {
+        let mut pile = Pile::open_as_keyed(&witness.path, handle(&host)).unwrap();
+        let (snapshot, progress) = block_on(
+            pile.ensure_attached_keyed_limited_with::<CanonicalAttachment<SuccinctArchiveBlob>>(
+                witness.attached,
+                &host,
+                Budget::SourceBytes(0),
+            ),
+        )
+        .unwrap();
+        assert_eq!(progress, expected);
+        assert_eq!(
+            snapshot
+                .attached(witness.attached)
+                .unwrap()
+                .residual()
+                .len(),
+            remaining
+        );
+        drop(snapshot);
+        pile.close().unwrap();
+    }
+}
+
+#[test]
 fn a_second_keyed_pass_publishes_nothing() {
     let witness = witness();
     let a = host_a();
