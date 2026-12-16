@@ -189,7 +189,10 @@ fn per_write_derivation_tracks_each_keyed_owner_and_any_admitted_leaf() {
     for (writer, input) in [(&a, 1), (&b, 2), (&a, 3), (&b, 3)] {
         let (claim, _, _) =
             KeyedCommit::sign(writer, source, data(input), empty_metadata_handle()).unwrap();
-        index.observe_keyed_commit(&claim, QuorumOutcome::Met);
+        index.observe_keyed_foundation(
+            &crate::collection::KeyedFoundation::Commit(claim),
+            QuorumOutcome::Met,
+        );
     }
     let missing = |index: &CoverageIndex, signer: &Signer| {
         let coverage = index.published();
@@ -1437,9 +1440,12 @@ fn the_no_loss_keyed_check_scales_linearly_with_accepted_claims() {
     for size in [1_000usize, 10_000] {
         let mut index = CoverageIndex::with_host(None);
         for claim in &claims[..size] {
-            index.observe_keyed_commit(claim, QuorumOutcome::Met);
+            index.observe_keyed_foundation(
+                &crate::collection::KeyedFoundation::Commit(*claim),
+                QuorumOutcome::Met,
+            );
         }
-        let previous: Vec<KeyedCommit> = index.accepted_keyed_commits_in(into).copied().collect();
+        let previous: Vec<_> = index.accepted_keyed_foundations_in(into).copied().collect();
         assert_eq!(previous.len(), size);
         let start = std::time::Instant::now();
         assert!(!index.lost_keyed_acceptance(into, &previous), "nothing was lost");

@@ -959,7 +959,7 @@ pub struct CoverageIndex {
     fresh_joins: Joins,
     // Collection || exact signed claim fingerprint. The value is determined
     // by the key, so PATCH key equality also compares the exposed claims.
-    accepted_keyed: PATCH<64, IdentitySchema, super::KeyedCommit>,
+    accepted_keyed: PATCH<64, IdentitySchema, super::KeyedFoundation>,
     // Collection || unadmitted claim fingerprint, including missing proofs
     // which do not yet name any missing blob.
     unadmitted_keyed: PATCH<64, IdentitySchema>,
@@ -1916,6 +1916,19 @@ impl CoverageIndex {
         &self,
         collection: CollectionHandle,
     ) -> impl Iterator<Item = &super::KeyedCommit> {
+        self.accepted_keyed_foundations_in(collection)
+            .filter_map(|claim| match claim {
+                super::KeyedFoundation::Commit(c) => Some(c),
+                super::KeyedFoundation::Derive(_) => None,
+            })
+    }
+
+    /// All admitted keyed claims, keeping distinct source locators even
+    /// when their output and signer agree.
+    pub fn accepted_keyed_foundations_in(
+        &self,
+        collection: CollectionHandle,
+    ) -> impl Iterator<Item = &super::KeyedFoundation> {
         self.accepted_keyed
             .entries_under(&collection.raw)
             .map(|(_, claim)| claim)
@@ -1926,7 +1939,7 @@ impl CoverageIndex {
     pub(crate) fn lost_keyed_acceptance(
         &self,
         collection: CollectionHandle,
-        previous: &[super::KeyedCommit],
+        previous: &[super::KeyedFoundation],
     ) -> bool {
         // One lookup per claim: a row is keyed by its collection and the
         // claim's fingerprint, and holds the claim itself.
@@ -2011,33 +2024,33 @@ impl CoverageIndex {
         clear(&mut self.awaiting_keyed_attaches, collection);
     }
 
-    pub(crate) fn observe_keyed_commit(
+    pub(crate) fn observe_keyed_foundation(
         &mut self,
-        commit: &super::KeyedCommit,
+        claim: &super::KeyedFoundation,
         decision: QuorumOutcome<super::successor::AdmissionDependency>,
     ) {
         use super::successor::AdmissionDependency;
-        let collection = commit.collection();
-        let key = row_key(collection, Inline::new(commit.fingerprint().raw()));
+        let collection = claim.collection();
+        let key = row_key(collection, Inline::new(claim.fingerprint().raw()));
         match decision {
             QuorumOutcome::Met => {
-                self.accepted_keyed
-                    .insert(&Entry::with_value(&key, *commit));
+                self.accepted_keyed.insert(&Entry::with_value(&key, *claim));
                 // Publish ownership even if this payload already has support
                 // through a different author. Like the support itself, it is
                 // rebuilt when a re-decision loses an accepted claim.
                 self.published.keyed_owners.insert(&Entry::new(&triple(
                     collection.raw,
-                    commit.data().raw,
-                    commit.public_key().raw,
+                    claim.data().raw,
+                    claim.public_key().raw,
                 )));
-                self.believe(
-                    collection,
-                    Attestation::Foundation {
-                        data: commit.data(),
+                let attestation = match claim {
+                    super::KeyedFoundation::Commit(c) => Attestation::Foundation { data: c.data() },
+                    super::KeyedFoundation::Derive(d) => Attestation::Leaf {
+                        locator: d.input(),
+                        output: d.output(),
                     },
-                    None,
-                );
+                };
+                self.believe(collection, attestation, None);
             }
             QuorumOutcome::Unmet => self.unadmitted_keyed.insert(&Entry::new(&key)),
             QuorumOutcome::Undefined(dependencies) => {

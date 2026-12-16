@@ -2,7 +2,8 @@
 //! The caller supplies its local blob reader and a portable v6 proof forest.
 
 use super::{
-    descriptor, CollectionHandle, KeyedCommit, KeyedCommitVerificationError, ACTION_WRITE,
+    descriptor, CollectionHandle, KeyedCommit, KeyedCommitVerificationError, KeyedFoundation,
+    ACTION_WRITE,
 };
 use crate::blob::{encodings::simplearchive::SimpleArchive, Blob, IntoBlob, TryFromBlob};
 use crate::capability::keyed::{
@@ -155,13 +156,14 @@ pub fn decide_write<R: BlobStoreGet>(
     commit: &KeyedCommit,
     proofs: &[KeyedCapabilityProof],
 ) -> QuorumOutcome<AdmissionDependency> {
-    if commit.collection() != collection {
+    let claim = KeyedFoundation::Commit(*commit);
+    if claim.collection() != collection {
         return Decision::Unmet;
     }
-    if let Err(decision) = write_signature(blobs, commit) {
+    if let Err(decision) = write_signature(blobs, &claim) {
         return decision;
     }
-    decide_signed_write(blobs, collection, commit, proofs)
+    decide_signed_write(blobs, collection, &claim, proofs)
 }
 
 /// The signature half of [`decide_write`]: `Ok` when the claim's signature
@@ -171,18 +173,18 @@ pub fn decide_write<R: BlobStoreGet>(
 /// as those blobs stay readable.
 pub(crate) fn write_signature<R: BlobStoreGet>(
     blobs: &R,
-    commit: &KeyedCommit,
+    claim: &KeyedFoundation,
 ) -> Result<(), Decision> {
-    match commit.verified_scheme(blobs) {
+    match claim.verified_scheme(blobs) {
         Ok(scheme) if scheme == SCHEME_ML_DSA_44.raw() => Ok(()),
         Err(KeyedCommitVerificationError::KeyUnavailable) => {
             Err(Decision::Undefined(vec![AdmissionDependency::Key(
-                commit.public_key(),
+                claim.public_key(),
             )]))
         }
         Err(KeyedCommitVerificationError::SignatureUnavailable) => {
             Err(Decision::Undefined(vec![AdmissionDependency::Signature(
-                commit.signature(),
+                claim.signature(),
             )]))
         }
         _ => Err(Decision::Unmet),
@@ -195,19 +197,19 @@ pub(crate) fn write_signature<R: BlobStoreGet>(
 pub(crate) fn decide_signed_write<R: BlobStoreGet>(
     blobs: &R,
     collection: CollectionHandle,
-    commit: &KeyedCommit,
+    claim: &KeyedFoundation,
     proofs: &[KeyedCapabilityProof],
 ) -> Decision {
-    if commit.collection() != collection {
+    if claim.collection() != collection {
         return Decision::Unmet;
     }
     decide_action(
         blobs,
         collection,
-        commit.public_key(),
+        claim.public_key(),
         ACTION_WRITE,
         proofs,
-        AdmissionKind::KeyedCommit,
+        AdmissionKind::KeyedFoundation,
     )
 }
 
@@ -264,7 +266,7 @@ pub fn decide_keyed_writer<R: BlobStoreGet>(
                 signer,
                 ACTION_WRITE,
                 proofs,
-                AdmissionKind::KeyedCommit,
+                AdmissionKind::KeyedFoundation,
             )
         }
         Err(KeyedProofError::UnavailableKey(k)) => {
@@ -277,7 +279,7 @@ pub fn decide_keyed_writer<R: BlobStoreGet>(
 #[derive(Clone, Copy)]
 enum AdmissionKind {
     AuthenticatedPeer,
-    KeyedCommit,
+    KeyedFoundation,
 }
 
 fn binding_invokes<R: BlobStoreGet>(

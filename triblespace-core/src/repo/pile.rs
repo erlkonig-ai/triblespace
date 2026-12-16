@@ -3536,6 +3536,7 @@ impl super::StoreSnapshot for PileFileSnapshot {
         if !Arc::ptr_eq(&self.record_origin, &previous.record_origin)
             || previous.collection_records != self.collection_records
             || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
+            || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Derive)
             || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach)
         {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
@@ -3565,6 +3566,7 @@ impl super::StoreSnapshot for PileFileSnapshot {
                     .collection_records
                     .shares_root(&previous.collection_records)
                     || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
+                    || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Derive)
                     || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach));
             // Enumeration subsumes record lookups, but a coverage read also
             // depends on late key and signature blobs and capability proofs.
@@ -3580,7 +3582,7 @@ impl super::StoreSnapshot for PileFileSnapshot {
                     }
                     // Keyed claims are foundations of their collection too.
                     CollectionRecordSelector::Foundations(collection) => {
-                        native_changed |= self.keyed_commits_changed(previous, collection);
+                        native_changed |= self.keyed_foundations_changed(previous, collection);
                     }
                     _ => {}
                 }

@@ -1472,3 +1472,96 @@ fn named_collections_include_keyed_commit_and_keyed_attach_only_collections() {
     drop(snapshot);
     reopened.close().unwrap();
 }
+
+#[test]
+fn keyed_derive_requires_target_write_and_the_matching_descriptor_kind() {
+    use crate::collection::{test_support::TestImage, SourceLocator};
+    use crate::repo::pile::Pile;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("derived");
+    std::fs::File::create(&path).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let author = Signer::ml_dsa_44_from_seed(&[81; 32]).unwrap();
+    let root = Signer::ml_dsa_44_from_seed(&[82; 32]).unwrap();
+    let write = |signer: &Signer| {
+        quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [signer.public_key()],
+            1,
+        )
+        .unwrap()
+    };
+    let source =
+        pile.register_collection::<SimpleArchive>(
+            descriptor::named_with_policies::<SimpleArchive>("source", write(&author)),
+        )
+        .unwrap();
+    let target = pile
+        .derive::<TestImage>(source, (), write(&root))
+        .unwrap()
+        .handle();
+    let locator = SourceLocator::of([19; 32]);
+    let output = Inline::new([20; 32]);
+    let (claim, key, signature) = KeyedDerive::sign(&author, target, locator, output).unwrap();
+    pile.put::<SigningPublicKey, _>(key).unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    let before = pile.snapshot().unwrap();
+    pile.insert_keyed_derive(&claim).unwrap();
+    let pending = pile.snapshot().unwrap();
+    let mut deps = StoreDependencies::default();
+    deps.records
+        .insert(CollectionRecordSelector::Foundations(target));
+    assert_eq!(
+        pending.changes_for(&before, &deps),
+        StoreChanges::COLLECTION_RECORDS
+    );
+    assert_eq!(
+        pending.changes_since(&before),
+        StoreChanges::COLLECTION_RECORDS
+    );
+    pile.insert_keyed_derive(&claim).unwrap();
+    assert_eq!(
+        pile.snapshot().unwrap().changes_since(&pending),
+        StoreChanges::NONE
+    );
+    assert_eq!(pending.keyed_derives(target).unwrap(), [claim]);
+    assert_eq!(pending.coverage_index().unadmitted_keyed_in(target), 1);
+    assert!(!pending
+        .coverage_index()
+        .published()
+        .has_leaf(target, locator));
+    // Both authors are legitimate writers here, but the record kinds are reversed.
+    let (wrong, _, sig) = KeyedDerive::sign(&author, source.handle(), locator, output).unwrap();
+    pile.put::<SigningSignature, _>(sig).unwrap();
+    pile.insert_keyed_derive(&wrong).unwrap();
+    let (wrong, _, sig) = KeyedCommit::sign(&root, target, output, Inline::new([21; 32])).unwrap();
+    pile.put::<SigningSignature, _>(sig).unwrap();
+    pile.insert_keyed_commit(&wrong).unwrap();
+    let (proof, signature) = KeyedCapabilityProof::new(
+        target.into(),
+        &root,
+        write_capability(),
+        author.public_key().get_handle(),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+    let after = pile.snapshot().unwrap();
+    let index = after.coverage_index();
+    assert!(index.published().has_leaf(target, locator));
+    assert!(!index.published().has_leaf(source.handle(), locator));
+    assert_eq!(
+        index
+            .accepted_keyed_foundations_in(target)
+            .copied()
+            .collect::<Vec<_>>(),
+        [KeyedFoundation::Derive(claim)]
+    );
+    assert_eq!(index.unadmitted_keyed_in(target), 1);
+    assert_eq!(index.unadmitted_keyed_in(source.handle()), 1);
+    assert!(!index
+        .published()
+        .owned_by_key(target, output, root.public_key().get_handle()));
+    drop((before, pending, after));
+    pile.close().unwrap();
+}

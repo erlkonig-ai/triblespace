@@ -887,6 +887,81 @@ impl KeyedCommit {
     }
 }
 
+/// A keyed assertion of a root member or a derived leaf. The signed kind
+/// determines what the fourth field means, even before admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyedFoundation {
+    Commit(KeyedCommit),
+    Derive(KeyedDerive),
+}
+
+impl KeyedFoundation {
+    /// Collection whose WRITE policy applies.
+    pub fn collection(&self) -> CollectionHandle {
+        match self {
+            Self::Commit(c) => c.collection(),
+            Self::Derive(d) => d.target(),
+        }
+    }
+
+    /// The member asserted by this claim.
+    pub fn data(&self) -> CollectionData {
+        match self {
+            Self::Commit(c) => c.data(),
+            Self::Derive(d) => d.output(),
+        }
+    }
+
+    /// Claimed writer, before any signature or policy decision.
+    pub fn public_key(&self) -> Inline<Handle<SigningPublicKey>> {
+        match self {
+            Self::Commit(c) => c.public_key(),
+            Self::Derive(d) => d.public_key(),
+        }
+    }
+
+    /// Detached signature handle.
+    pub fn signature(&self) -> Inline<Handle<SigningSignature>> {
+        match self {
+            Self::Commit(c) => c.signature(),
+            Self::Derive(d) => d.signature(),
+        }
+    }
+
+    /// Exact signed claim identity, including its kind.
+    pub fn fingerprint(&self) -> CollectionRecordFingerprint {
+        match self {
+            Self::Commit(c) => c.fingerprint(),
+            Self::Derive(d) => d.fingerprint(),
+        }
+    }
+
+    /// Structural dependencies only. A source locator is never a blob handle.
+    pub fn blob_references(&self) -> impl Iterator<Item = Inline<Handle<UnknownBlob>>> {
+        let metadata = match self {
+            Self::Commit(c) => Some(c.metadata().transmute()),
+            Self::Derive(_) => None,
+        };
+        [
+            self.collection().transmute(),
+            Handle::<UnknownBlob>::from_hash(self.data()),
+        ]
+        .into_iter()
+        .chain(metadata)
+        .chain([self.public_key().transmute(), self.signature().transmute()])
+    }
+
+    pub(crate) fn verified_scheme<B: BlobStoreGet>(
+        &self,
+        blobs: &B,
+    ) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
+        match self {
+            Self::Commit(c) => c.verified_scheme(blobs),
+            Self::Derive(d) => verify_keyed(&d.to_bytes(), blobs),
+        }
+    }
+}
+
 /// A signed leaf mapping a source locator to an output in a derived collection.
 /// As in [`CollectionDerive`], the descriptor names the mapping and source.
 /// The locator is signed but never a request for the source bytes.
@@ -2341,7 +2416,7 @@ fn equation_transcript<const N: usize>(
     transcript
 }
 
-fn collection_record_fingerprint(bytes: &[u8]) -> CollectionRecordFingerprint {
+pub(crate) fn collection_record_fingerprint(bytes: &[u8]) -> CollectionRecordFingerprint {
     CollectionRecordFingerprint::from_raw(Blake3::digest(bytes))
 }
 

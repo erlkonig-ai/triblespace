@@ -1,4 +1,4 @@
-//! Keyed publication and indexed replay. Both keyed kinds use the native
+//! Keyed publication and indexed replay. The keyed records use the native
 //! envelope and retain its conservative opaque-frame rewrite semantics.
 
 use super::{
@@ -12,12 +12,11 @@ use crate::capability::keyed::{
 };
 use crate::capability::CapabilityResource;
 use crate::collection::records::{
-    KEYED_ATTACH_BYTES_LEN, KEYED_COMMIT_BYTES_LEN, KIND_COLLECTION_KEYED_ATTACH,
-    KIND_COLLECTION_KEYED_COMMIT,
+    KIND_COLLECTION_KEYED_ATTACH, KIND_COLLECTION_KEYED_COMMIT, KIND_COLLECTION_KEYED_DERIVE,
 };
 use crate::collection::{
-    Collection, CollectionData, CollectionHandle, KeyedAttach, KeyedCommit,
-    PreparedCollectionCommit,
+    Collection, CollectionData, CollectionHandle, KeyedAttach, KeyedCommit, KeyedDerive,
+    KeyedFoundation, PreparedCollectionCommit,
 };
 use crate::inline::Inline;
 use crate::patch::{Entry, PATCH};
@@ -37,12 +36,15 @@ pub(super) type KeyedFrameIndex = PATCH<65, FrameSchema, (usize, usize)>;
 #[derive(Clone, Copy)]
 pub(super) enum KeyedFrameKind {
     Commit,
+    Derive,
     Proof,
     /// A keyed ATTACH, indexed by its attached collection.
     Attach,
 }
 
 impl KeyedFrameKind {
+    const ALL: [Self; 4] = [Self::Commit, Self::Derive, Self::Proof, Self::Attach];
+
     fn prefix(self, resource: &[u8; 32]) -> [u8; 33] {
         let mut prefix = [0; 33];
         prefix[0] = self as u8;
@@ -67,6 +69,7 @@ pub(super) fn index_keyed_frame(
 ) {
     let kind = match kind {
         super::OpaqueKind::Described(KIND_COLLECTION_KEYED_COMMIT) => KeyedFrameKind::Commit,
+        super::OpaqueKind::Described(KIND_COLLECTION_KEYED_DERIVE) => KeyedFrameKind::Derive,
         super::OpaqueKind::Described(KEYED_CAPABILITY_PROOF_MAGIC) => KeyedFrameKind::Proof,
         super::OpaqueKind::Described(KIND_COLLECTION_KEYED_ATTACH) => KeyedFrameKind::Attach,
         _ => return,
@@ -181,6 +184,11 @@ impl PileFile {
         self.append_successor_body(&commit.to_bytes())
     }
 
+    /// Retain the exact derived claim. As with COMMIT, admission happens on read.
+    pub fn insert_keyed_derive(&mut self, derive: &KeyedDerive) -> Result<(), SuccessorWriteError> {
+        self.append_successor_body(&derive.to_bytes())
+    }
+
     /// Sign and append a keyed ATTACH: `signer`'s statement that
     /// `attachment` indexes `node` of `attached`'s parent. The key and
     /// signature blobs precede the record. The attachment's own bytes are the
@@ -264,16 +272,20 @@ impl PileFileSnapshot {
     /// AUTH resources alone do not introduce collections. Use [`Self::keyed_commits`]
     /// to decode the distinct claims for each handle; neither operation admits them.
     pub fn keyed_commit_collections(&self) -> Vec<CollectionHandle> {
+        self.resources_of(KeyedFrameKind::Commit)
+    }
+
+    fn resources_of(&self, kind: KeyedFrameKind) -> Vec<CollectionHandle> {
         let mut collections = Vec::new();
         self.keyed_frames
-            .infixes(&[KeyedFrameKind::Commit as u8], |resource: &[u8; 32]| {
+            .infixes(&[kind as u8], |resource: &[u8; 32]| {
                 collections.push(Inline::new(*resource));
             });
         collections
     }
 
     /// Every collection any record in this snapshot names, in handle order:
-    /// the legacy record index, keyed ATTACH frames and keyed COMMIT frames.
+    /// the legacy record index, keyed ATTACH frames and keyed foundations.
     ///
     /// This is the operator's question "which collections does this pile
     /// name?", for listing and lookup. Naming is not trust: no frame is read
@@ -291,6 +303,7 @@ impl PileFileSnapshot {
             self.collection_records.collections().into_iter().collect();
         collections.extend(self.keyed_attach_collections());
         collections.extend(self.keyed_commit_collections());
+        collections.extend(self.resources_of(KeyedFrameKind::Derive));
         collections.into_iter().collect()
     }
 
@@ -298,12 +311,7 @@ impl PileFileSnapshot {
     /// order, whoever signed it. Naming is not trust: no frame is read and
     /// nothing is verified.
     pub(crate) fn keyed_attach_collections(&self) -> Vec<CollectionHandle> {
-        let mut collections = Vec::new();
-        self.keyed_frames
-            .infixes(&[KeyedFrameKind::Attach as u8], |resource: &[u8; 32]| {
-                collections.push(Inline::new(*resource));
-            });
-        collections
+        self.resources_of(KeyedFrameKind::Attach)
     }
 
     /// Read distinct keyed COMMIT claims for this exact collection in
@@ -313,24 +321,48 @@ impl PileFileSnapshot {
         &self,
         collection: CollectionHandle,
     ) -> Result<Vec<KeyedCommit>, ReadError> {
-        let mut commits = BTreeMap::new(); // This read only, keyed by exact fingerprint.
-        self.visit_keyed_bodies(KeyedFrameKind::Commit, &collection.raw, |offset, body| {
+        self.read_keyed_records(
+            KeyedFrameKind::Commit,
+            collection,
+            KeyedCommit::from_bytes_trusted,
+        )
+    }
+
+    /// Distinct keyed DERIVE claims for this target, before admission.
+    pub fn keyed_derives(&self, target: CollectionHandle) -> Result<Vec<KeyedDerive>, ReadError> {
+        self.read_keyed_records(
+            KeyedFrameKind::Derive,
+            target,
+            KeyedDerive::from_bytes_trusted,
+        )
+    }
+
+    fn read_keyed_records<const N: usize, T>(
+        &self,
+        kind: KeyedFrameKind,
+        collection: CollectionHandle,
+        decode: impl Fn(&[u8; N]) -> Result<T, crate::collection::RecordDecodeError>,
+    ) -> Result<Vec<T>, ReadError> {
+        let mut records = BTreeMap::new();
+        self.visit_keyed_bodies(kind, &collection.raw, |offset, body| {
             let corrupt = || ReadError::CorruptPile {
                 valid_length: offset,
             };
-            if !has_minimal_span(body, KEYED_COMMIT_BYTES_LEN) {
+            if !has_minimal_span(body, N) {
                 return Err(corrupt());
             }
-            let (record, padding) = body.split_at(KEYED_COMMIT_BYTES_LEN);
+            let (record, padding) = body.split_at(N);
             if padding.iter().any(|byte| *byte != 0) {
                 return Err(corrupt());
             }
-            let commit = KeyedCommit::from_bytes_trusted(record.try_into().expect("fixed size"))
-                .map_err(|_| corrupt())?;
-            commits.insert(commit.fingerprint().raw(), commit);
+            let value = decode(record.try_into().expect("fixed size")).map_err(|_| corrupt())?;
+            records.insert(
+                crate::collection::collection_record_fingerprint(record).raw(),
+                value,
+            );
             Ok(())
         })?;
-        Ok(commits.into_values().collect())
+        Ok(records.into_values().collect())
     }
 
     /// Read distinct keyed ATTACH records for this exact attached collection
@@ -341,24 +373,11 @@ impl PileFileSnapshot {
         &self,
         attached: CollectionHandle,
     ) -> Result<Vec<KeyedAttach>, ReadError> {
-        let mut records = BTreeMap::new(); // This read only, keyed by exact fingerprint.
-        self.visit_keyed_bodies(KeyedFrameKind::Attach, &attached.raw, |offset, body| {
-            let corrupt = || ReadError::CorruptPile {
-                valid_length: offset,
-            };
-            if !has_minimal_span(body, KEYED_ATTACH_BYTES_LEN) {
-                return Err(corrupt());
-            }
-            let (record, padding) = body.split_at(KEYED_ATTACH_BYTES_LEN);
-            if padding.iter().any(|byte| *byte != 0) {
-                return Err(corrupt());
-            }
-            let record = KeyedAttach::from_bytes_trusted(record.try_into().expect("fixed size"))
-                .map_err(|_| corrupt())?;
-            records.insert(record.fingerprint().raw(), record);
-            Ok(())
-        })?;
-        Ok(records.into_values().collect())
+        self.read_keyed_records(
+            KeyedFrameKind::Attach,
+            attached,
+            KeyedAttach::from_bytes_trusted,
+        )
     }
 
     fn visit_keyed_bodies(
@@ -390,12 +409,19 @@ impl PileFileSnapshot {
             .shares_prefix(&before.keyed_frames, &[kind as u8])
     }
 
-    /// Whether `collection`'s keyed COMMIT claims differ from `before`'s.
-    pub(super) fn keyed_commits_changed(&self, before: &Self, collection: CollectionHandle) -> bool {
-        !self.keyed_frames.shares_prefix(
-            &before.keyed_frames,
-            &KeyedFrameKind::Commit.prefix(&collection.raw),
-        )
+    /// Whether either kind of foundation changed for this collection.
+    pub(super) fn keyed_foundations_changed(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> bool {
+        [KeyedFrameKind::Commit, KeyedFrameKind::Derive]
+            .into_iter()
+            .any(|kind| {
+                !self
+                    .keyed_frames
+                    .shares_prefix(&before.keyed_frames, &kind.prefix(&collection.raw))
+            })
     }
 
     pub(super) fn keyed_coverage_changes(
@@ -403,12 +429,8 @@ impl PileFileSnapshot {
         before: &Self,
         collection: CollectionHandle,
     ) -> StoreChanges {
-        let commit = KeyedFrameKind::Commit.prefix(&collection.raw);
         let mut changes = StoreChanges::NONE;
-        if !self
-            .keyed_frames
-            .shares_prefix(&before.keyed_frames, &commit)
-        {
+        if self.keyed_foundations_changed(before, collection) {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
         // A keyed ATTACH is believed once its key and signature blobs read,
@@ -421,7 +443,12 @@ impl PileFileSnapshot {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
         let proof = KeyedFrameKind::Proof.prefix(&collection.raw);
-        if self.keyed_frames.has_prefix(&commit)
+        if self
+            .keyed_frames
+            .has_prefix(&KeyedFrameKind::Commit.prefix(&collection.raw))
+            || self
+                .keyed_frames
+                .has_prefix(&KeyedFrameKind::Derive.prefix(&collection.raw))
             || self.keyed_frames.has_prefix(&proof)
             || self.keyed_frames.has_prefix(&attach)
         {
@@ -440,7 +467,7 @@ impl PileFileSnapshot {
 }
 
 impl PileFileSnapshot {
-    /// Resources whose keyed COMMIT, proof or ATTACH frames differ from
+    /// Resources whose keyed foundation, proof or ATTACH frames differ from
     /// `before`'s, blob residency aside. `None` across independent
     /// observations, whose frame indexes share no structure to compare.
     pub(super) fn keyed_record_collections(
@@ -457,24 +484,14 @@ impl PileFileSnapshot {
         // Scratch for this observation: a resource changed in either.
         let mut resources = BTreeSet::new();
         for frames in [&self.keyed_frames, &before.keyed_frames] {
-            for kind in [
-                KeyedFrameKind::Commit,
-                KeyedFrameKind::Proof,
-                KeyedFrameKind::Attach,
-            ] {
+            for kind in KeyedFrameKind::ALL {
                 frames.infixes(&[kind as u8], |resource: &[u8; 32]| {
                     resources.insert(*resource);
                 });
             }
         }
         for resource in resources {
-            let changed = [
-                KeyedFrameKind::Commit,
-                KeyedFrameKind::Proof,
-                KeyedFrameKind::Attach,
-            ]
-            .into_iter()
-            .any(|kind| {
+            let changed = KeyedFrameKind::ALL.into_iter().any(|kind| {
                 !self
                     .keyed_frames
                     .shares_prefix(&before.keyed_frames, &kind.prefix(&resource))
@@ -496,11 +513,7 @@ impl PileFileSnapshot {
         }
         // Scratch for this observation: proofs may precede every COMMIT.
         let mut resources = BTreeSet::new();
-        for kind in [
-            KeyedFrameKind::Commit,
-            KeyedFrameKind::Proof,
-            KeyedFrameKind::Attach,
-        ] {
+        for kind in KeyedFrameKind::ALL {
             self.keyed_frames
                 .infixes(&[kind as u8], |resource: &[u8; 32]| {
                     resources.insert(*resource);
@@ -521,10 +534,19 @@ impl PileFileSnapshot {
         &self,
         collection: CollectionHandle,
     ) -> Result<crate::collection::covered::KeyedReplayEvidence, ReadError> {
-        let commits = self.keyed_commits(collection)?;
+        let claims = self
+            .keyed_commits(collection)?
+            .into_iter()
+            .map(KeyedFoundation::Commit)
+            .chain(
+                self.keyed_derives(collection)?
+                    .into_iter()
+                    .map(KeyedFoundation::Derive),
+            )
+            .collect();
         let proofs = self.keyed_proofs(collection.into())?;
         let attaches = self.keyed_attaches(collection)?;
-        Ok((commits, proofs, attaches))
+        Ok((claims, proofs, attaches))
     }
 }
 

@@ -554,9 +554,12 @@ fn write_signature_refuses_a_valid_signature_under_a_key_that_is_not_ml_dsa_44()
         ed_claim.verified_scheme(blobs).unwrap(),
         crate::signing::SCHEME_ED25519.raw()
     );
-    assert_eq!(write_signature(blobs, &ml_claim), Ok(()));
     assert_eq!(
-        write_signature(blobs, &ed_claim),
+        write_signature(blobs, &crate::collection::KeyedFoundation::Commit(ml_claim)),
+        Ok(())
+    );
+    assert_eq!(
+        write_signature(blobs, &crate::collection::KeyedFoundation::Commit(ed_claim)),
         Err(QuorumOutcome::Unmet),
         "a valid Ed25519 signature is no write signature"
     );

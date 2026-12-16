@@ -369,7 +369,14 @@ mod tests {
 
         let snapshot = store.snapshot().unwrap();
         let (claims, proofs, attaches) = snapshot.keyed_replay_evidence(collection).unwrap();
-        assert_eq!((claims, proofs.len(), attaches.len()), (vec![commit], 0, 0));
+        assert_eq!(
+            (claims, proofs.len(), attaches.len()),
+            (
+                vec![crate::collection::KeyedFoundation::Commit(commit)],
+                0,
+                0
+            )
+        );
         let mut changed = snapshot.keyed_replay_collections(None);
         changed.sort();
         changed.dedup();

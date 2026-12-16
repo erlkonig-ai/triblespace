@@ -11,7 +11,7 @@
 //! `held(C)` is every readable blob reachable from C's *roots*: its *seeds*
 //! and the memberships peers reported (below). The seeds are the blobs C's
 //! replicated records name: the descriptor, each COMMIT's data and metadata
-//! archive, keyed COMMIT keys/signatures, each DERIVE's output, and the
+//! archive, keyed foundation keys/signatures, each DERIVE's output, and the
 //! operands named by the proofs C's authorization evidence keeps ([`validate_proof_evidence`], the
 //! predicate the sync host applies: over C from one of C's policy roots; a
 //! proof whose collection descriptor arrives later is judged on its arrival).
@@ -623,14 +623,13 @@ fn proof_seeds<T: HeldSource>(
     for &collection in collections {
         // A keyed ATTACH is a host's local index, like a legacy ATTACH: its
         // records seed nothing.
-        let (commits, proofs, _) = snapshot.keyed_replay_evidence(collection).map_err(|_| ())?;
+        let (claims, proofs, _) = snapshot.keyed_replay_evidence(collection).map_err(|_| ())?;
         // A claim's dependencies belong to raw inventory before admission,
         // just like legacy COMMITs. No blob is read while observing the store.
-        for commit in commits {
+        for claim in claims {
             found.seeds.extend(
-                commit
+                claim
                     .blob_references()
-                    .into_iter()
                     .map(|handle| (collection, handle.raw)),
             );
         }

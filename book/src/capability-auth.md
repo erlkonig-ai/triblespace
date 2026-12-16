@@ -299,6 +299,20 @@ Use each accepted claim's own `data()` and `metadata()` as acquisition roots.
 An admitted data node does not authorize another claim with a different signer
 or metadata on the same node.
 
+For a derived collection, `Pile::insert_keyed_derive` retains a signed
+`KeyedDerive` frame. A snapshot lists these raw claims with
+`keyed_derives(target)`. The coverage index admits a DERIVE only when the
+target descriptor names a source and the signer has WRITE on the target.
+A root accepts COMMIT instead. An attached index accepts neither.
+`accepted_keyed_foundations_in(collection)` exposes both kinds of admitted
+claim. The COMMIT-only readers retain their narrower meaning.
+
+A DERIVE signs the source locator and the output hash. Its locator identifies
+which input the writer processed. Two such claims can have distinct locators
+and the same output. Replay preserves both. The locator does not request
+the source bytes. The target descriptor, output, key and signature are the
+four direct blob references. This describes local Pile replay only.
+
 For an unadmitted claim, `awaited_keyed_blobs_in(collection)` names only the
 currently missing authority or verification operands. A cold collection first
 needs its descriptor. Once it is known to be a root, the operands come directly

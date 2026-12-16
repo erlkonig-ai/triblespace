@@ -413,7 +413,10 @@ impl crate::collection::covered::RecordDelta for MemoryStoreSnapshot {
         collection: crate::collection::CollectionHandle,
     ) -> Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
         Ok((
-            crate::repo::KeyedCommitRead::keyed_commits(self, collection)?,
+            crate::repo::KeyedCommitRead::keyed_commits(self, collection)?
+                .into_iter()
+                .map(crate::collection::KeyedFoundation::Commit)
+                .collect(),
             self.keyed_proofs(collection.into())?,
             // This backend retains no keyed ATTACH records.
             Vec::new(),

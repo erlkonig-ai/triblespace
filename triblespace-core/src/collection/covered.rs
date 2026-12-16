@@ -52,14 +52,14 @@ use super::coverage::{Coverage, CoverageIndex, RecordAdmission, SourceResolution
 use super::held::{HeldBlobs, HeldIndex, HeldRead, HeldSource, HeldStore, HeldView, HeldWork};
 use super::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionStore,
-    CoverageRead, KeyedAttach, KeyedCommit,
+    CoverageRead, KeyedAttach, KeyedCommit, KeyedFoundation,
 };
 
 /// Exact keyed claims, proof candidates and keyed ATTACH records for a
 /// collection in one observation. A keyed ATTACH belongs to the collection
 /// it attaches.
 pub type KeyedReplayEvidence = (
-    Vec<KeyedCommit>,
+    Vec<KeyedFoundation>,
     Vec<KeyedCapabilityProof>,
     Vec<KeyedAttach>,
 );
@@ -147,7 +147,7 @@ struct Memo {
     settled: PATCH<32, IdentitySchema>,
     keyed_settled: PATCH<32, IdentitySchema>,
     /// Fingerprints of keyed records whose signatures this memo's lineage
-    /// verified: keyed ATTACH records, and keyed COMMIT records whose key is
+    /// verified: keyed ATTACH records, and keyed foundations whose key is
     /// ML-DSA-44. A record names its key and signature blobs by content
     /// hash, and its fingerprint is the hash of all its bytes, so one
     /// fingerprint fixes the transcript, the key and the signature, and a
@@ -463,7 +463,7 @@ where
                 for collection in carried.difference(&current) {
                     if memo
                         .index
-                        .accepted_keyed_commits_in(*collection)
+                        .accepted_keyed_foundations_in(*collection)
                         .next()
                         .is_some()
                         || !memo
@@ -838,10 +838,10 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
             evidence.push((collection, self.inner.keyed_replay_evidence(collection)?));
         }
         let mut lost = false;
-        for (collection, (commits, proofs, attaches)) in evidence {
-            let accepted: Vec<super::KeyedCommit> = memo
+        for (collection, (claims, proofs, attaches)) in evidence {
+            let accepted: Vec<KeyedFoundation> = memo
                 .index
-                .accepted_keyed_commits_in(collection)
+                .accepted_keyed_foundations_in(collection)
                 .copied()
                 .collect();
             let attached = memo.index.accepted_keyed_attaches_in(collection);
@@ -879,7 +879,7 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                 memo.index.believe_keyed_attach(attach);
             }
             lost |= memo.index.lost_keyed_attach(collection, &attached);
-            if commits.is_empty() {
+            if claims.is_empty() {
                 lost |= !accepted.is_empty();
                 // A collection with keyed ATTACH records stays settled until
                 // its keyed evidence changes, so a repeated read verifies
@@ -891,34 +891,33 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                 continue;
             }
             let source = writers.source(collection);
-            for commit in commits {
+            for claim in claims {
                 use super::successor::{decide_signed_write, write_signature, AdmissionDependency};
                 use crate::capability::QuorumOutcome;
-                let decision = match source {
+                let decision = match (source, &claim) {
                     // The signature is checked once per lineage; authority
                     // is decided again every time, against current proofs.
-                    SourceResolution::Root => {
-                        let fingerprint = commit.fingerprint().raw();
+                    (SourceResolution::Root, KeyedFoundation::Commit(_))
+                    | (SourceResolution::Derived(_), KeyedFoundation::Derive(_)) => {
+                        let fingerprint = claim.fingerprint().raw();
                         let signed = if memo.verified_keyed.get(&fingerprint).is_some() {
                             Ok(())
                         } else {
-                            write_signature(&self.inner, &commit).map(|()| {
+                            write_signature(&self.inner, &claim).map(|()| {
                                 memo.verified_keyed.insert(&Entry::new(&fingerprint));
                             })
                         };
                         match signed {
-                            Ok(()) => {
-                                decide_signed_write(&self.inner, collection, &commit, &proofs)
-                            }
+                            Ok(()) => decide_signed_write(&self.inner, collection, &claim, &proofs),
                             Err(decision) => decision,
                         }
                     }
-                    SourceResolution::Missing(handle) => {
+                    (SourceResolution::Missing(handle), _) => {
                         QuorumOutcome::Undefined(vec![AdmissionDependency::Descriptor(handle)])
                     }
                     _ => QuorumOutcome::Unmet,
                 };
-                memo.index.observe_keyed_commit(&commit, decision);
+                memo.index.observe_keyed_foundation(&claim, decision);
             }
             lost |= memo.index.lost_keyed_acceptance(collection, &accepted);
             memo.keyed_settled.insert(&Entry::new(&collection.raw));

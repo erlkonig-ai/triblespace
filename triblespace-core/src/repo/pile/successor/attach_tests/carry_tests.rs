@@ -341,3 +341,84 @@ fn a_carried_eager_index_drops_a_claim_after_two_origin_changes() {
     drop((older, copied, newer));
     close(carried.into_inner());
 }
+
+#[test]
+fn keyed_derive_carry_tracks_the_locator_even_when_the_output_and_owner_stay() {
+    use crate::collection::{test_support::TestImage, KeyedDerive, SourceLocator};
+    let dir = tempfile::tempdir().unwrap();
+    let [bare, first, second] = ["bare", "first", "second"].map(|s| dir.path().join(s));
+    std::fs::File::create(&bare).unwrap();
+    let mut pile = Pile::open(&bare).unwrap();
+    let source = pile
+        .collection(
+            "source",
+            crate::collection::private_policy(SigningKey::from_bytes(&[9; 32]).verifying_key()),
+        )
+        .unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [root().public_key()],
+        1,
+    )
+    .unwrap();
+    let target = pile
+        .derive::<TestImage>(source, (), binding)
+        .unwrap()
+        .handle();
+    pile.close().unwrap();
+    let [a, b] = [1, 2].map(|i| SourceLocator::of([i; 32]));
+    let output = Inline::new([42; 32]);
+    for (path, locator) in [(&first, a), (&second, b)] {
+        std::fs::copy(&bare, path).unwrap();
+        let mut pile = Pile::open(path).unwrap();
+        let (claim, key, signature) = KeyedDerive::sign(&root(), target, locator, output).unwrap();
+        pile.put::<SigningPublicKey, _>(key).unwrap();
+        pile.insert_keyed_derive(&claim).unwrap();
+        let waiting = pile.snapshot().unwrap();
+        assert_eq!(
+            waiting.coverage_index().awaited_keyed_blobs_in(target),
+            BTreeSet::from([claim.signature().transmute()])
+        );
+        pile.put::<SigningSignature, _>(signature).unwrap();
+        let admitted = pile.snapshot().unwrap();
+        assert!(admitted
+            .coverage_index()
+            .published()
+            .has_leaf(target, locator));
+        assert!(!waiting
+            .coverage_index()
+            .published()
+            .has_leaf(target, locator));
+        drop((waiting, admitted));
+        pile.close().unwrap();
+    }
+    for (replacement, expect_b) in [(&second, true), (&bare, false)] {
+        let mut carried = Covered::new(switching(&first, replacement));
+        let older = carried.snapshot().unwrap();
+        assert!(older.coverage_index().published().has_leaf(target, a));
+        assert!(older.keyed_commits(target).unwrap().is_empty());
+        assert!(older.keyed_commit_collections().is_empty());
+        assert!(older.named_collections().contains(&target));
+        carried.current = 1;
+        let newer = carried.snapshot().unwrap();
+        let index = newer.coverage_index();
+        let mut fresh = Pile::open(replacement).unwrap();
+        assert_eq!(
+            index.published(),
+            fresh.snapshot().unwrap().coverage_index().published()
+        );
+        fresh.close().unwrap();
+        assert!(!index.published().has_leaf(target, a));
+        assert_eq!(index.published().has_leaf(target, b), expect_b);
+        assert_eq!(
+            index
+                .published()
+                .owned_by_key(target, output, handle(&root())),
+            expect_b
+        );
+        assert_eq!(index.accepted_keyed_commits_in(target).count(), 0);
+        assert!(older.coverage_index().published().has_leaf(target, a));
+        drop((older, newer));
+        close(carried.into_inner());
+    }
+}
