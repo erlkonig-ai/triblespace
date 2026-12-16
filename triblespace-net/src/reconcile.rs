@@ -604,7 +604,7 @@ fn hydration_references(
     references.into_iter()
 }
 
-/// The handles a collection's keyed COMMIT claims contribute to the
+/// The handles a collection's keyed foundations contribute to the
 /// hydration roots: what admission still waits to read for the claims it has
 /// not decided, and the references of each claim it accepted. A claim held
 /// back contributes only the blobs admission names; a data node that some
@@ -619,7 +619,7 @@ fn keyed_hydration_references(
         .map(|handle| handle.raw)
         .chain(
             index
-                .accepted_keyed_commits_in(collection)
+                .accepted_keyed_foundations_in(collection)
                 .flat_map(|claim| claim.blob_references())
                 .map(|handle| handle.raw),
         )
@@ -638,7 +638,7 @@ fn keyed_evidence(
         .map(|handle| handle.raw)
         .chain(
             index
-                .accepted_keyed_commits_in(collection)
+                .accepted_keyed_foundations_in(collection)
                 .flat_map(|claim| [claim.public_key().raw, claim.signature().raw]),
         )
         .collect()
@@ -1598,6 +1598,66 @@ mod tests {
         {
             Ok(source.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn keyed_derive_hydrates_only_after_its_signature_arrives() {
+        use triblespace_core::capability::capability_action;
+        use triblespace_core::collection::successor::quorum_binding;
+        use triblespace_core::collection::{
+            ACTION_WRITE, AdmissionPolicy, CollectionPolicy, CollectionStoreExt, KeyedDerive,
+            SourceLocator,
+        };
+        use triblespace_core::macros::entity;
+        use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let mut pile = Pile::open(path.path()).unwrap();
+        let author = Signer::ml_dsa_44_from_seed(&[65; 32]).unwrap();
+        let source = pile
+            .collection(
+                "mirror source",
+                CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open),
+            )
+            .unwrap();
+        let write = quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [author.public_key()],
+            1,
+        )
+        .unwrap();
+        let target = pile.derive_with(source, Mirror, write).unwrap().handle();
+        let output = [66; 32];
+        let (claim, key, signature) = KeyedDerive::sign(
+            &author,
+            target,
+            SourceLocator::of([67; 32]),
+            Inline::new(output),
+        )
+        .unwrap();
+        pile.put::<SigningPublicKey, _>(key).unwrap();
+        pile.insert_keyed_derive(&claim).unwrap();
+        let pending = Hydration::new()
+            .advance(&pile.snapshot().unwrap(), &[target])
+            .await
+            .unwrap();
+        assert_eq!(pending.missing, hash_patch([claim.signature().raw]));
+
+        pile.put::<SigningSignature, _>(signature).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let admitted = pending.advance(&snapshot, &[target]).await.unwrap();
+        assert_eq!(admitted.missing, hash_patch([output]));
+        let evidence = [claim.public_key().raw, claim.signature().raw];
+        assert_eq!(
+            hash_patch(keyed_evidence(&snapshot.coverage_index(), target)),
+            hash_patch(evidence),
+        );
+        assert_eq!(
+            admitted.roots,
+            hash_patch([target.raw, output, evidence[0], evidence[1]]),
+        );
+        drop((snapshot, admitted));
+        pile.close().unwrap();
     }
 
     /// Payload eligibility is per record and per kind, not per owned node.
