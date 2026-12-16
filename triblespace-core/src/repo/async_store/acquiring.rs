@@ -17,12 +17,13 @@ use std::time::Instant;
 use futures::future::{AbortHandle, Abortable, Either, Pending, Shared};
 use futures::FutureExt;
 
+use crate::capability::{keyed::KeyedCapabilityProof, CapabilityResource};
 use crate::collection::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector,
 };
 use crate::inline::encodings::hash::Handle;
 use crate::inline::InlineEncoding;
-use crate::repo::{BlobStoreGet, BlobStoreList, CapabilityProofRead, ReadFailure};
+use crate::repo::{BlobStoreGet, BlobStoreList, CapabilityProofRead, KeyedProofRead, ReadFailure};
 
 #[cfg(test)]
 mod tests;
@@ -285,6 +286,21 @@ impl<S: CapabilityProofRead> CapabilityProofRead for AcquiringReader<S> {
         id: crate::capability::CapabilityProofId,
     ) -> Result<Option<crate::capability::CapabilityProof>, Self::ProofsError> {
         self.frozen.proof(id)
+    }
+}
+
+impl<S: KeyedProofRead> KeyedProofRead for AcquiringReader<S> {
+    type KeyedProofsError = S::KeyedProofsError;
+
+    fn keyed_proofs(
+        &self,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+        self.frozen.keyed_proofs(resource)
+    }
+
+    fn keyed_proof_resources(&self) -> Result<Vec<CapabilityResource>, Self::KeyedProofsError> {
+        self.frozen.keyed_proof_resources()
     }
 }
 

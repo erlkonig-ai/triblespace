@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Acquiring readers now expose keyed capability proofs from their frozen snapshot.
+  Fetching a missing blob does not admit newer proofs.
+
 - A switched node's store believes two identities: the typed key H's keyed
   ATTACHes everywhere, and the retained Ed25519 key's MERGEs and legacy
   ATTACHes on legacy collections only (DESIGN §4.2, §4.4).

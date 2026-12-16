@@ -283,6 +283,21 @@ mod tests {
         observed.insert_keyed_proof(&proof).unwrap();
         let repeated = observed.snapshot().unwrap();
         assert_eq!(repeated.changes_since(&after), StoreChanges::NONE);
+        #[cfg(feature = "object-store")]
+        {
+            use crate::repo::async_store::AcquiringReader;
+            let rt = std::sync::Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            );
+            let old = AcquiringReader::new(before, rt.clone());
+            let new = AcquiringReader::new(after, rt);
+            assert!(old.keyed_proof_resources().unwrap().is_empty());
+            assert!(old.keyed_proofs(resource).unwrap().is_empty());
+            assert_eq!(new.keyed_proof_resources().unwrap(), [resource]);
+            assert_eq!(new.keyed_proofs(resource).unwrap(), [proof.clone()]);
+        }
         assert_eq!(repeated.keyed_proofs(resource).unwrap(), [proof]);
     }
 
