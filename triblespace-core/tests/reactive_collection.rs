@@ -328,6 +328,71 @@ fn uncertain_commit_and_flush_retry_identical_batch_and_signer() {
 }
 
 #[test]
+fn keyed_retry_stays_pinned_even_across_a_later_admission_refusal() {
+    use triblespace_core::reactive::collection::{Author, Publisher};
+
+    // Model an ambiguous insertion followed by a temporary loss of proof.
+    // No second author may even attempt this batch, regardless of scheme.
+    struct Refusing(Author, bool);
+    impl Publisher<MemoryRepo> for Refusing {
+        type Commit = ();
+        fn author(&self) -> Author {
+            self.0
+        }
+        fn publish_batch(
+            &self,
+            _: &mut MemoryRepo,
+            _: Collection<SimpleArchive>,
+            _: Fragment,
+        ) -> Result<(), PublishError> {
+            if self.1 {
+                Err(PublishError::Commit(io::Error::other("uncertain").into()))
+            } else {
+                Err(PublishError::Unadmitted)
+            }
+        }
+    }
+
+    let (mut store, key, root, anchor) = setup();
+    let (rule, input, out) = (id(), id(), id());
+    let mut facts = TribleSet::new();
+    copy_rule(&mut facts, rule, input, out);
+    edge(&mut facts, id(), input, id());
+    let (_, control) = reading(anchor, &[rule], &[]);
+    store
+        .commit(root, &key, Fragment::from(facts) + control)
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let mut env = CollectionEnvironment::new(root, anchor);
+    env.observe(&snapshot).unwrap();
+    env.advance(10, &snapshot).unwrap();
+    let pending = env.unpublished().clone();
+    let first = Author::Keyed(Inline::new([1; 32]));
+    let second = Author::Keyed(Inline::new([2; 32]));
+    assert!(matches!(
+        env.publish(&mut store, &Refusing(second, false)),
+        Err(PublishError::Unadmitted)
+    ));
+    assert!(matches!(
+        env.publish(&mut store, &Refusing(first, true)),
+        Err(PublishError::Commit(_))
+    ));
+    assert!(matches!(
+        env.publish(&mut store, &Refusing(first, false)),
+        Err(PublishError::Unadmitted)
+    ));
+    assert!(matches!(
+        env.publish(&mut store, &Refusing(second, false)),
+        Err(PublishError::DifferentSigner)
+    ));
+    assert!(matches!(
+        env.publish(&mut store, &key),
+        Err(PublishError::DifferentSigner)
+    ));
+    assert_eq!(env.unpublished(), &pending);
+}
+
+#[test]
 fn incomplete_view_and_shrinking_support_never_erase_held_facts() {
     let (mut store, key, root, anchor) = setup();
     let (_, f) = reading(anchor, &[], &[]);

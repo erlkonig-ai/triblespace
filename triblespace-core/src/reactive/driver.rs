@@ -26,7 +26,9 @@ use crate::repo::{
     BlobStorePut, SnapshotSource, StorageFlush, StoreDependencies, StoreRead, StoreSnapshot,
 };
 
-use super::collection::{AdvanceError, CollectionEnvironment, ObserveError, PublishError};
+use super::collection::{
+    AdvanceError, CollectionEnvironment, ObserveError, PublishError, Publisher,
+};
 use super::Progress;
 
 type Cause = Box<dyn StdError + Send + Sync>;
@@ -76,12 +78,12 @@ pub enum Outcome {
 }
 
 #[derive(Debug)]
-pub struct Step {
+pub struct Step<C = CollectionCommit> {
     pub outcome: Outcome,
     /// Firings of chunks that returned; a failed chunk's earlier firings are
     /// published but not counted.
     pub firings: usize,
-    pub commits: Vec<CollectionCommit>,
+    pub commits: Vec<C>,
 }
 
 /// Failures the driver does not retry by itself.
@@ -116,19 +118,19 @@ impl StdError for DriverError {
 
 /// One environment, its signer, and the read-set of its last settled step.
 /// Disposable: dropping it loses nothing that the store does not already hold.
-pub struct CollectionDriver<T> {
+pub struct CollectionDriver<T, P = SigningKey> {
     environment: CollectionEnvironment,
-    signer: SigningKey,
+    signer: P,
     bounds: Bounds,
     /// The last step's snapshot and read-set, kept only once it settled.
     settled: Option<(T, StoreDependencies)>,
 }
 
-impl<T: StoreSnapshot> CollectionDriver<T> {
+impl<T: StoreSnapshot, P> CollectionDriver<T, P> {
     pub fn new(
         root: Collection<blobencodings::SimpleArchive>,
         anchor: Id,
-        signer: SigningKey,
+        signer: P,
         bounds: Bounds,
     ) -> Self {
         Self {
@@ -150,9 +152,10 @@ impl<T: StoreSnapshot> CollectionDriver<T> {
     }
 
     /// Settle any earlier batch, then step if the last read-set may have changed.
-    pub fn poll<S>(&mut self, store: &mut S) -> Result<Step, DriverError>
+    pub fn poll<S>(&mut self, store: &mut S) -> Result<Step<P::Commit>, DriverError>
     where
         S: SnapshotSource<Snapshot = T> + BlobStorePut + CollectionStore + StorageFlush,
+        P: Publisher<S>,
         T: StoreRead,
         AdvanceError<
             <ObservedStore<T> as BlobStoreGet>::GetError<
@@ -192,10 +195,11 @@ impl<T: StoreSnapshot> CollectionDriver<T> {
         &mut self,
         store: &mut S,
         reader: &ObservedStore<T>,
-        step: &mut Step,
+        step: &mut Step<P::Commit>,
     ) -> Result<Outcome, DriverError>
     where
         S: SnapshotSource<Snapshot = T> + BlobStorePut + CollectionStore + StorageFlush,
+        P: Publisher<S>,
         T: StoreRead,
         AdvanceError<
             <ObservedStore<T> as BlobStoreGet>::GetError<
@@ -231,9 +235,10 @@ impl<T: StoreSnapshot> CollectionDriver<T> {
         }
     }
 
-    fn publish<S>(&mut self, store: &mut S, step: &mut Step) -> Result<(), DriverError>
+    fn publish<S>(&mut self, store: &mut S, step: &mut Step<P::Commit>) -> Result<(), DriverError>
     where
         S: SnapshotSource<Snapshot = T> + BlobStorePut + CollectionStore + StorageFlush,
+        P: Publisher<S>,
         T: StoreRead,
     {
         if let Some(commit) = self

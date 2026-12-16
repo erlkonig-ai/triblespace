@@ -123,6 +123,59 @@ impl<E: StdError + 'static> StdError for AdvanceError<E> {
     }
 }
 
+/// The signing identity pinned across uncertain publication attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Author {
+    Legacy(VerifyingKey),
+    Keyed(crate::capability::keyed::Principal),
+}
+
+/// Publish through the host's admission and signing path. The environment
+/// owns flushing and retry. A publisher must report any failure after
+/// attempting insertion as Commit, even if insertion may have succeeded.
+pub trait Publisher<S> {
+    type Commit;
+    fn author(&self) -> Author;
+    fn publish_batch(
+        &self,
+        store: &mut S,
+        root: Collection<blobencodings::SimpleArchive>,
+        batch: Fragment,
+    ) -> Result<Self::Commit, PublishError>;
+}
+
+impl<S> Publisher<S> for SigningKey
+where
+    S: SnapshotSource + BlobStorePut + CollectionStore,
+    S::Snapshot: StoreRead,
+{
+    type Commit = CollectionCommit;
+
+    fn author(&self) -> Author {
+        Author::Legacy(self.verifying_key())
+    }
+
+    fn publish_batch(
+        &self,
+        store: &mut S,
+        root: Collection<blobencodings::SimpleArchive>,
+        batch: Fragment,
+    ) -> Result<CollectionCommit, PublishError> {
+        let snapshot = store
+            .snapshot()
+            .map_err(|e| PublishError::Snapshot(Box::new(e)))?;
+        if !root
+            .writer_is_admitted(&snapshot, self.verifying_key())
+            .map_err(|e| PublishError::Admission(Box::new(e)))?
+        {
+            return Err(PublishError::Unadmitted);
+        }
+        store
+            .commit(root, self, batch)
+            .map_err(|e| PublishError::Commit(Box::new(e)))
+    }
+}
+
 /// Disposable continuation state over one durable root fact collection.
 ///
 /// On restart construct a new adapter and observe the current complete frame.
@@ -137,7 +190,7 @@ pub struct CollectionEnvironment {
     reading: Option<Resolution>,
     selected: PATCH<16, IdentitySchema, ()>,
     pending: Fragment,
-    signer: Option<VerifyingKey>,
+    signer: Option<Author>,
 }
 
 impl CollectionEnvironment {
@@ -253,36 +306,25 @@ impl CollectionEnvironment {
     /// Admit the writer, insert the exact batch, and explicitly flush. Keep the
     /// same fragment and signer after either commit or flush failure. Visibility
     /// in a later snapshot is not evidence that an uncertain flush succeeded.
-    pub fn publish<S>(
+    pub fn publish<S: StorageFlush, P: Publisher<S>>(
         &mut self,
         store: &mut S,
-        signer: &SigningKey,
-    ) -> Result<Option<CollectionCommit>, PublishError>
-    where
-        S: SnapshotSource + BlobStorePut + CollectionStore + StorageFlush,
-        S::Snapshot: StoreRead,
-    {
+        signer: &P,
+    ) -> Result<Option<P::Commit>, PublishError> {
         if self.pending.is_empty() {
             return Ok(None);
         }
-        let subject = signer.verifying_key();
+        let subject = signer.author();
         if self.signer.is_some_and(|previous| previous != subject) {
             return Err(PublishError::DifferentSigner);
         }
-        let snapshot = store
-            .snapshot()
-            .map_err(|e| PublishError::Snapshot(Box::new(e)))?;
-        if !self
-            .root
-            .writer_is_admitted(&snapshot, subject)
-            .map_err(|e| PublishError::Admission(Box::new(e)))?
-        {
-            return Err(PublishError::Unadmitted);
+        let result = signer.publish_batch(store, self.root, self.pending.clone());
+        // A refusal before insertion leaves a fresh batch unbound. Never
+        // clear a previous pin on a failed re-admission.
+        if result.is_ok() || matches!(result, Err(PublishError::Commit(_))) {
+            self.signer = Some(subject);
         }
-        self.signer = Some(subject);
-        let commit = store
-            .commit(self.root, signer, self.pending.clone())
-            .map_err(|e| PublishError::Commit(Box::new(e)))?;
+        let commit = result?;
         store
             .flush()
             .map_err(|e| PublishError::Flush(Box::new(e)))?;
