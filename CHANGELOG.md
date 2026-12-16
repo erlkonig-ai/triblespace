@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A prepared collection batch now retains its last keyed signature. Retrying
+  the same write after a lost acknowledgement reuses the signed record.
+
 - Acquiring readers now expose keyed capability proofs from their frozen snapshot.
   Fetching a missing blob does not admit newer proofs.
 

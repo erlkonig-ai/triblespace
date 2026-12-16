@@ -2474,19 +2474,7 @@ pub trait KeyedCommitStoreExt: BlobStorePut + crate::repo::KeyedCommitStore + Si
             <Self as crate::repo::KeyedCommitStore>::KeyedCommitInsertError,
         >,
     > {
-        let (data, metadata) = PreparedCollectionCommit::from_fragment(fragment)
-            .store_dependencies(self)
-            .map_err(KeyedCommitWriteError::Blob)?;
-        let (commit, key, signature) =
-            crate::collection::KeyedCommit::sign(signer, collection.handle(), data, metadata)
-                .map_err(KeyedCommitWriteError::Sign)?;
-        self.put::<crate::signing::SigningPublicKey, _>(key)
-            .map_err(KeyedCommitWriteError::Blob)?;
-        self.put::<crate::signing::SigningSignature, _>(signature)
-            .map_err(KeyedCommitWriteError::Blob)?;
-        self.insert_keyed_commit(&commit)
-            .map_err(KeyedCommitWriteError::Insert)?;
-        Ok(commit)
+        PreparedCollectionCommit::from_fragment(fragment).commit_keyed(self, collection, signer)
     }
 }
 

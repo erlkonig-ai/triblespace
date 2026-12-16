@@ -217,20 +217,21 @@ impl Error for SimpleArchiveUnionValidationError {
     }
 }
 
-/// A canonical `SimpleArchive` collection commit whose bytes have not been
-/// published.
+/// A canonical `SimpleArchive` batch prepared for publication.
 ///
 /// Preparation consumes one [`Fragment`] exactly once, retaining its canonical
 /// data, metadata, and embedded blobs. It touches no store and needs no signing
 /// key. Call [`Self::stage_for`] with an already typed collection to write every
 /// dependency and sign the resulting commit over the handles the store itself
-/// returned. Dropping a prepared value has no storage effect.
+/// returned. For keyed publication, use [`Self::commit_keyed`] and retain the
+/// batch across retries. Dropping a prepared value has no storage effect.
 #[derive(Clone, Debug)]
-#[must_use = "a prepared collection commit has no effect until it is staged and finalized"]
+#[must_use = "publish with commit_keyed or stage_for followed by finalize"]
 pub struct PreparedCollectionCommit {
     embedded: Vec<Blob<UnknownBlob>>,
     data: Blob<SimpleArchive>,
     metadata: Blob<SimpleArchive>,
+    signed: Option<Box<(super::KeyedCommit, Blob<crate::signing::SigningSignature>)>>,
 }
 
 impl PreparedCollectionCommit {
@@ -253,6 +254,7 @@ impl PreparedCollectionCommit {
 
         Self {
             embedded,
+            signed: None,
             data: crate::blob::IntoBlob::to_blob(facts),
             metadata: crate::blob::IntoBlob::to_blob(metafacts),
         }
@@ -287,21 +289,61 @@ impl PreparedCollectionCommit {
         Ok(StagedCollectionCommit { store, commit })
     }
 
+    /// Publish this batch with a hedged signature. Retrying the same batch
+    /// with the same signer and destination reuses the exact signed record,
+    /// even if insertion succeeded but its acknowledgement was lost.
+    pub fn commit_keyed<S: BlobStorePut + crate::repo::KeyedCommitStore>(
+        &mut self,
+        store: &mut S,
+        collection: Collection<SimpleArchive>,
+        signer: &crate::signing::Signer,
+    ) -> Result<
+        super::KeyedCommit,
+        super::KeyedCommitWriteError<S::PutError, S::KeyedCommitInsertError>,
+    > {
+        use super::KeyedCommitWriteError as WriteError;
+        use crate::signing::{SigningPublicKey, SigningSignature};
+
+        let (data, metadata) = self.store_dependencies(store).map_err(WriteError::Blob)?;
+        let key = signer.public_key();
+        let same = self.signed.as_deref().is_some_and(|(claim, _)| {
+            claim.collection() == collection.handle()
+                && claim.public_key() == key.get_handle()
+                && claim.data() == data
+                && claim.metadata() == metadata
+        });
+        if !same {
+            let (claim, _, signature) =
+                super::KeyedCommit::sign(signer, collection.handle(), data, metadata)
+                    .map_err(WriteError::Sign)?;
+            self.signed = Some(Box::new((claim, signature)));
+        }
+        let (claim, signature) = self.signed.as_deref().expect("signed above");
+        store
+            .put::<SigningPublicKey, _>(key)
+            .map_err(WriteError::Blob)?;
+        store
+            .put::<SigningSignature, _>(signature.clone())
+            .map_err(WriteError::Blob)?;
+        store
+            .insert_keyed_commit(claim)
+            .map_err(WriteError::Insert)?;
+        Ok(*claim)
+    }
+
     pub(crate) fn store_dependencies<S: BlobStorePut>(
-        self,
+        &self,
         store: &mut S,
     ) -> Result<(CollectionData, Inline<Handle<SimpleArchive>>), S::PutError> {
-        let Self {
-            embedded,
-            data,
-            metadata,
-        } = self;
-        for blob in embedded {
-            store.put::<UnknownBlob, _>(blob)?;
+        for blob in &self.embedded {
+            store.put::<UnknownBlob, _>(blob.clone())?;
         }
-        let data_handle = store.put::<SimpleArchive, _>(data)?;
-        let metadata_handle = store.put::<SimpleArchive, _>(metadata)?;
-        Ok((Handle::<SimpleArchive>::to_hash(data_handle), metadata_handle))
+        let data_handle = store.put::<SimpleArchive, _>(self.data.clone())?;
+        let metadata_handle = store.put::<SimpleArchive, _>(self.metadata.clone())?;
+        Ok((
+            Handle::<SimpleArchive>::to_hash(data_handle),
+            metadata_handle,
+        ))
     }
 }
 
