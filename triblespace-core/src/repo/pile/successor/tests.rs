@@ -1689,3 +1689,80 @@ fn keyed_ensure_separates_source_ownership_from_target_write_and_survives_reopen
     drop(replayed);
     pile.close().unwrap();
 }
+
+#[test]
+fn keyed_backfill_resumes_across_authors_after_reopen() {
+    use crate::budget::{Budget, Progress};
+    use crate::collection::{test_support::TestImage, CanonicalDerivation, SourceLocator};
+    use crate::repo::pile::Pile;
+    use futures::executor::block_on;
+    type Mapping = CanonicalDerivation<TestImage>;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-backfill");
+    std::fs::File::create(&path).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let a = Signer::ml_dsa_44_from_seed(&[83; 32]).unwrap();
+    let b = Signer::ml_dsa_44_from_seed(&[84; 32]).unwrap();
+    let write = |keys: Vec<_>| {
+        quorum_binding(entity! { capability_action: ACTION_WRITE }, keys, 1).unwrap()
+    };
+    let source = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "source",
+            write(vec![a.public_key(), b.public_key()]),
+        ))
+        .unwrap();
+    let target = pile
+        .derive::<TestImage>(source, (), write(vec![a.public_key()]))
+        .unwrap();
+    let foreign = pile
+        .commit_keyed(source, &b, entity! { metadata::name: "foreign" })
+        .unwrap();
+    let own = pile
+        .commit_keyed(source, &a, entity! { metadata::name: "own" })
+        .unwrap();
+    let (denied, progress) =
+        block_on(pile.backfill_derived_keyed_with::<Mapping>(target, &b, Budget::Full)).unwrap();
+    assert_eq!(progress, Progress::Complete);
+    assert!(denied.keyed_derives(target.handle()).unwrap().is_empty());
+    drop(denied);
+
+    // Even a zero-byte budget permits one whole leaf, own before foreign.
+    let budget = Budget::SourceBytes(0);
+    let (first, progress) =
+        block_on(pile.backfill_derived_keyed_with::<Mapping>(target, &a, budget)).unwrap();
+    assert_eq!(progress, Progress::Partial);
+    let leaves = first.keyed_derives(target.handle()).unwrap();
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(leaves[0].input(), SourceLocator::of(own.data().raw));
+    drop(first);
+    pile.close().unwrap();
+
+    let mut pile = Pile::open(&path).unwrap();
+    let (second, progress) =
+        block_on(pile.backfill_derived_keyed_with::<Mapping>(target, &a, budget)).unwrap();
+    assert_eq!(progress, Progress::Complete);
+    let both = second.keyed_derives(target.handle()).unwrap();
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&leaves[0]));
+    let locator = SourceLocator::of(foreign.data().raw);
+    let leaf = both.iter().find(|leaf| leaf.input() == locator).unwrap();
+    assert_eq!(leaf.public_key(), a.public_key().get_handle());
+    assert!(second
+        .coverage_index()
+        .published()
+        .has_leaf(target.handle(), locator));
+    let input: Blob<SimpleArchive> = second
+        .get(Handle::<SimpleArchive>::from_hash(foreign.data()))
+        .unwrap();
+    assert_eq!(
+        leaf.output(),
+        Handle::<TestImage>::to_hash(TestImage::image(&input).get_handle())
+    );
+    let (again, progress) =
+        block_on(pile.backfill_derived_keyed_with::<Mapping>(target, &a, budget)).unwrap();
+    assert_eq!(progress, Progress::Complete);
+    assert_eq!(again.keyed_derives(target.handle()).unwrap(), both);
+    drop((second, again));
+    pile.close().unwrap();
+}

@@ -968,20 +968,31 @@ where
     .await
 }
 
-pub(crate) async fn ensure_keyed_acquiring_with<S, M>(
+pub(crate) async fn derive_keyed_acquiring_with<S, M>(
     store: &mut S,
     target: Collection<M::Target>,
     signer: &crate::signing::Signer,
-) -> Result<(), CollectionRealizationError>
+    backfill: Option<Budget>,
+) -> Result<Progress, CollectionRealizationError>
 where
     S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedCommitStore,
     S::Snapshot: crate::repo::KeyedProofRead,
     M: DeriveMapping,
 {
+    let mut meter = backfill.map(Meter::new);
     acquiring(store, |store, unfetched, wanted, frontier| {
-        super::maintenance::ensure_keyed::<S, M>(store, target, signer, unfetched, wanted, frontier)
+        super::maintenance::derive_keyed::<S, M>(
+            store,
+            target,
+            signer,
+            unfetched,
+            wanted,
+            frontier,
+            meter.as_mut(),
+        )
     })
-    .await
+    .await?;
+    Ok(meter.map_or(Progress::Complete, |m| m.progress()))
 }
 
 pub(crate) async fn maintain_acquiring_with<S, M>(

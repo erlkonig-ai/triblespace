@@ -2270,11 +2270,46 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         Handle<M::Target>: InlineEncoding,
     {
         async move {
-            super::exact_derived::ensure_keyed_acquiring_with::<Self, M>(self, target, signer)
-                .await?;
+            let _ = super::exact_derived::derive_keyed_acquiring_with::<Self, M>(
+                self, target, signer, None,
+            )
+            .await?;
             self.snapshot().map_err(|error| {
                 CollectionRealizationError::storage("freeze post-ensure snapshot", error)
             })
+        }
+    }
+
+    /// Backfill missing keyed DERIVE leaves within a single call's budget.
+    ///
+    /// An admitted writer maps its own inputs first, then other authors'
+    /// resident inputs. A writer without target WRITE does no work. Unlike
+    /// [`Self::maintain_limited_with`], this publishes no local MERGE records.
+    /// Progress describes the leaf budget only, across all acquisition retries.
+    fn backfill_derived_keyed_with<'a, M>(
+        &'a mut self,
+        target: Collection<M::Target>,
+        signer: &'a crate::signing::Signer,
+        budget: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        M: DeriveMapping,
+        Self: Store + AsyncBlobStoreAcquire + crate::repo::KeyedCommitStore + Send,
+        Self::Snapshot: crate::repo::KeyedProofRead,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
+            let progress = super::exact_derived::derive_keyed_acquiring_with::<Self, M>(
+                self,
+                target,
+                signer,
+                Some(budget),
+            )
+            .await?;
+            let snapshot = self.snapshot().map_err(|error| {
+                CollectionRealizationError::storage("freeze post-backfill snapshot", error)
+            })?;
+            Ok((snapshot, progress))
         }
     }
 

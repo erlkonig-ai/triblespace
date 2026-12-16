@@ -1800,7 +1800,7 @@ where
         let (claim, _, signature) = super::KeyedDerive::sign(self, target, locator, output)
             .map_err(|error| CollectionRealizationError::storage("sign keyed DERIVE", error))?;
         // Admission already read the public key. Persist the detached signature
-        // before making the record visible. Ensure never carries, and acquisition
+        // before making the record visible. Keyed leaf calls never carry, and acquisition
         // starts a fresh operation with a new control snapshot.
         store
             .put::<crate::signing::SigningSignature, _>(signature)
@@ -1813,13 +1813,14 @@ where
     }
 }
 
-pub(super) fn ensure_keyed<S, M>(
+pub(super) fn derive_keyed<S, M>(
     store: &mut S,
     target: Collection<M::Target>,
     signer: &Signer,
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
+    backfill: Option<&mut Meter>,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store + crate::repo::KeyedCommitStore,
@@ -1835,8 +1836,8 @@ where
         unfetched,
         wanted,
         frontier,
-        false,
-        &mut Meter::new(Budget::Full),
+        backfill.is_some(),
+        backfill.unwrap_or(&mut Meter::new(Budget::Full)),
     )?;
     finish_derivation(target.handle(), derived, Ok(()))
 }
