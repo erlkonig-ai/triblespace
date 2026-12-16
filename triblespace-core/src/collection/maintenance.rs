@@ -52,6 +52,7 @@ use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::blob::encodings::UnknownBlob;
 use crate::blob::{Blob, BlobEncoding};
 use crate::budget::{Budget, Meter, Progress};
+use crate::capability::keyed::Principal;
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
 use crate::patch::Entry;
@@ -1348,20 +1349,37 @@ where
 /// Opaque work prepared for durable attachment upkeep, never a query view.
 /// Dropping it publishes nothing. Publication checks the destination's host
 /// again; completed ATTACHes are idempotent and remain valid across later arrivals.
-pub struct PreparedAttachmentUpkeep {
+pub struct PreparedAttachmentUpkeep<H = Inline<crate::inline::encodings::ed25519::ED25519PublicKey>>
+{
     attached: CollectionHandle,
     parent: CollectionHandle,
-    host: Inline<crate::inline::encodings::ed25519::ED25519PublicKey>,
+    host: H,
     images: Vec<(CollectionData, Blob<UnknownBlob>)>,
     progress: Progress,
 }
 
-impl PreparedAttachmentUpkeep {
+impl<H> PreparedAttachmentUpkeep<H> {
     /// Whether the budget left attachments for a later pass.
     pub fn progress(&self) -> Progress {
         self.progress
     }
 
+    fn check_destination<S: Store>(
+        &self,
+        store: &mut S,
+        signer: AttachSigner<'_>,
+    ) -> Result<(), CollectionRealizationError> {
+        let snapshot = store.snapshot().map_err(|error| {
+            CollectionRealizationError::storage("observe attachment publication host", error)
+        })?;
+        let scope = BTreeSet::from([self.parent, self.attached]);
+        // The destination's own view: work prepared on another store is
+        // published only where this store would believe it.
+        signer.check_host(&snapshot, &index_of(&snapshot, &scope)?, self.attached)
+    }
+}
+
+impl PreparedAttachmentUpkeep {
     /// Store the prepared images and host-signed ATTACHes. This exposes no logical
     /// value; only a fresh stored observation can show which gaps are closed.
     /// If publication fails, earlier completed ATTACHes remain valid.
@@ -1370,14 +1388,6 @@ impl PreparedAttachmentUpkeep {
         store: &mut S,
         signing_key: &SigningKey,
     ) -> Result<usize, CollectionRealizationError> {
-        let snapshot = store.snapshot().map_err(|error| {
-            CollectionRealizationError::storage("observe attachment publication host", error)
-        })?;
-        let scope = BTreeSet::from([self.parent, self.attached]);
-        // The destination's own view: work prepared on another store is
-        // published only where this store would believe it.
-        let host =
-            index_of(&snapshot, &scope)?.host_in(self.attached, &StoreWriters::new(&snapshot));
         let signer = Inline::new(signing_key.verifying_key().to_bytes());
         if signer != self.host {
             return Err(CollectionRealizationError::HostMismatch {
@@ -1385,13 +1395,34 @@ impl PreparedAttachmentUpkeep {
                 signer,
             });
         }
-        if host != Some(signer) {
-            return Err(CollectionRealizationError::HostMismatch { host, signer });
-        }
-        drop(snapshot);
+        self.check_destination(store, AttachSigner::Legacy(signing_key))?;
         let count = self.images.len();
         for (node, image) in self.images {
             publish_attachment(store, signing_key, self.attached, node, image)?;
+        }
+        Ok(count)
+    }
+}
+
+impl PreparedAttachmentUpkeep<Principal> {
+    /// Publish only as the typed host that prepared this work, on a store
+    /// that still believes that host. A refusal stores no images.
+    pub fn publish_keyed<S: Store + crate::repo::KeyedAttachStore>(
+        self,
+        store: &mut S,
+        key: &Signer,
+    ) -> Result<usize, CollectionRealizationError> {
+        let signer = key.public_key().get_handle();
+        if signer != self.host {
+            return Err(CollectionRealizationError::KeyedHostMismatch {
+                host: Some(self.host),
+                signer,
+            });
+        }
+        self.check_destination(store, AttachSigner::Keyed(key))?;
+        let count = self.images.len();
+        for (node, image) in self.images {
+            publish_keyed_attachment(store, key, self.attached, node, image)?;
         }
         Ok(count)
     }
@@ -1418,18 +1449,48 @@ where
     M: AttachMapping,
     R: StoreRead,
 {
+    prepare_by::<M, _, _>(
+        reader,
+        attached,
+        AttachSigner::Legacy(signing_key),
+        Inline::new(signing_key.verifying_key().to_bytes()),
+        budget,
+    )
+}
+
+/// Typed counterpart of [`prepare_attached_with`]. The result carries the
+/// public host handle only. Use [`PreparedAttachmentUpkeep::publish_keyed`]
+/// on the writer after joining the worker.
+pub fn prepare_attached_keyed_with<M: AttachMapping, R: StoreRead>(
+    reader: &R,
+    attached: Collection<M::Target>,
+    signer: &Signer,
+    budget: Budget,
+) -> Result<PreparedAttachmentUpkeep<Principal>, CollectionRealizationError> {
+    prepare_by::<M, _, _>(
+        reader,
+        attached,
+        AttachSigner::Keyed(signer),
+        signer.public_key().get_handle(),
+        budget,
+    )
+}
+
+fn prepare_by<M: AttachMapping, R: StoreRead, H>(
+    reader: &R,
+    attached: Collection<M::Target>,
+    signer: AttachSigner<'_>,
+    host: H,
+    budget: Budget,
+) -> Result<PreparedAttachmentUpkeep<H>, CollectionRealizationError> {
     let bound = bind_attached::<_, M>(reader, attached)?;
     let scope = BTreeSet::from([bound.parent.handle(), attached.handle()]);
     let index = index_of(reader, &scope)?;
-    let signer = Inline::new(signing_key.verifying_key().to_bytes());
-    let host = index.host_in(attached.handle(), &StoreWriters::new(reader));
-    if host != Some(signer) {
-        return Err(CollectionRealizationError::HostMismatch { host, signer });
-    }
+    signer.check_host(reader, &index, attached.handle())?;
     let mut prepared = PreparedAttachmentUpkeep {
         attached: attached.handle(),
         parent: bound.parent.handle(),
-        host: signer,
+        host,
         images: Vec::new(),
         progress: Progress::Complete,
     };
@@ -1437,7 +1498,7 @@ where
     visit_attachments::<_, M, _>(
         reader,
         attached,
-        AttachSigner::Legacy(signing_key),
+        signer,
         &Unfetched::default(),
         &mut Vec::new(),
         &mut meter,

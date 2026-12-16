@@ -669,6 +669,65 @@ fn retained_key_maintenance_on_a_switched_store_refuses_a_keyed_successor() {
     pile.close().unwrap();
 }
 
+#[test]
+fn bounded_keyed_attachments_require_the_preparing_host_at_publication() {
+    use crate::budget::{Budget, Progress};
+    use crate::collection::{prepare_attached_keyed_with, CanonicalAttachment};
+    let fixture = fixture();
+    let target = fixture.successor_attached;
+    let key = typed();
+    let other = typed_stranger();
+    let mut pile = switched(&fixture.path);
+    let expected = names_in(&mut pile, &fixture.successor_nodes);
+    let snapshot = pile.snapshot().unwrap();
+    let prepare = |signer: &Signer, bytes| {
+        prepare_attached_keyed_with::<CanonicalAttachment<SuccinctArchiveBlob>, _>(
+            &snapshot,
+            target,
+            signer,
+            Budget::SourceBytes(bytes),
+        )
+    };
+    assert!(matches!(
+        prepare(&other, u64::MAX),
+        Err(CollectionRealizationError::KeyedHostMismatch { .. })
+    ));
+    let wrong_host = prepare(&key, u64::MAX).unwrap();
+    let wrong_key = prepare(&key, u64::MAX).unwrap();
+    // Even a zero byte allowance permits one indivisible first image.
+    let first = prepare(&key, 0).unwrap();
+    assert_eq!(first.progress(), Progress::Partial);
+    drop(snapshot);
+    pile.close().unwrap();
+
+    // The destination trusts the other signer. Neither switching signers
+    // nor carrying the original signer to that host may publish the images.
+    let mut elsewhere = Pile::open_as_keyed(&fixture.path, handle(&other)).unwrap();
+    for (work, signer) in [(wrong_host, &key), (wrong_key, &other)] {
+        assert!(matches!(
+            work.publish_keyed(&mut elsewhere, signer),
+            Err(CollectionRealizationError::KeyedHostMismatch { .. })
+        ));
+    }
+    elsewhere.close().unwrap();
+    let mut pile = switched(&fixture.path);
+    assert!(names_through(&pile.snapshot().unwrap(), target).is_empty());
+    assert_eq!(first.publish_keyed(&mut pile, &key).unwrap(), 1);
+    let remaining = prepare_attached_keyed_with::<CanonicalAttachment<SuccinctArchiveBlob>, _>(
+        &pile.snapshot().unwrap(),
+        target,
+        &key,
+        Budget::Full,
+    )
+    .unwrap();
+    assert_eq!(remaining.progress(), Progress::Complete);
+    assert_eq!(remaining.publish_keyed(&mut pile, &key).unwrap(), 7);
+    pile.close().unwrap();
+    let mut pile = Pile::open_as_keyed(&fixture.path, handle(&key)).unwrap();
+    assert_eq!(names_through(&pile.snapshot().unwrap(), target), expected);
+    pile.close().unwrap();
+}
+
 /// Attachment work prepared on a store that believes P_old everywhere is
 /// not published onto a switched store for a successor's attached
 /// collection; the same work for a legacy one is.
