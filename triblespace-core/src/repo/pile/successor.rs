@@ -299,19 +299,19 @@ impl PileFileSnapshot {
     /// `keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen`).
     /// The two answer different questions; do not unify them.
     pub fn named_collections(&self) -> Vec<CollectionHandle> {
-        let mut collections: std::collections::BTreeSet<CollectionHandle> =
-            self.collection_records.collections().into_iter().collect();
-        collections.extend(self.keyed_attach_collections());
+        let mut collections = self.mapping_collections();
         collections.extend(self.keyed_commit_collections());
-        collections.extend(self.resources_of(KeyedFrameKind::Derive));
         collections.into_iter().collect()
     }
 
-    /// Every attached collection a keyed ATTACH frame names, in handle
-    /// order, whoever signed it. Naming is not trust: no frame is read and
-    /// nothing is verified.
-    pub(crate) fn keyed_attach_collections(&self) -> Vec<CollectionHandle> {
-        self.resources_of(KeyedFrameKind::Attach)
+    /// The legacy record index plus the targets named by keyed mapping
+    /// records. A keyed root COMMIT or a proof alone names no mapping.
+    pub(super) fn mapping_collections(&self) -> std::collections::BTreeSet<CollectionHandle> {
+        let mut collections: std::collections::BTreeSet<CollectionHandle> =
+            self.collection_records.collections().into_iter().collect();
+        collections.extend(self.resources_of(KeyedFrameKind::Attach));
+        collections.extend(self.resources_of(KeyedFrameKind::Derive));
+        collections
     }
 
     /// Read distinct keyed COMMIT claims for this exact collection in

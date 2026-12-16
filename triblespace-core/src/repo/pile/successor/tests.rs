@@ -1732,6 +1732,11 @@ fn keyed_backfill_resumes_across_authors_after_reopen() {
     let (first, progress) =
         block_on(pile.backfill_derived_keyed_with::<Mapping>(target, &a, budget)).unwrap();
     assert_eq!(progress, Progress::Partial);
+    // A daemon can discover this mapping without exposing the keyed
+    // source COMMITs to legacy record consumers.
+    let listed = crate::collection::CollectionRead::collections(&first).unwrap();
+    assert!(listed.contains(&target.handle()));
+    assert!(!listed.contains(&source.handle()));
     let leaves = first.keyed_derives(target.handle()).unwrap();
     assert_eq!(leaves.len(), 1);
     assert_eq!(leaves[0].input(), SourceLocator::of(own.data().raw));

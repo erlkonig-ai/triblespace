@@ -5313,15 +5313,10 @@ impl CollectionRead for PileFileSnapshot {
     /// The first segment of the record index, one entry per collection; no
     /// frame is read.
     ///
-    /// A keyed ATTACH names its attached collection as a legacy ATTACH does,
-    /// so the attached collections keyed ATTACH frames name are listed too.
-    /// Listing a collection trusts nothing: whether its cover is believed is
-    /// the reader's host's decision.
+    /// Keyed ATTACH and DERIVE records also name their mapping targets.
+    /// Discovering a target does not admit a leaf or trust an attachment.
     fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
-        let mut collections: BTreeSet<CollectionHandle> =
-            self.collection_records.collections().into_iter().collect();
-        collections.extend(self.keyed_attach_collections());
-        Ok(collections.into_iter().collect())
+        Ok(self.mapping_collections().into_iter().collect())
     }
 
     fn select_records(
