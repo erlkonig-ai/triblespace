@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Per-write derivation can identify missing leaves for both legacy and keyed
+  authors. A leaf from any admitted writer covers a shared source payload.
+  Publishing keyed DERIVE records remains separate.
+
 - A prepared collection batch now retains its last keyed signature. Retrying
   the same write after a lost acknowledgement reuses the signed record.
 

@@ -177,6 +177,37 @@ fn an_n_ary_join_is_all_or_nothing() {
 /// A DERIVE is a foundation of the derived collection: it stands for its own
 /// output and reads nothing, not even whether the source holds its input.
 #[test]
+fn per_write_derivation_tracks_each_keyed_owner_and_any_admitted_leaf() {
+    use crate::collection::{ownership::Author, KeyedCommit};
+    use crate::signing::Signer;
+
+    let source = collection(0);
+    let target = collection(7);
+    let lineages = Lineages([(target, source)].into_iter().collect());
+    let mut index = hosted(1);
+    let [a, b] = [41, 42].map(|seed| Signer::ml_dsa_44_from_seed(&[seed; 32]).unwrap());
+    for (writer, input) in [(&a, 1), (&b, 2), (&a, 3), (&b, 3)] {
+        let (claim, _, _) =
+            KeyedCommit::sign(writer, source, data(input), empty_metadata_handle()).unwrap();
+        index.observe_keyed_commit(&claim, QuorumOutcome::Met);
+    }
+    let missing = |index: &CoverageIndex, signer: &Signer| {
+        let coverage = index.published();
+        let (support, _) = coverage.frontier_support(source);
+        Author::Keyed(signer.public_key().get_handle())
+            .missing_leaves(coverage, source, target, &support)
+            .collect::<Vec<_>>()
+    };
+    let input = |n| (data(n), SourceLocator::of(data(n).raw));
+    assert_eq!(missing(&index, &a), [input(1), input(3)]);
+    assert_eq!(missing(&index, &b), [input(2), input(3)]);
+    // The target admits a third writer. Its output bytes need not be here.
+    index.apply(&derive(9, target, data(3), data(8)), &lineages);
+    assert_eq!(missing(&index, &a), [input(1)]);
+    assert_eq!(missing(&index, &b), [input(2)]);
+}
+
+#[test]
 fn a_leaf_contributes_its_own_output_and_reads_no_row() {
     let source = collection(0);
     let target = collection(7);

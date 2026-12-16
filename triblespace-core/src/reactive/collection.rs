@@ -8,7 +8,7 @@
 use std::error::Error as StdError;
 use std::fmt;
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 
 use crate::collection::{
     Collection, CollectionCommit, CollectionSnapshotExt, CollectionStore, CollectionStoreExt,
@@ -123,12 +123,7 @@ impl<E: StdError + 'static> StdError for AdvanceError<E> {
     }
 }
 
-/// The signing identity pinned across uncertain publication attempts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Author {
-    Legacy(VerifyingKey),
-    Keyed(crate::capability::keyed::Principal),
-}
+pub use crate::collection::ownership::Author;
 
 /// Publish through the host's admission and signing path. The environment
 /// owns flushing and retry. A publisher must report any failure after

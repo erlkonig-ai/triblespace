@@ -66,7 +66,7 @@ use super::exact_derived::{
     Unfetched,
 };
 use super::operation_snapshot::{OperationFrontier, OperationSnapshot};
-use super::ownership::owns;
+use super::ownership::Author;
 use super::{
     AttachMapping, Collection, CollectionAttach, CollectionData, CollectionDerive,
     CollectionEncoding, CollectionHandle, CollectionMerge, CollectionOperationError,
@@ -1819,22 +1819,25 @@ where
     // outputs its believed leaves name.
     let mut own = Vec::new();
     let mut foreign = Vec::new();
-    for raw in foundations.iter_ordered() {
-        let foundation: CollectionData = Inline::new(*raw);
-        let owned = owns(&coverage, bound.source, foundation, &key);
-        if !owned && !maintain {
-            continue;
+    let author = Author::Legacy(key);
+    if maintain {
+        for raw in foundations.iter_ordered() {
+            let foundation = Inline::new(*raw);
+            let locator = SourceLocator::of(*raw);
+            let outputs = coverage.leaf_outputs(target.handle(), locator);
+            let group = if author.owns(&coverage, bound.source, foundation) {
+                &mut own
+            } else {
+                &mut foreign
+            };
+            group.push((foundation, locator, outputs));
         }
-        let locator = SourceLocator::of(foundation.raw);
-        let outputs = coverage.leaf_outputs(target.handle(), locator);
-        if !maintain && !outputs.is_empty() {
-            continue;
-        }
-        if owned {
-            own.push((foundation, locator, outputs));
-        } else {
-            foreign.push((foundation, locator, outputs));
-        }
+    } else {
+        own.extend(
+            author
+                .missing_leaves(&coverage, bound.source, target.handle(), &foundations)
+                .map(|(foundation, locator)| (foundation, locator, Vec::new())),
+        );
     }
     if !admitted {
         // `ensure` keeps exactly the key's own foundations with no leaf.
