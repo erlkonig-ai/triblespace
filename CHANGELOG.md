@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Listing collections alongside an index read now preserves notifications when
+  a late signature or capability proof changes which claims the index accepts.
+
 - Per-write derivation can identify missing leaves for both legacy and keyed
   authors. A leaf from any admitted writer covers a shared source payload.
   Publishing keyed DERIVE records remains separate.

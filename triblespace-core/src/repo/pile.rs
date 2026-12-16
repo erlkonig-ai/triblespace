@@ -3559,18 +3559,21 @@ impl super::StoreSnapshot for PileFileSnapshot {
         let mut changes = super::StoreChanges::NONE;
         let records_changed = if !Arc::ptr_eq(&self.record_origin, &previous.record_origin) {
             dependencies.all_records || !dependencies.records.is_empty()
-        } else if dependencies.all_records {
-            !self
-                .collection_records
-                .shares_root(&previous.collection_records)
-                || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
-                || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach)
         } else {
-            let mut native_changed = false;
-            for selector in dependencies.records.iter() {
-                native_changed |= !self
+            let mut native_changed = dependencies.all_records
+                && (!self
                     .collection_records
-                    .shares_selected(&previous.collection_records, &selector);
+                    .shares_root(&previous.collection_records)
+                    || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
+                    || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach));
+            // Enumeration subsumes record lookups, but a coverage read also
+            // depends on late key and signature blobs and capability proofs.
+            for selector in dependencies.records.iter() {
+                if !dependencies.all_records {
+                    native_changed |= !self
+                        .collection_records
+                        .shares_selected(&previous.collection_records, &selector);
+                }
                 match selector {
                     CollectionRecordSelector::Collection(collection) => {
                         changes = changes.union(self.keyed_coverage_changes(previous, collection));

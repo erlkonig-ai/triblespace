@@ -599,3 +599,43 @@ fn a_claim_under_a_key_that_is_not_ml_dsa_44_is_never_remembered() {
     );
     pile.close().unwrap();
 }
+
+#[test]
+fn enumeration_preserves_coverage_signature_dependency() {
+    use crate::collection::observed_store::ObservedStore;
+    use crate::repo::StoreSnapshot;
+
+    let witness = witness();
+    let collection = witness.successor.handle();
+    let (claim, _, signature) =
+        KeyedCommit::sign(&root(), collection, row(7, 3), Inline::new([9; 32])).unwrap();
+    let mut pile = Pile::open(&witness.path).unwrap();
+    pile.insert_keyed_commit(&claim).unwrap();
+    let before = pile.snapshot().unwrap();
+    let observed = ObservedStore::new(before.clone());
+    let scope = BTreeSet::from([collection]);
+    let first = observed.index(&scope).unwrap();
+    assert_eq!(first.accepted_keyed_commits_in(collection).count(), 1);
+    let narrow = observed.dependencies();
+    observed.collections().unwrap();
+    let mixed = observed.dependencies();
+    assert!(mixed.all_records && !narrow.all_records);
+    let listing = ObservedStore::new(before.clone());
+    listing.collections().unwrap();
+
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    let after = pile.snapshot().unwrap();
+    let second = after.index(&scope).unwrap();
+    assert_eq!(second.accepted_keyed_commits_in(collection).count(), 2);
+    pile.close().unwrap();
+
+    assert!(after
+        .changes_for(&before, &listing.dependencies())
+        .is_empty());
+    assert!(after
+        .changes_for(&before, &narrow)
+        .contains(StoreChanges::BLOBS));
+    assert!(after
+        .changes_for(&before, &mixed)
+        .contains(StoreChanges::BLOBS));
+}
