@@ -13,8 +13,9 @@
 //! silently picks a destination the caller did not name is worse than no
 //! telemetry, so an unset `TELEMETRY_PILE` now disables telemetry outright.
 //! Applications that already resolve an operational destination and its signer
-//! can pass those explicitly to [`Telemetry::layer_from_collection`]. Neither
-//! constructor installs a subscriber or chooses the caller's span filter.
+//! can pass those explicitly to [`Telemetry::layer_from_collection`] or supply
+//! their own writer through [`Telemetry::layer_from_sink`]. The caller installs
+//! the subscriber and chooses the span filter.
 //!
 //! # Why this writes to a `Pile`, and what would have to change
 //!
@@ -52,6 +53,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::core::blob::encodings::simplearchive::SimpleArchive;
+use crate::core::collection::PreparedCollectionCommit;
 use crate::core::collection::{AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt};
 use crate::core::metadata;
 use crate::core::repo::pile::{Pile, ReadError};
@@ -159,11 +161,12 @@ pub mod schema {
 
 struct ThreadTelemetry {
     batch: Fragment,
+    prepared: Option<PreparedCollectionCommit>,
     last_flush: Instant,
 }
 
 struct TelemetryInner {
-    destination: Mutex<Option<TelemetryDestination>>,
+    destination: Mutex<Option<Box<dyn TelemetrySink>>>,
     batches: ThreadLocal<Arc<Mutex<ThreadTelemetry>>>,
     registry: Mutex<Vec<Arc<Mutex<ThreadTelemetry>>>>,
     session: Id,
@@ -172,25 +175,35 @@ struct TelemetryInner {
     shutdown: AtomicBool,
 }
 
+/// A caller-owned publication path for self-describing telemetry batches.
+/// A failed publish may be retried with the same prepared commit. Complete
+/// any required flush before returning success. The guard closes the sink
+/// after the last batch or on initialization failure.
+pub trait TelemetrySink: Send {
+    /// Publish with the destination's authority and durability policy.
+    fn publish(&mut self, batch: &mut PreparedCollectionCommit) -> Result<(), String>;
+    /// Release the destination, reporting any final storage error.
+    fn close(self: Box<Self>) -> Result<(), String>;
+}
+
 struct TelemetryDestination {
     pile: Pile,
     collection: Collection<SimpleArchive>,
     signing_key: SigningKey,
 }
 
-impl TelemetryDestination {
-    fn commit(&mut self, fragment: Fragment) -> Result<(), String> {
-        self.pile
-            .commit(self.collection, &self.signing_key, fragment)
-            .map(|_| ())
-            .map_err(|error| format!("{error:?}"))
-    }
-
-    fn flush(&mut self) -> Result<(), String> {
+impl TelemetrySink for TelemetryDestination {
+    fn publish(&mut self, batch: &mut PreparedCollectionCommit) -> Result<(), String> {
+        batch
+            .clone()
+            .stage_for(&mut self.pile, self.collection, &self.signing_key)
+            .map_err(|error| format!("{error:?}"))?
+            .finalize()
+            .map_err(|error| format!("{error:?}"))?;
         self.pile.flush().map_err(|error| format!("{error:?}"))
     }
 
-    fn close(self) -> Result<(), String> {
+    fn close(self: Box<Self>) -> Result<(), String> {
         self.pile.close().map_err(|error| format!("{error:?}"))
     }
 }
@@ -220,21 +233,26 @@ fn pile_refresh_diagnostic(path: &Path, error: &ReadError) -> String {
     }
 }
 
-/// Publish a clone of the pending batch and clear the retained in-memory copy
-/// only after the caller's complete publication policy succeeds. A partial
-/// backend failure can therefore be retried with the exact same
-/// content-addressed commit.
+fn prepare(batch: Fragment) -> PreparedCollectionCommit {
+    PreparedCollectionCommit::from_fragment(self_describing(batch))
+}
+
+// A flush may fail after append. Retry the exact signature before signing
+// spans that arrived in the meantime, even when both batches drain at shutdown.
 fn publish_pending<E>(
     state: &mut ThreadTelemetry,
-    publish: impl FnOnce(Fragment) -> Result<(), E>,
-) -> Result<bool, E> {
-    if state.batch.facts().is_empty() {
-        return Ok(false);
+    mut publish: impl FnMut(&mut PreparedCollectionCommit) -> Result<(), E>,
+) -> Result<(), E> {
+    if let Some(batch) = &mut state.prepared {
+        publish(batch)?;
+        state.prepared = None;
     }
-
-    publish(self_describing(state.batch.clone()))?;
-    state.batch = Fragment::empty();
-    Ok(true)
+    if !state.batch.facts().is_empty() {
+        let batch = std::mem::replace(&mut state.batch, Fragment::empty());
+        publish(state.prepared.insert(prepare(batch)))?;
+        state.prepared = None;
+    }
+    Ok(())
 }
 
 impl TelemetryInner {
@@ -246,6 +264,7 @@ impl TelemetryInner {
         self.batches.get_or(|| {
             let arc = Arc::new(Mutex::new(ThreadTelemetry {
                 batch: Fragment::empty(),
+                prepared: None,
                 last_flush: Instant::now(),
             }));
             self.registry
@@ -261,17 +280,14 @@ impl TelemetryInner {
             return;
         }
 
-        if state.batch.facts().is_empty() {
+        if state.prepared.is_none() && state.batch.facts().is_empty() {
             state.last_flush = Instant::now();
             return;
         }
 
         let mut destination_guard = self.destination.lock().expect("telemetry destination lock");
         if let Some(destination) = destination_guard.as_mut() {
-            if let Err(e) = publish_pending(state, |batch| {
-                destination.commit(batch)?;
-                destination.flush()
-            }) {
+            if let Err(e) = publish_pending(state, |batch| destination.publish(batch)) {
                 log::warn!("telemetry flush failed: {e:?}");
                 return;
             }
@@ -553,9 +569,29 @@ impl Telemetry {
         signing_key: SigningKey,
         flush_interval: Duration,
     ) -> Result<(TelemetryLayer, Self), String> {
+        Self::layer_from_sink(
+            session_name,
+            TelemetryDestination {
+                pile,
+                collection,
+                signing_key,
+            },
+            flush_interval,
+        )
+    }
+
+    /// Use the application's own collection writer for every session and span.
+    pub fn layer_from_sink(
+        session_name: &str,
+        sink: impl TelemetrySink + 'static,
+        flush_interval: Duration,
+    ) -> Result<(TelemetryLayer, Self), String> {
         Self::initialize(
-            session_name, pile, collection, signing_key, flush_interval,
-            Instant::now(), *genid(),
+            session_name,
+            Box::new(sink),
+            flush_interval,
+            Instant::now(),
+            *genid(),
         )
     }
 
@@ -633,25 +669,26 @@ impl Telemetry {
             }
         };
         Self::initialize(
-            session_name, pile, collection, signing_key, flush_interval, base, session_id,
-        ).ok()
+            session_name,
+            Box::new(TelemetryDestination {
+                pile,
+                collection,
+                signing_key,
+            }),
+            flush_interval,
+            base,
+            session_id,
+        )
+        .ok()
     }
 
     fn initialize(
         session_name: &str,
-        pile: Pile,
-        collection: Collection<SimpleArchive>,
-        signing_key: SigningKey,
+        mut destination: Box<dyn TelemetrySink>,
         flush_interval: Duration,
         base: Instant,
         session_id: Id,
     ) -> Result<(TelemetryLayer, Self), String> {
-        let mut destination = TelemetryDestination {
-            pile,
-            collection,
-            signing_key,
-        };
-
         // Commit session start entity.
         let session_entity = ExclusiveId::force_ref(&session_id);
         let mut init = Fragment::empty();
@@ -662,9 +699,7 @@ impl Telemetry {
             schema::name: session_name,
             schema::begin_ns: 0u64,
         };
-        if let Err(error) = destination.commit(self_describing(init))
-            .and_then(|()| destination.flush())
-        {
+        if let Err(error) = destination.publish(&mut prepare(init)) {
             let _ = destination.close();
             return Err(format!("initialize telemetry session: {error}"));
         }
@@ -719,10 +754,7 @@ impl Drop for Telemetry {
                 .lock()
                 .expect("telemetry destination lock");
             if let Some(destination) = destination_guard.as_mut() {
-                if let Err(e) = publish_pending(&mut state, |batch| {
-                    destination.commit(batch)?;
-                    destination.flush()
-                }) {
+                if let Err(e) = publish_pending(&mut state, |batch| destination.publish(batch)) {
                     log::warn!("telemetry shutdown flush failed: {e:?}");
                 }
             }
@@ -744,7 +776,7 @@ impl Drop for Telemetry {
             .lock()
             .expect("telemetry destination lock");
         if let Some(mut destination) = destination_guard.take() {
-            if let Err(e) = destination.commit(self_describing(end)) {
+            if let Err(e) = destination.publish(&mut prepare(end)) {
                 log::warn!("telemetry session end commit failed: {e:?}");
             }
             if let Err(e) = destination.close() {
@@ -1151,40 +1183,54 @@ mod tests {
     }
 
     #[test]
-    fn failed_publish_keeps_the_exact_pending_batch_for_retry() {
-        let batch = pending_span();
+    fn failed_flush_retries_the_signed_batch_before_later_spans() {
+        use crate::core::collection::successor::keyed_private_descriptor;
+        use crate::core::repo::KeyedCommitRead;
+        use crate::core::signing::Signer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry.pile");
+        std::fs::File::create(&path).unwrap();
+        let mut pile = Pile::open(&path).unwrap();
+        let key = Signer::ml_dsa_44_from_seed(&[33; 32]).unwrap();
+        let descriptor = keyed_private_descriptor("retry", &key.public_key()).unwrap();
+        let root = pile
+            .register_collection::<SimpleArchive>(descriptor)
+            .unwrap();
         let mut state = ThreadTelemetry {
-            batch: batch.clone(),
+            batch: pending_span(),
+            prepared: None,
             last_flush: Instant::now(),
         };
-
-        let result = publish_pending(&mut state, |_| Err::<(), _>("backend unavailable"));
-
-        assert_eq!(result, Err("backend unavailable"));
-        assert_eq!(state.batch, batch);
+        let mut attempts = Vec::new();
+        let mut publish = |batch: &mut PreparedCollectionCommit| {
+            attempts.push(batch.commit_keyed(&mut pile, root, &key).unwrap());
+            if attempts.len() == 1 {
+                Err("lost acknowledgement")
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            publish_pending(&mut state, &mut publish),
+            Err("lost acknowledgement")
+        );
+        state.batch += pending_span();
+        publish_pending(&mut state, &mut publish).unwrap();
+        publish_pending(&mut state, publish).unwrap();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0], attempts[1]);
+        assert_ne!(attempts[1], attempts[2]);
+        let snapshot = pile.snapshot().unwrap();
+        assert_eq!(snapshot.keyed_commits(root.handle()).unwrap().len(), 2);
+        drop(snapshot);
+        pile.close().unwrap();
     }
 
     #[test]
-    fn successful_publish_is_self_describing_and_clears_the_batch() {
+    fn published_spans_are_self_describing() {
         let batch = pending_span();
-        assert!(!batch.facts().is_empty());
-        assert!(!batch.blobs().is_empty());
-
-        let mut state = ThreadTelemetry {
-            batch: batch.clone(),
-            last_flush: Instant::now(),
-        };
-        let mut published = None;
-
-        let result = publish_pending(&mut state, |candidate| {
-            published = Some(candidate);
-            Ok::<(), ()>(())
-        });
-
-        assert_eq!(result, Ok(true));
-        assert_eq!(state.batch, Fragment::empty());
-
-        let published = published.expect("publisher received the batch");
+        let published = self_describing(batch.clone());
         assert_eq!(published.facts(), batch.facts());
         let description = schema::build_telemetry_metadata();
         for fact in description.facts() {
