@@ -3846,6 +3846,17 @@ where
         PATCHEntriesOrderedIterator(self.iter_ordered())
     }
 
+    /// Stream only the subtree matching a tree-order prefix. Keys retain
+    /// their shared layout. The prefix may end inside a compressed path.
+    pub(crate) fn entries_under<const N: usize>(
+        &self,
+        prefix: &[u8; N],
+    ) -> PATCHEntriesOrderedIterator<'_, KEY_LEN, O, V, H> {
+        const { assert!(N <= KEY_LEN); }
+        let root = self.root.as_ref().and_then(|r| r.locate_prefix(0, prefix));
+        PATCHEntriesOrderedIterator(PATCHOrderedIterator::from_root(root))
+    }
+
     /// Iterate over all prefixes of the given length in the PATCH.
     /// The prefixes are naturally returned in tree ordering and tree order.
     /// A count of the number of elements for the given prefix is also returned.
@@ -5018,11 +5029,17 @@ impl<'a, const KEY_LEN: usize, O: KeySchema<KEY_LEN>, V, H: PatchHash>
     PATCHOrderedIterator<'a, KEY_LEN, O, V, H>
 {
     pub fn new(patch: &'a PATCH<KEY_LEN, O, V, H>) -> Self {
-        let mut r = PATCHOrderedIterator {
-            stack: Vec::with_capacity(KEY_LEN),
-            remaining: patch.len().min(usize::MAX as u64) as usize,
+        Self::from_root(patch.root.as_ref())
+    }
+
+    fn from_root(root: Option<&'a Head<KEY_LEN, O, V, H>>) -> Self {
+        let mut r = Self {
+            stack: Vec::new(),
+            remaining: 0,
         };
-        if let Some(root) = &patch.root {
+        if let Some(root) = root {
+            r.remaining = root.count().min(usize::MAX as u64) as usize;
+            r.stack.reserve(KEY_LEN);
             r.stack.push(ArrayVec::new());
             match root.body_ref() {
                 BodyRef::Leaf(_) | BodyRef::LocalLeaf(_) => {
@@ -6159,6 +6176,35 @@ mod tests {
         assert!(!before.shares_prefix(&after, &[1, 2, 3]));
         assert!(before.shares_prefix(&after, &sibling));
         assert!(before.shares_prefix(&after, &[9]));
+    }
+
+    #[test]
+    fn entries_under_matches_ordered_filter_including_compressed_paths() {
+        let mut tree = PATCH::<12, PermutedInfixSchema, u64>::new();
+        assert_eq!(tree.entries_under(&[]).len(), 0);
+        let first = [30, 31, 32, 33, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut sibling = first;
+        sibling[0] = 40;
+        let mut other = first;
+        other[4] = 9;
+        for (i, key) in [other, sibling, first].into_iter().enumerate() {
+            tree.insert(&Entry::with_value(&key, i as u64));
+        }
+        let ordered = <PermutedInfixSchema as KeySchema<12>>::tree_ordered;
+        for prefix in [[1, 2], [1, 8], [9, 2], [8, 2]] {
+            let expected: Vec<_> = tree.iter_entries_ordered()
+                .filter(|(k, _)| ordered(k).starts_with(&prefix))
+                .collect();
+            let mut rows = tree.entries_under(&prefix);
+            assert_eq!(rows.len(), expected.len());
+            for row in expected {
+                assert_eq!(rows.next(), Some(row));
+            }
+            assert_eq!(rows.len(), 0);
+            assert_eq!(rows.next(), None);
+        }
+        assert_eq!(tree.entries_under(&[]).len(), 3);
+        assert_eq!(tree.entries_under(&ordered(&first)).next(), Some((&first, &2)));
     }
 
     #[test]

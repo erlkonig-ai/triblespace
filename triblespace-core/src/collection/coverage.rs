@@ -1143,9 +1143,8 @@ impl CoverageIndex {
     /// verified and believed.
     pub(crate) fn accepted_keyed_attaches_in(&self, attached: CollectionHandle) -> Vec<[u8; 32]> {
         self.accepted_keyed_attaches
-            .iter_ordered()
-            .filter(|key| key[..32] == attached.raw)
-            .map(|key| segment(key, 32))
+            .entries_under(&attached.raw)
+            .map(|(key, _)| segment(key, 32))
             .collect()
     }
 
@@ -1918,8 +1917,7 @@ impl CoverageIndex {
         collection: CollectionHandle,
     ) -> impl Iterator<Item = &super::KeyedCommit> {
         self.accepted_keyed
-            .iter_entries_ordered()
-            .filter(move |(key, _)| key[..32] == collection.raw)
+            .entries_under(&collection.raw)
             .map(|(_, claim)| claim)
     }
 
@@ -1949,9 +1947,8 @@ impl CoverageIndex {
         collection: CollectionHandle,
     ) -> std::collections::BTreeSet<Inline<Handle<UnknownBlob>>> {
         self.awaiting_keyed
-            .iter_ordered()
-            .filter(|key| key[..32] == collection.raw)
-            .map(|key| Inline::new(segment(key, 32)))
+            .entries_under(&collection.raw)
+            .map(|(key, _)| Inline::new(segment(key, 32)))
             .collect()
     }
 
@@ -1959,9 +1956,8 @@ impl CoverageIndex {
     /// proof evidence rather than a named blob. Separate from legacy backlog.
     pub fn unadmitted_keyed_in(&self, collection: CollectionHandle) -> usize {
         self.unadmitted_keyed
-            .iter_ordered()
-            .filter(|key| key[..32] == collection.raw)
-            .count()
+            .entries_under(&collection.raw)
+            .len()
     }
 
     /// Whether this index holds any keyed decision at all: constant time, so
@@ -2001,9 +1997,8 @@ impl CoverageIndex {
     pub(crate) fn clear_keyed_in(&mut self, collection: CollectionHandle) {
         fn clear<V>(tree: &mut PATCH<64, IdentitySchema, V>, c: CollectionHandle) {
             let keys: Vec<_> = tree
-                .iter_ordered()
-                .filter(|key| key[..32] == c.raw)
-                .copied()
+                .entries_under(&c.raw)
+                .map(|(key, _)| *key)
                 .collect();
             for key in keys {
                 tree.remove(&key);
