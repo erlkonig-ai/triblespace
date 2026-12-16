@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Background indexers can discover signed DERIVE targets and resume
+  unfinished work with a typed signing key. Discovery alone grants no
+  authority and leaves keyed source COMMITs out of legacy enumeration.
+
 - Signed DERIVE records now travel alongside keyed COMMITs. Readers check
   the target and fingerprint before storing a record, then verify its signature
   and write authority before fetching the output. Local ATTACH stays local.
