@@ -46,7 +46,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 
 use crate::blob::encodings::simplearchive::SimpleArchive;
 use crate::blob::encodings::UnknownBlob;
@@ -1652,6 +1652,14 @@ where
     } else {
         Ok(())
     };
+    finish_derivation(target.handle(), derived, carried)
+}
+
+fn finish_derivation(
+    collection: CollectionHandle,
+    derived: Derivation,
+    carried: Result<(), CollectionRealizationError>,
+) -> Result<(), CollectionRealizationError> {
     if matches!(carried, Err(CollectionRealizationError::Storage { .. })) {
         return carried;
     }
@@ -1663,9 +1671,7 @@ where
         return Err(refusal);
     }
     if derived.unauthorized {
-        return Err(CollectionRealizationError::UnauthorizedProducer {
-            collection: target.handle(),
-        });
+        return Err(CollectionRealizationError::UnauthorizedProducer { collection });
     }
     if derived.blocked.is_empty() {
         Ok(())
@@ -1694,6 +1700,147 @@ struct Derivation {
     refusal: Option<CollectionRealizationError>,
 }
 
+/// A leaf producer signs under the same identity used to select its inputs.
+/// Only legacy maintenance carries the resulting leaves inside this operation.
+trait LeafWriter<S: Store> {
+    fn author(&self) -> Author;
+    fn admitted<E: CollectionEncoding>(
+        &self,
+        snapshot: &OperationSnapshot<S::Snapshot, S::Snapshot>,
+        target: Collection<E>,
+    ) -> Result<bool, CollectionRealizationError>;
+    fn publish_leaf(
+        &self,
+        store: &mut S,
+        frontier: &mut OperationFrontier<S::Snapshot>,
+        target: CollectionHandle,
+        locator: SourceLocator,
+        output: CollectionData,
+    ) -> Result<(), CollectionRealizationError>;
+}
+
+impl<S: Store> LeafWriter<S> for SigningKey {
+    fn author(&self) -> Author {
+        Author::Legacy(self.verifying_key())
+    }
+
+    fn admitted<E: CollectionEncoding>(
+        &self,
+        snapshot: &OperationSnapshot<S::Snapshot, S::Snapshot>,
+        target: Collection<E>,
+    ) -> Result<bool, CollectionRealizationError> {
+        producer_is_admitted(snapshot, target, self)
+    }
+
+    fn publish_leaf(
+        &self,
+        store: &mut S,
+        frontier: &mut OperationFrontier<S::Snapshot>,
+        target: CollectionHandle,
+        locator: SourceLocator,
+        output: CollectionData,
+    ) -> Result<(), CollectionRealizationError> {
+        publish(
+            store,
+            frontier,
+            CollectionRecord::Derive(CollectionDerive::sign(self, target, locator, output)),
+            "publish leaf DERIVE",
+        )
+    }
+}
+
+impl<S> LeafWriter<S> for Signer
+where
+    S: Store + crate::repo::KeyedCommitStore,
+    S::Snapshot: crate::repo::KeyedProofRead,
+{
+    fn author(&self) -> Author {
+        Author::Keyed(self.public_key().get_handle())
+    }
+
+    fn admitted<E: CollectionEncoding>(
+        &self,
+        snapshot: &OperationSnapshot<S::Snapshot, S::Snapshot>,
+        target: Collection<E>,
+    ) -> Result<bool, CollectionRealizationError> {
+        use super::successor::decide_keyed_writer;
+        use crate::capability::QuorumOutcome;
+        use crate::repo::KeyedProofRead;
+        let proofs = snapshot
+            .control()
+            .keyed_proofs(target.handle().into())
+            .map_err(|error| {
+                CollectionRealizationError::storage("read keyed producer proofs", error)
+            })?;
+        match decide_keyed_writer(
+            snapshot,
+            target.handle(),
+            self.public_key().get_handle(),
+            &proofs,
+        ) {
+            QuorumOutcome::Met => Ok(true),
+            QuorumOutcome::Unmet => Ok(false),
+            QuorumOutcome::Undefined(deps) => match deps.first() {
+                Some(dep) => Err(CollectionRealizationError::MissingDependency {
+                    member: Inline::new(dep.blob_hash()),
+                }),
+                None => Ok(false),
+            },
+        }
+    }
+
+    fn publish_leaf(
+        &self,
+        store: &mut S,
+        _frontier: &mut OperationFrontier<S::Snapshot>,
+        target: CollectionHandle,
+        locator: SourceLocator,
+        output: CollectionData,
+    ) -> Result<(), CollectionRealizationError> {
+        let (claim, _, signature) = super::KeyedDerive::sign(self, target, locator, output)
+            .map_err(|error| CollectionRealizationError::storage("sign keyed DERIVE", error))?;
+        // Admission already read the public key. Persist the detached signature
+        // before making the record visible. Ensure never carries, and acquisition
+        // starts a fresh operation with a new control snapshot.
+        store
+            .put::<crate::signing::SigningSignature, _>(signature)
+            .map_err(|error| {
+                CollectionRealizationError::storage("store DERIVE signature", error)
+            })?;
+        store
+            .insert_keyed_foundation(&super::KeyedFoundation::Derive(claim))
+            .map_err(|error| CollectionRealizationError::storage("publish keyed DERIVE", error))
+    }
+}
+
+pub(super) fn ensure_keyed<S, M>(
+    store: &mut S,
+    target: Collection<M::Target>,
+    signer: &Signer,
+    unfetched: &Unfetched,
+    wanted: &mut Vec<Vec<CollectionData>>,
+    frontier: &mut OperationFrontier<S::Snapshot>,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store + crate::repo::KeyedCommitStore,
+    S::Snapshot: crate::repo::KeyedProofRead,
+    M: DeriveMapping,
+{
+    let bound: Bound<M> = bind(&open(store, frontier, "open mapping snapshot")?, target)?;
+    let derived = derive_leaves(
+        store,
+        target,
+        &bound,
+        signer,
+        unfetched,
+        wanted,
+        frontier,
+        false,
+        &mut Meter::new(Budget::Full),
+    )?;
+    finish_derivation(target.handle(), derived, Ok(()))
+}
+
 /// The order `key` derives foundations in: a hash of the key and the
 /// foundation.
 ///
@@ -1703,10 +1850,13 @@ struct Derivation {
 /// meets foundations the other has not reached, and one whose leaf the
 /// other published meanwhile is skipped ([`derive_leaf`]). This is local
 /// scheduling, not ownership: nothing is looked up by it.
-fn derive_order(key: &VerifyingKey, foundation: CollectionData) -> [u8; 32] {
+fn derive_order(key: Author, foundation: CollectionData) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(b"triblespace/derive-order");
-    hash.update(key.as_bytes());
+    match key {
+        Author::Legacy(key) => hash.update(key.as_bytes()),
+        Author::Keyed(key) => hash.update(&key.raw),
+    };
     hash.update(&foundation.raw);
     *hash.finalize().as_bytes()
 }
@@ -1721,11 +1871,7 @@ fn derive_order(key: &VerifyingKey, foundation: CollectionData) -> [u8; 32] {
 /// done first, and the large ones still come in the key's own order, so two
 /// hosts deriving at once still mostly meet different foundations. Only the
 /// order changes: each foundation's image is the same whenever it is mapped.
-fn schedule(
-    key: &VerifyingKey,
-    foundation: CollectionData,
-    length: Option<u64>,
-) -> (u32, [u8; 32]) {
+fn schedule(key: Author, foundation: CollectionData, length: Option<u64>) -> (u32, [u8; 32]) {
     let class = length.map_or(u32::MAX, |length| u64::BITS - length.leading_zeros());
     (class, derive_order(key, foundation))
 }
@@ -1789,7 +1935,7 @@ fn derive_leaves<S, M>(
     store: &mut S,
     target: Collection<M::Target>,
     bound: &Bound<M>,
-    signing_key: &SigningKey,
+    signing_key: &impl LeafWriter<S>,
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
@@ -1803,13 +1949,12 @@ where
     if !bound.mapping.computable_here() {
         return Ok(Derivation::default());
     }
-    let key = signing_key.verifying_key();
+    let author = signing_key.author();
     let snapshot = open(store, frontier, "open leaf-derivation snapshot")?;
     // Only a key the target admits publishes a leaf. Maintenance by any
     // other key has nothing to derive and nothing to report: its work is
     // the carry, so the source is not even read.
-    let admitted = producer_is_admitted(&snapshot, target, signing_key)?;
-    if !admitted && maintain {
+    if maintain && !signing_key.admitted(&snapshot, target)? {
         return Ok(Derivation::default());
     }
     let scope = BTreeSet::from([bound.source, target.handle()]);
@@ -1819,7 +1964,7 @@ where
     // outputs its believed leaves name.
     let mut own = Vec::new();
     let mut foreign = Vec::new();
-    let author = Author::Legacy(key);
+
     if maintain {
         for raw in foundations.iter_ordered() {
             let foundation = Inline::new(*raw);
@@ -1839,10 +1984,9 @@ where
                 .map(|(foundation, locator)| (foundation, locator, Vec::new())),
         );
     }
-    if !admitted {
-        // `ensure` keeps exactly the key's own foundations with no leaf.
+    if !maintain && !own.is_empty() && !signing_key.admitted(&snapshot, target)? {
         return Ok(Derivation {
-            unauthorized: !own.is_empty(),
+            unauthorized: true,
             ..Derivation::default()
         });
     }
@@ -1884,7 +2028,7 @@ where
                     CollectionRealizationError::storage("inspect a source foundation", error)
                 })?
                 .map(|metadata| metadata.length);
-            keyed.push((schedule(&key, entry.0, length), (entry, length)));
+            keyed.push((schedule(author, entry.0, length), (entry, length)));
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         Ok::<_, CollectionRealizationError>(
@@ -2037,7 +2181,7 @@ fn derive_leaf<S, M>(
     frontier: &mut OperationFrontier<S::Snapshot>,
     target: Collection<M::Target>,
     bound: &Bound<M>,
-    signing_key: &SigningKey,
+    signing_key: &impl LeafWriter<S>,
     foundation: CollectionData,
     locator: SourceLocator,
     existing: &[CollectionData],
@@ -2076,17 +2220,7 @@ where
         .put::<M::Target, _>(output)
         .map_err(|error| CollectionRealizationError::storage("store a leaf image", error))?;
     if !existing.contains(&output_data) {
-        publish(
-            store,
-            frontier,
-            CollectionRecord::Derive(CollectionDerive::sign(
-                signing_key,
-                target.handle(),
-                locator,
-                output_data,
-            )),
-            "publish leaf DERIVE",
-        )?;
+        signing_key.publish_leaf(store, frontier, target.handle(), locator, output_data)?;
     }
     Ok(Mapped::Done)
 }
@@ -2266,12 +2400,12 @@ mod tests {
         let foundations: Vec<(CollectionData, Option<u64>)> = (0..64u8)
             .map(|i| (Inline::new([i; 32]), lengths[usize::from(i % 4)]))
             .collect();
-        let order = |key: &VerifyingKey| {
+        let order = |key: Author| {
             let mut sorted = foundations.clone();
             sorted.sort_by_key(|(foundation, length)| schedule(key, *foundation, *length));
             sorted
         };
-        let [left, right] = keys.each_ref().map(order);
+        let [left, right] = keys.map(Author::Legacy).map(order);
         let class = |length: Option<u64>| length.map_or(u32::MAX, |l| 64 - l.leading_zeros());
         for sorted in [&left, &right] {
             assert!(sorted.windows(2).all(|w| class(w[0].1) <= class(w[1].1)));
@@ -2287,7 +2421,7 @@ mod tests {
             assert!(sorted[32..48].iter().all(|(_, l)| *l == Some(20_797_056)));
             assert!(sorted[48..].iter().all(|(_, l)| l.is_none()));
         }
-        for (key, sorted) in keys.iter().zip([&left, &right]) {
+        for (key, sorted) in keys.map(Author::Legacy).into_iter().zip([&left, &right]) {
             for group in sorted.chunk_by(|a, b| class(a.1) == class(b.1)) {
                 assert!(group
                     .windows(2)

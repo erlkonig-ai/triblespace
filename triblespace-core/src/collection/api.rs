@@ -2241,6 +2241,43 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
         }
     }
 
+    /// Publish missing DERIVE leaves for this keyed author's own foundations.
+    /// Requires WRITE on the target for new leaves. Never publishes a MERGE.
+    fn ensure_derived_keyed<'a, T>(
+        &'a mut self,
+        target: Collection<T>,
+        signer: &'a crate::signing::Signer,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        T: CollectionDerivation,
+        Self: Store + AsyncBlobStoreAcquire + crate::repo::KeyedCommitStore + Send,
+        Self::Snapshot: crate::repo::KeyedProofRead,
+        Handle<T>: InlineEncoding,
+    {
+        self.ensure_derived_keyed_with::<CanonicalDerivation<T>>(target, signer)
+    }
+
+    /// Keyed leaf publication through one explicit mapping.
+    fn ensure_derived_keyed_with<'a, M>(
+        &'a mut self,
+        target: Collection<M::Target>,
+        signer: &'a crate::signing::Signer,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        M: DeriveMapping,
+        Self: Store + AsyncBlobStoreAcquire + crate::repo::KeyedCommitStore + Send,
+        Self::Snapshot: crate::repo::KeyedProofRead,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
+            super::exact_derived::ensure_keyed_acquiring_with::<Self, M>(self, target, signer)
+                .await?;
+            self.snapshot().map_err(|error| {
+                CollectionRealizationError::storage("freeze post-ensure snapshot", error)
+            })
+        }
+    }
+
     /// Maintain one collection for the key.
     ///
     /// A root carries every frontier node whose bytes are here and read,

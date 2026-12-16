@@ -1565,3 +1565,127 @@ fn keyed_derive_requires_target_write_and_the_matching_descriptor_kind() {
     drop((before, pending, after));
     pile.close().unwrap();
 }
+
+#[test]
+fn keyed_ensure_separates_source_ownership_from_target_write_and_survives_reopen() {
+    use crate::collection::{test_support::TestImage, CollectionRealizationError, SourceLocator};
+    use crate::repo::pile::Pile;
+    use futures::executor::block_on;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-ensure");
+    std::fs::File::create(&path).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let a = Signer::ml_dsa_44_from_seed(&[81; 32]).unwrap();
+    let b = Signer::ml_dsa_44_from_seed(&[82; 32]).unwrap();
+    let write = |keys: Vec<_>| {
+        quorum_binding(entity! { capability_action: ACTION_WRITE }, keys, 1).unwrap()
+    };
+    let source = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "source",
+            write(vec![a.public_key(), b.public_key()]),
+        ))
+        .unwrap();
+    let target = pile
+        .derive::<TestImage>(source, (), write(vec![a.public_key()]))
+        .unwrap();
+    let first = pile
+        .commit_keyed(source, &a, entity! { metadata::name: "first" })
+        .unwrap();
+    let second = pile
+        .commit_keyed(source, &b, entity! { metadata::name: "second" })
+        .unwrap();
+    assert!(matches!(
+        block_on(pile.ensure_derived_keyed(target, &b)),
+        Err(CollectionRealizationError::UnauthorizedProducer { collection })
+            if collection == target.handle()
+    ));
+    assert!(pile
+        .snapshot()
+        .unwrap()
+        .keyed_derives(target.handle())
+        .unwrap()
+        .is_empty());
+    let after = block_on(pile.ensure_derived_keyed(target, &a)).unwrap();
+    let leaves = after.keyed_derives(target.handle()).unwrap();
+    assert_eq!(leaves.len(), 1);
+    let leaf = leaves[0];
+    assert_eq!(leaf.public_key(), a.public_key().get_handle());
+    assert_eq!(leaf.input(), SourceLocator::of(first.data().raw));
+    let index = after.coverage_index();
+    let coverage = index.published();
+    assert!(coverage.owned_by_key(target.handle(), leaf.output(), leaf.public_key()));
+    assert!(!coverage.has_leaf(target.handle(), SourceLocator::of(second.data().raw)));
+    let input: Blob<SimpleArchive> = after
+        .get(Handle::<SimpleArchive>::from_hash(first.data()))
+        .unwrap();
+    let output: Blob<TestImage> = after
+        .get(Handle::<TestImage>::from_hash(leaf.output()))
+        .unwrap();
+    assert_eq!(output.get_handle(), TestImage::image(&input).get_handle());
+    drop(after);
+    pile.close().unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let again = block_on(pile.ensure_derived_keyed(target, &a)).unwrap();
+    assert_eq!(again.keyed_derives(target.handle()).unwrap(), leaves);
+    assert!(again
+        .coverage_index()
+        .published()
+        .has_leaf(target.handle(), leaf.input()));
+
+    // Only the grant on the target changes. Its detached signature must be
+    // resident before the producer can use it.
+    let (proof, signature) = KeyedCapabilityProof::new(
+        target.handle().into(),
+        &a,
+        write_capability(),
+        b.public_key().get_handle(),
+    )
+    .unwrap();
+    // Model a replicated proof arriving before its signature. An ordinary
+    // local insert verifies both together and cannot make this observation.
+    pile.append_successor_body(proof.as_bytes()).unwrap();
+    assert!(matches!(
+        block_on(pile.ensure_derived_keyed(target, &b)),
+        Err(CollectionRealizationError::MissingDependency { member })
+            if member.raw == signature.get_handle().raw
+    ));
+    assert_eq!(
+        pile.snapshot()
+            .unwrap()
+            .keyed_derives(target.handle())
+            .unwrap(),
+        leaves
+    );
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    let granted = block_on(pile.ensure_derived_keyed(target, &b)).unwrap();
+    let both = granted.keyed_derives(target.handle()).unwrap();
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&leaf));
+    let locator = SourceLocator::of(second.data().raw);
+    assert!(both
+        .iter()
+        .any(|d| d.input() == locator && d.public_key() == b.public_key().get_handle()));
+    assert!(granted
+        .coverage_index()
+        .published()
+        .has_leaf(target.handle(), locator));
+    assert!(!again
+        .coverage_index()
+        .published()
+        .has_leaf(target.handle(), locator));
+    drop((again, granted));
+    pile.close().unwrap();
+
+    let mut pile = Pile::open(&path).unwrap();
+    let replayed = block_on(pile.ensure_derived_keyed(target, &b)).unwrap();
+    let records = replayed.keyed_derives(target.handle()).unwrap();
+    assert_eq!(records.len(), both.len());
+    assert!(both.iter().all(|leaf| records.contains(leaf)));
+    assert!(replayed
+        .coverage_index()
+        .published()
+        .has_leaf(target.handle(), locator));
+    drop(replayed);
+    pile.close().unwrap();
+}

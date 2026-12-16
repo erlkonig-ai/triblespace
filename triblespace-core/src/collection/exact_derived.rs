@@ -968,6 +968,22 @@ where
     .await
 }
 
+pub(crate) async fn ensure_keyed_acquiring_with<S, M>(
+    store: &mut S,
+    target: Collection<M::Target>,
+    signer: &crate::signing::Signer,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedCommitStore,
+    S::Snapshot: crate::repo::KeyedProofRead,
+    M: DeriveMapping,
+{
+    acquiring(store, |store, unfetched, wanted, frontier| {
+        super::maintenance::ensure_keyed::<S, M>(store, target, signer, unfetched, wanted, frontier)
+    })
+    .await
+}
+
 pub(crate) async fn maintain_acquiring_with<S, M>(
     store: &mut S,
     target: Collection<M::Target>,

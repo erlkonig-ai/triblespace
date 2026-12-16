@@ -95,6 +95,13 @@ pub(crate) struct OperationSnapshot<C, R> {
     keyed_attachments: AuthoredKeyedAttachments,
 }
 
+impl<C, R> OperationSnapshot<C, R> {
+    /// The exact records and authority evidence this operation started with.
+    pub(super) fn control(&self) -> &C {
+        &self.control
+    }
+}
+
 /// The control snapshot's records, then the authored records it does not
 /// already hold.
 pub(crate) struct OperationRecordIter<I, E>

@@ -131,6 +131,18 @@ pub enum AdmissionDependency {
     Signature(Inline<Handle<SigningSignature>>),
 }
 
+impl AdmissionDependency {
+    /// The exact blob whose arrival can change this decision.
+    pub(crate) fn blob_hash(&self) -> [u8; 32] {
+        match self {
+            Self::Descriptor(h) => h.raw,
+            Self::Definition(h) => h.raw,
+            Self::Key(h) => h.raw,
+            Self::Signature(h) => h.raw,
+        }
+    }
+}
+
 type Decision = QuorumOutcome<AdmissionDependency>;
 
 fn proof_decision(result: Result<(), KeyedProofError>) -> Decision {

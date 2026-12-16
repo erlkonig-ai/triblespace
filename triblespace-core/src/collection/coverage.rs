@@ -2029,7 +2029,6 @@ impl CoverageIndex {
         claim: &super::KeyedFoundation,
         decision: QuorumOutcome<super::successor::AdmissionDependency>,
     ) {
-        use super::successor::AdmissionDependency;
         let collection = claim.collection();
         let key = row_key(collection, Inline::new(claim.fingerprint().raw()));
         match decision {
@@ -2056,12 +2055,7 @@ impl CoverageIndex {
             QuorumOutcome::Undefined(dependencies) => {
                 self.unadmitted_keyed.insert(&Entry::new(&key));
                 for dependency in dependencies {
-                    let raw = match dependency {
-                        AdmissionDependency::Descriptor(h) => h.raw,
-                        AdmissionDependency::Definition(h) => h.raw,
-                        AdmissionDependency::Key(h) => h.raw,
-                        AdmissionDependency::Signature(h) => h.raw,
-                    };
+                    let raw = dependency.blob_hash();
                     self.awaiting_keyed
                         .insert(&Entry::new(&row_key(collection, Inline::new(raw))));
                 }
