@@ -352,8 +352,11 @@ where
 {
     type KeyedCommitInsertError = <S as KeyedCommitStore>::KeyedCommitInsertError;
 
-    fn insert_keyed_commit(&mut self, commit: &triblespace_core::collection::KeyedCommit) -> Result<(), Self::KeyedCommitInsertError> {
-        self.peer.insert_keyed_commit(commit)
+    fn insert_keyed_foundation(
+        &mut self,
+        claim: &triblespace_core::collection::KeyedFoundation,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.peer.insert_keyed_foundation(claim)
     }
 }
 

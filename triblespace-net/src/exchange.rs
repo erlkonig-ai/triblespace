@@ -123,9 +123,30 @@ fn locator_key(locator: &[u8]) -> [u8; KEY_BYTES + 1] {
 /// peer, collection and kind ([`crate::walk::Walks`]).
 #[derive(Clone)]
 pub(crate) enum Tree {
-    Commit(PATCH<KEY_BYTES, IdentitySchema, anybytes::View<triblespace_core::collection::EncodedCommit>, Blake3Merkle>),
-    Derive(PATCH<KEY_BYTES, IdentitySchema, anybytes::View<triblespace_core::collection::EncodedDerive>, Blake3Merkle>),
-    KeyedCommit(PATCH<KEY_BYTES, IdentitySchema, triblespace_core::collection::KeyedCommit, Blake3Merkle>),
+    Commit(
+        PATCH<
+            KEY_BYTES,
+            IdentitySchema,
+            anybytes::View<triblespace_core::collection::EncodedCommit>,
+            Blake3Merkle,
+        >,
+    ),
+    Derive(
+        PATCH<
+            KEY_BYTES,
+            IdentitySchema,
+            anybytes::View<triblespace_core::collection::EncodedDerive>,
+            Blake3Merkle,
+        >,
+    ),
+    KeyedFoundation(
+        PATCH<
+            KEY_BYTES,
+            IdentitySchema,
+            triblespace_core::collection::KeyedFoundation,
+            Blake3Merkle,
+        >,
+    ),
     /// Keyed by the collection, then the proof id.
     Authorization(
         CollectionHandle,
@@ -143,7 +164,7 @@ impl Tree {
         match kind {
             WalkKind::Commit => Self::Commit(overlay.records().commits().clone()),
             WalkKind::Derive => Self::Derive(overlay.records().derives().clone()),
-            WalkKind::KeyedCommit => Self::KeyedCommit(overlay.records().keyed().clone()),
+            WalkKind::KeyedFoundation => Self::KeyedFoundation(overlay.records().keyed().clone()),
             WalkKind::Authorization => unreachable!("grants are pinned from the grant index"),
             WalkKind::References => Self::References(overlay.blob_inventory().clone()),
         }
@@ -153,7 +174,7 @@ impl Tree {
         match kind {
             WalkKind::Commit => Self::Commit(PATCH::new()),
             WalkKind::Derive => Self::Derive(PATCH::new()),
-            WalkKind::KeyedCommit => Self::KeyedCommit(PATCH::new()),
+            WalkKind::KeyedFoundation => Self::KeyedFoundation(PATCH::new()),
             WalkKind::Authorization => Self::Authorization(collection, PATCH::new()),
             WalkKind::References => Self::References(PATCH::new()),
         }
@@ -171,7 +192,7 @@ impl Tree {
         match self {
             Self::Commit(patch) => crate::riblt_proof::union_summary(patch, keys),
             Self::Derive(patch) => crate::riblt_proof::union_summary(patch, keys),
-            Self::KeyedCommit(patch) => crate::riblt_proof::union_summary(patch, keys),
+            Self::KeyedFoundation(patch) => crate::riblt_proof::union_summary(patch, keys),
             Self::References(patch) => crate::riblt_proof::union_summary(patch, keys),
             Self::Authorization(collection, patch) => {
                 let absolute = PATCH::<64, IdentitySchema, (), Blake3Merkle>::from_keys(
@@ -189,7 +210,9 @@ impl Tree {
         match self {
             Self::Commit(patch) => Self::Commit(patch.difference_keys(&relative(keys))),
             Self::Derive(patch) => Self::Derive(patch.difference_keys(&relative(keys))),
-            Self::KeyedCommit(patch) => Self::KeyedCommit(patch.difference_keys(&relative(keys))),
+            Self::KeyedFoundation(patch) => {
+                Self::KeyedFoundation(patch.difference_keys(&relative(keys)))
+            }
             Self::Authorization(collection, patch) => {
                 let absolute = PATCH::<64, IdentitySchema, (), Blake3Merkle>::from_keys(
                     keys.into_iter().map(|key| absolute_key(collection, key)),
@@ -211,7 +234,7 @@ impl Tree {
             (Self::Derive(agreed), Self::Derive(current)) => {
                 !current.difference(agreed).is_empty()
             }
-            (Self::KeyedCommit(agreed), Self::KeyedCommit(current)) => {
+            (Self::KeyedFoundation(agreed), Self::KeyedFoundation(current)) => {
                 !current.difference(agreed).is_empty()
             }
             (Self::Authorization(_, agreed), Self::Authorization(_, current)) => {
@@ -228,7 +251,7 @@ impl Tree {
         match (self, other) {
             (Self::Commit(target), Self::Commit(other)) => target.union(other),
             (Self::Derive(target), Self::Derive(other)) => target.union(other),
-            (Self::KeyedCommit(target), Self::KeyedCommit(other)) => target.union(other),
+            (Self::KeyedFoundation(target), Self::KeyedFoundation(other)) => target.union(other),
             (
                 Self::Authorization(collection, target),
                 Self::Authorization(other_collection, other),
@@ -247,7 +270,7 @@ impl Tree {
         match self {
             Self::Commit(patch) => node_summary(patch, locator),
             Self::Derive(patch) => node_summary(patch, locator),
-            Self::KeyedCommit(patch) => node_summary(patch, locator),
+            Self::KeyedFoundation(patch) => node_summary(patch, locator),
             Self::Authorization(collection, patch) => {
                 node_summary(patch, &[&collection.raw[..], locator].concat())
             }
@@ -264,8 +287,8 @@ impl Tree {
             (Self::Derive(patch), Self::Derive(agreed)) => {
                 Self::Derive(patch.difference(agreed))
             }
-            (Self::KeyedCommit(patch), Self::KeyedCommit(agreed)) => {
-                Self::KeyedCommit(patch.difference(agreed))
+            (Self::KeyedFoundation(patch), Self::KeyedFoundation(agreed)) => {
+                Self::KeyedFoundation(patch.difference(agreed))
             }
             (Self::Authorization(collection, patch), Self::Authorization(_, agreed)) => {
                 Self::Authorization(*collection, patch.difference(agreed))
@@ -282,7 +305,7 @@ impl Tree {
         match self {
             Self::Commit(patch) => patch.iter_ordered().for_each(|key| visit(*key)),
             Self::Derive(patch) => patch.iter_ordered().for_each(|key| visit(*key)),
-            Self::KeyedCommit(patch) => patch.iter_ordered().for_each(|key| visit(*key)),
+            Self::KeyedFoundation(patch) => patch.iter_ordered().for_each(|key| visit(*key)),
             Self::Authorization(_, patch) => patch.iter_ordered().for_each(|key| {
                 visit(key[KEY_BYTES..].try_into().expect("authorization suffix"));
             }),
@@ -310,7 +333,7 @@ impl Tree {
         match self {
             Self::Commit(patch) => shape(patch, &[], prefix),
             Self::Derive(patch) => shape(patch, &[], prefix),
-            Self::KeyedCommit(patch) => shape(patch, &[], prefix),
+            Self::KeyedFoundation(patch) => shape(patch, &[], prefix),
             Self::Authorization(collection, patch) => shape(patch, &collection.raw, prefix),
             Self::References(patch) => shape(patch, &[], prefix),
         }
@@ -324,7 +347,7 @@ impl Tree {
             (Self::Derive(patch), Value::Derive(record)) => {
                 patch.insert(&Entry::with_value(&key, record));
             }
-            (Self::KeyedCommit(patch), Value::KeyedCommit(claim)) => {
+            (Self::KeyedFoundation(patch), Value::KeyedFoundation(claim)) => {
                 patch.insert(&Entry::with_value(&key, claim));
             }
             (Self::Authorization(collection, patch), Value::Proof(proof)) => {
@@ -358,7 +381,7 @@ impl Tree {
                     }
                 }
             }
-            (Self::KeyedCommit(target), Self::KeyedCommit(source)) => {
+            (Self::KeyedFoundation(target), Self::KeyedFoundation(source)) => {
                 if let Some(node) = source.merkle_node(locator) {
                     for key in node.items_after(None, usize::MAX) {
                         target.insert(&Entry::with_value(&key, *source.get(&key).unwrap()));
@@ -1481,7 +1504,7 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
         match tree {
             Tree::Commit(patch) => patch.get(&key).cloned().map(Value::Commit),
             Tree::Derive(patch) => patch.get(&key).cloned().map(Value::Derive),
-            Tree::KeyedCommit(patch) => patch.get(&key).copied().map(Value::KeyedCommit),
+            Tree::KeyedFoundation(patch) => patch.get(&key).copied().map(Value::KeyedFoundation),
             Tree::Authorization(collection, patch) => {
                 let absolute: [u8; 64] = [collection.raw.as_slice(), key.as_slice()]
                     .concat()
@@ -1769,7 +1792,7 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
                             NetEvent::CollectionRecord(record) => Some(record.fingerprint().raw()),
                             NetEvent::CapabilityProof(proof) => Some(proof.id().raw),
                             NetEvent::KeyedProof(proof) => Some(proof.id().raw),
-                            NetEvent::KeyedCommit(claim) => Some(claim.fingerprint().raw()),
+                            NetEvent::KeyedFoundation(claim) => Some(claim.fingerprint().raw()),
                             _ => None,
                         });
                     }
@@ -2222,7 +2245,14 @@ pub(crate) mod tests {
                 .get(CollectionRecordFingerprint::from_raw(key))
                 .map(|record| encode_record(collection, record).unwrap())
                 .unwrap(),
-            WalkKind::KeyedCommit => overlay.repair().records().keyed().get(&key).unwrap().to_bytes().to_vec(),
+            WalkKind::KeyedFoundation => overlay
+                .repair()
+                .records()
+                .keyed()
+                .get(&key)
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
             WalkKind::Authorization => panic!("grants are walked from the grant index"),
             WalkKind::References => panic!("held references carry no values"),
         }

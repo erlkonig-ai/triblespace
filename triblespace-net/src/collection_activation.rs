@@ -353,7 +353,7 @@ impl CollectionRepairOverlay {
             Some(records) => records.clone(),
             None => collection_record_patch(snapshot, collection)
                 .map_err(CollectionRepairOverlayError::Records)?
-                .with_keyed_commits(snapshot)
+                .with_keyed_foundations(snapshot)
                 .map_err(|error| CollectionRepairOverlayError::KeyedCommits(Box::new(error)))?,
         };
         Ok(Self {
@@ -515,7 +515,7 @@ pub enum CollectionRepairOverlayError<RecordsError, ProofsError, GetError> {
     Proofs(ProofsError),
     /// Canonical evidence construction found a proof-id collision.
     Evidence(CollectionAuthorizationEvidenceError),
-    /// The keyed COMMIT claims could not be read or were inconsistent.
+    /// The keyed foundation claims could not be read or were inconsistent.
     KeyedCommits(Box<dyn Error + Send + Sync + 'static>),
 }
 
@@ -532,7 +532,7 @@ where
             Self::Descriptor(source) => source.fmt(formatter),
             Self::Proofs(source) => write!(formatter, "enumerate capability proofs: {source}"),
             Self::Evidence(source) => source.fmt(formatter),
-            Self::KeyedCommits(source) => write!(formatter, "keyed COMMIT claims: {source}"),
+            Self::KeyedCommits(source) => write!(formatter, "keyed foundation claims: {source}"),
         }
     }
 }

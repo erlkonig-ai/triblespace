@@ -2123,11 +2123,11 @@ mod tests {
     impl KeyedCommitStore for LandingStore {
         type KeyedCommitInsertError = <MemoryRepo as KeyedCommitStore>::KeyedCommitInsertError;
 
-        fn insert_keyed_commit(
+        fn insert_keyed_foundation(
             &mut self,
-            commit: &triblespace_core::collection::KeyedCommit,
+            claim: &triblespace_core::collection::KeyedFoundation,
         ) -> Result<(), Self::KeyedCommitInsertError> {
-            self.inner.insert_keyed_commit(commit)
+            self.inner.insert_keyed_foundation(claim)
         }
     }
 

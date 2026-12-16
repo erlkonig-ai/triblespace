@@ -52,7 +52,7 @@ use super::coverage::{Coverage, CoverageIndex, RecordAdmission, SourceResolution
 use super::held::{HeldBlobs, HeldIndex, HeldRead, HeldSource, HeldStore, HeldView, HeldWork};
 use super::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionStore,
-    CoverageRead, KeyedAttach, KeyedCommit, KeyedFoundation,
+    CoverageRead, KeyedAttach, KeyedFoundation,
 };
 
 /// Exact keyed claims, proof candidates and keyed ATTACH records for a
@@ -595,11 +595,11 @@ impl<S: SnapshotSource + crate::repo::KeyedCommitStore> crate::repo::KeyedCommit
 {
     type KeyedCommitInsertError = S::KeyedCommitInsertError;
 
-    fn insert_keyed_commit(
+    fn insert_keyed_foundation(
         &mut self,
-        commit: &KeyedCommit,
+        claim: &KeyedFoundation,
     ) -> Result<(), Self::KeyedCommitInsertError> {
-        self.inner.insert_keyed_commit(commit)
+        self.inner.insert_keyed_foundation(claim)
     }
 }
 
@@ -1266,11 +1266,11 @@ impl<T: KeyedProofRead> KeyedProofRead for CoveredSnapshot<T> {
 impl<T: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for CoveredSnapshot<T> {
     type KeyedCommitsError = T::KeyedCommitsError;
 
-    fn keyed_commits(
+    fn keyed_foundations(
         &self,
         collection: CollectionHandle,
-    ) -> Result<Vec<KeyedCommit>, Self::KeyedCommitsError> {
-        self.inner.keyed_commits(collection)
+    ) -> Result<Vec<KeyedFoundation>, Self::KeyedCommitsError> {
+        self.inner.keyed_foundations(collection)
     }
 }
 

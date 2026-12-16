@@ -193,7 +193,10 @@ impl Schedules {
                 landed,
             } => (collection, kind, Some(landed)),
         };
-        if !matches!(kind, WalkKind::Commit | WalkKind::Derive | WalkKind::KeyedCommit) {
+        if !matches!(
+            kind,
+            WalkKind::Commit | WalkKind::Derive | WalkKind::KeyedFoundation
+        ) {
             return;
         }
         let Some(scheduled) = self.collections.get_mut(&collection.raw) else {
@@ -238,7 +241,7 @@ impl Schedules {
                 // Keyed claims at the same opportunities, held or not: an
                 // empty keyed tree received is the evidence that the peer
                 // has no claim to deliver.
-                starts.push((*peer, collection, WalkKind::KeyedCommit));
+                starts.push((*peer, collection, WalkKind::KeyedFoundation));
                 if neighbour.full {
                     starts.push((*peer, collection, WalkKind::References));
                 }
@@ -313,7 +316,7 @@ mod tests {
             [
                 (c, WalkKind::Commit),
                 (c, WalkKind::Derive),
-                (c, WalkKind::KeyedCommit),
+                (c, WalkKind::KeyedFoundation),
                 (c, WalkKind::References)
             ]
         );
@@ -334,7 +337,7 @@ mod tests {
                 [
                     (c, WalkKind::Commit),
                     (c, WalkKind::Derive),
-                    (c, WalkKind::KeyedCommit)
+                    (c, WalkKind::KeyedFoundation)
                 ]
             );
         }
@@ -439,7 +442,7 @@ mod tests {
             [
                 (c, WalkKind::Commit),
                 (c, WalkKind::Derive),
-                (c, WalkKind::KeyedCommit)
+                (c, WalkKind::KeyedFoundation)
             ]
         );
         // Twelve seconds on, the interval has doubled past the minimum, so

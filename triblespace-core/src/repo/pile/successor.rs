@@ -534,16 +534,7 @@ impl PileFileSnapshot {
         &self,
         collection: CollectionHandle,
     ) -> Result<crate::collection::covered::KeyedReplayEvidence, ReadError> {
-        let claims = self
-            .keyed_commits(collection)?
-            .into_iter()
-            .map(KeyedFoundation::Commit)
-            .chain(
-                self.keyed_derives(collection)?
-                    .into_iter()
-                    .map(KeyedFoundation::Derive),
-            )
-            .collect();
+        let claims = crate::repo::KeyedCommitRead::keyed_foundations(self, collection)?;
         let proofs = self.keyed_proofs(collection.into())?;
         let attaches = self.keyed_attaches(collection)?;
         Ok((claims, proofs, attaches))
@@ -584,16 +575,33 @@ impl crate::repo::KeyedAttachStore for PileFile {
 impl crate::repo::KeyedCommitStore for PileFile {
     type KeyedCommitInsertError = SuccessorWriteError;
 
-    fn insert_keyed_commit(&mut self, commit: &KeyedCommit) -> Result<(), Self::KeyedCommitInsertError> {
-        PileFile::insert_keyed_commit(self, commit)
+    fn insert_keyed_foundation(
+        &mut self,
+        claim: &KeyedFoundation,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.append_successor_body(&claim.to_bytes())
     }
 }
 
 impl crate::repo::KeyedCommitRead for PileFileSnapshot {
     type KeyedCommitsError = ReadError;
 
-    fn keyed_commits(&self, collection: CollectionHandle) -> Result<Vec<KeyedCommit>, ReadError> {
-        PileFileSnapshot::keyed_commits(self, collection)
+    fn keyed_foundations(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<Vec<KeyedFoundation>, ReadError> {
+        let mut claims: Vec<_> = self
+            .keyed_commits(collection)?
+            .into_iter()
+            .map(KeyedFoundation::Commit)
+            .chain(
+                self.keyed_derives(collection)?
+                    .into_iter()
+                    .map(KeyedFoundation::Derive),
+            )
+            .collect();
+        claims.sort_unstable_by_key(KeyedFoundation::fingerprint);
+        Ok(claims)
     }
 }
 

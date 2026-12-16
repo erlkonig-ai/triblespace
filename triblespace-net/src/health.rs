@@ -99,7 +99,7 @@ impl Roots {
         match kind {
             WalkKind::Commit => self.commits = Some(root),
             WalkKind::Derive => self.derives = Some(root),
-            WalkKind::KeyedCommit => self.keyed = Some(root),
+            WalkKind::KeyedFoundation => self.keyed = Some(root),
             WalkKind::Authorization | WalkKind::References => {}
         }
     }
@@ -135,7 +135,7 @@ pub struct PeerHealth {
     /// What the peer pushed that landed whole here.
     pub received: Roots,
     /// Latest successful completion of each record receive component
-    /// (COMMIT, DERIVE, keyed COMMIT), cleared on its failure or
+    /// (COMMIT, DERIVE, keyed foundation), cleared on its failure or
     /// disconnection. Roots above remain last-landed diagnostics, not
     /// fresh-completion evidence.
     received_complete_at: [Option<Mono>; 3],
@@ -186,7 +186,7 @@ impl PeerHealth {
             WalkKind::Derive => 1,
             // Keyed walks run at every opportunity, held claims or not: a
             // landed empty keyed tree is evidence too.
-            WalkKind::KeyedCommit => 2,
+            WalkKind::KeyedFoundation => 2,
             // Neither held-blob availability nor grants are record health.
             WalkKind::Authorization | WalkKind::References => return,
         };
@@ -708,7 +708,7 @@ mod tests {
             pair.pushed(now, WalkKind::Derive, frontier.derives, true);
             pair.received(now, WalkKind::Commit, Some(frontier.commits), true);
             pair.received(now, WalkKind::Derive, Some(frontier.derives), true);
-            pair.received(now, WalkKind::KeyedCommit, Some(frontier.keyed), true);
+            pair.received(now, WalkKind::KeyedFoundation, Some(frontier.keyed), true);
         });
     }
 
@@ -748,7 +748,7 @@ mod tests {
             pair.pushed(at, WalkKind::Derive, local.derives, true);
             pair.received(at, WalkKind::Commit, Some(local.commits), true);
             pair.received(at, WalkKind::Derive, Some(local.derives), true);
-            pair.received(at, WalkKind::KeyedCommit, Some(local.keyed), true);
+            pair.received(at, WalkKind::KeyedFoundation, Some(local.keyed), true);
         });
     }
 
@@ -828,7 +828,7 @@ mod tests {
             PairState::Behind { pushes: false, receives: true });
         health.with_peer(collection, peer, |pair| {
             pair.received(now, WalkKind::Derive, Some(f.derives), true);
-            pair.received(now, WalkKind::KeyedCommit, Some(f.keyed), true);
+            pair.received(now, WalkKind::KeyedFoundation, Some(f.keyed), true);
         });
         assert_eq!(health.snapshot().pair(collection, peer, now, AGE), PairState::Current);
         health.with_peer(collection, peer, |pair| {
@@ -857,7 +857,12 @@ mod tests {
             PairState::Behind { pushes: false, receives: true });
         health.with_peer(collection, peer, |pair| {
             pair.received(later, WalkKind::Derive, Some(frontier(6, 2).derives), true);
-            pair.received(later, WalkKind::KeyedCommit, Some(frontier(6, 2).keyed), true);
+            pair.received(
+                later,
+                WalkKind::KeyedFoundation,
+                Some(frontier(6, 2).keyed),
+                true,
+            );
         });
         assert_eq!(health.snapshot().pair(collection, peer, later, AGE), PairState::Current);
         let confirmed = health.snapshot().collections[0].peers[0].confirmed;
@@ -1068,7 +1073,7 @@ mod tests {
                 sample.store.last_snapshot_observed_at = Some(delayed);
             });
             health.with_peer(collection, peer, |pair| {
-                pair.received(delayed, WalkKind::KeyedCommit, Some(remote.keyed), true);
+                pair.received(delayed, WalkKind::KeyedFoundation, Some(remote.keyed), true);
             });
             assert_eq!(
                 health.snapshot().pair(collection, peer, delayed, AGE),
@@ -1099,7 +1104,7 @@ mod tests {
                 pair.received(at, WalkKind::Commit, Some(remote.commits), true);
                 pair.received(at, WalkKind::Derive, Some(remote.derives), true);
                 if keyed {
-                    pair.received(at, WalkKind::KeyedCommit, Some(remote.keyed), true);
+                    pair.received(at, WalkKind::KeyedFoundation, Some(remote.keyed), true);
                 }
             });
         };
@@ -1108,7 +1113,7 @@ mod tests {
         assert_eq!(health.snapshot().pair(collection, peer, now, AGE), PairState::Current);
 
         health.with_peer(collection, peer, |pair| {
-            pair.received(now, WalkKind::KeyedCommit, Some(remote.keyed), false);
+            pair.received(now, WalkKind::KeyedFoundation, Some(remote.keyed), false);
         });
         assert_eq!(health.snapshot().pair(collection, peer, now, AGE), behind, "failure");
         land(now, true);
@@ -1152,7 +1157,7 @@ mod tests {
             "held keyed claims are not yet confirmed"
         );
         health.with_peer(collection, peer, |pair| {
-            pair.pushed(now, WalkKind::KeyedCommit, held.keyed, true);
+            pair.pushed(now, WalkKind::KeyedFoundation, held.keyed, true);
         });
         assert_eq!(health.snapshot().pair(collection, peer, now, AGE), PairState::Current);
 

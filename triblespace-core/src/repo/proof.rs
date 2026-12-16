@@ -141,7 +141,7 @@ impl<S: KeyedProofStore + ?Sized> KeyedProofStore for &mut S {
     }
 }
 
-/// Read the keyed COMMIT claims an immutable observation holds for one exact
+/// Read the keyed foundation claims an immutable observation holds for one exact
 /// collection. Holding a claim is not admitting it: admission verifies the
 /// signature and the WRITE quorum against resident evidence.
 pub trait KeyedCommitRead {
@@ -149,34 +149,56 @@ pub trait KeyedCommitRead {
 
     /// Return distinct canonical claims in fingerprint order. An empty result
     /// means the observation holds none for `collection`.
+    fn keyed_foundations(
+        &self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError>;
+
+    /// Root claims only, excluding derived leaves.
     fn keyed_commits(
         &self,
         collection: crate::collection::CollectionHandle,
-    ) -> Result<Vec<crate::collection::KeyedCommit>, Self::KeyedCommitsError>;
+    ) -> Result<Vec<crate::collection::KeyedCommit>, Self::KeyedCommitsError> {
+        Ok(self
+            .keyed_foundations(collection)?
+            .into_iter()
+            .filter_map(|claim| match claim {
+                crate::collection::KeyedFoundation::Commit(commit) => Some(commit),
+                crate::collection::KeyedFoundation::Derive(_) => None,
+            })
+            .collect())
+    }
 }
 
 impl<R: KeyedCommitRead + ?Sized> KeyedCommitRead for &R {
     type KeyedCommitsError = R::KeyedCommitsError;
 
-    fn keyed_commits(
+    fn keyed_foundations(
         &self,
         collection: crate::collection::CollectionHandle,
-    ) -> Result<Vec<crate::collection::KeyedCommit>, Self::KeyedCommitsError> {
-        (**self).keyed_commits(collection)
+    ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError> {
+        (**self).keyed_foundations(collection)
     }
 }
 
-/// Retain a received keyed COMMIT exactly as signed. Nothing is verified
+/// Retain a received keyed foundation exactly as signed. Nothing is verified
 /// here: the claim's key and signature may arrive later, and admission
 /// decides it against whatever evidence is resident. Re-inserting the same
 /// claim is a set no-op.
 pub trait KeyedCommitStore {
     type KeyedCommitInsertError: Error + Send + Sync + 'static;
 
+    fn insert_keyed_foundation(
+        &mut self,
+        claim: &crate::collection::KeyedFoundation,
+    ) -> Result<(), Self::KeyedCommitInsertError>;
+
     fn insert_keyed_commit(
         &mut self,
-        commit: &crate::collection::KeyedCommit,
-    ) -> Result<(), Self::KeyedCommitInsertError>;
+        claim: &crate::collection::KeyedCommit,
+    ) -> Result<(), Self::KeyedCommitInsertError> {
+        self.insert_keyed_foundation(&crate::collection::KeyedFoundation::Commit(*claim))
+    }
 }
 
 /// A store that signs and retains its host's keyed ATTACH records.
@@ -213,11 +235,11 @@ impl<S: KeyedAttachStore + ?Sized> KeyedAttachStore for &mut S {
 impl<S: KeyedCommitStore + ?Sized> KeyedCommitStore for &mut S {
     type KeyedCommitInsertError = S::KeyedCommitInsertError;
 
-    fn insert_keyed_commit(
+    fn insert_keyed_foundation(
         &mut self,
-        commit: &crate::collection::KeyedCommit,
+        claim: &crate::collection::KeyedFoundation,
     ) -> Result<(), Self::KeyedCommitInsertError> {
-        (**self).insert_keyed_commit(commit)
+        (**self).insert_keyed_foundation(claim)
     }
 }
 

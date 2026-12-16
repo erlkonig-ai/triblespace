@@ -316,7 +316,7 @@ impl CollectionSnapshot {
             advance(0, WalkKind::Commit)?,
             advance(1, WalkKind::References)?,
             advance(2, WalkKind::Derive)?,
-            advance(3, WalkKind::KeyedCommit)?,
+            advance(3, WalkKind::KeyedFoundation)?,
         ];
         Ok(Self {
             repair,
@@ -349,7 +349,7 @@ impl CollectionSnapshot {
             WalkKind::Commit => 0,
             WalkKind::References => 1,
             WalkKind::Derive => 2,
-            WalkKind::KeyedCommit => 3,
+            WalkKind::KeyedFoundation => 3,
             WalkKind::Authorization => unreachable!("grant walks keep no component cache"),
         }]
         .clone()
@@ -523,7 +523,7 @@ impl<R> StoreSnapshot<R> {
                             &ObservedStore::new(before.clone()),
                             prior.repair.records(),
                         )?
-                        .with_keyed_commits(&observed)?,
+                        .with_keyed_foundations(&observed)?,
                     )
                 }
                 _ => None,

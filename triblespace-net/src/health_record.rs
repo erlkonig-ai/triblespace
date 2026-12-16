@@ -450,7 +450,7 @@ pub fn keyed_collection_handle(
     Ok(IntoBlob::<blobencodings::SimpleArchive>::to_blob(descriptor.facts().clone()).get_handle())
 }
 
-/// Whether `signer` is admitted to author keyed COMMITs on `collection` in
+/// Whether `signer` is admitted to author keyed foundations on `collection` in
 /// `snapshot` (via [`decide_keyed_writer`], refusing OPEN bindings).
 pub fn keyed_writer_is_admitted<S: BlobStoreGet + KeyedProofRead>(
     snapshot: &S,
@@ -801,7 +801,7 @@ mod tests {
             pair.pushed(at, WalkKind::Derive, frontier.derives, true);
             pair.received(at, WalkKind::Commit, Some(frontier.commits), true);
             pair.received(at, WalkKind::Derive, Some(frontier.derives), true);
-            pair.received(at, WalkKind::KeyedCommit, Some(frontier.keyed), true);
+            pair.received(at, WalkKind::KeyedFoundation, Some(frontier.keyed), true);
         });
     }
 
@@ -885,7 +885,7 @@ mod tests {
                 pair.pushed(now, WalkKind::Commit, frontier.commits, true);
                 pair.received(now, WalkKind::Commit, Some(frontier.commits), true);
                 pair.received(now, WalkKind::Derive, Some(frontier.derives), true);
-                pair.received(now, WalkKind::KeyedCommit, Some(frontier.keyed), true);
+                pair.received(now, WalkKind::KeyedFoundation, Some(frontier.keyed), true);
             });
             let condition = collection_condition(&health, now);
             assert_eq!(condition.state, State::Progressing);
@@ -925,7 +925,7 @@ mod tests {
             pair.pushed(failed_at, WalkKind::Commit, frontier.commits, true);
             pair.received(failed_at, WalkKind::Commit, None, false);
             pair.received(at, WalkKind::Derive, Some(frontier.derives), true);
-            pair.received(at, WalkKind::KeyedCommit, Some(frontier.keyed), true);
+            pair.received(at, WalkKind::KeyedFoundation, Some(frontier.keyed), true);
         });
         let condition = collection_condition(&health, failed_at);
         assert_eq!(condition.state, State::Stalled);
@@ -944,7 +944,12 @@ mod tests {
                 true,
             );
             pair.received(recovered_at, WalkKind::Derive, Some(frontier.derives), true);
-            pair.received(recovered_at, WalkKind::KeyedCommit, Some(frontier.keyed), true);
+            pair.received(
+                recovered_at,
+                WalkKind::KeyedFoundation,
+                Some(frontier.keyed),
+                true,
+            );
         });
         let condition = collection_condition(&health, recovered_at);
         assert_eq!(condition.state, State::Current);
@@ -986,7 +991,7 @@ mod tests {
                 pair.pushed(when, WalkKind::Derive, frontier.derives, true);
                 pair.received(when, WalkKind::Commit, Some(frontier.commits), true);
                 pair.received(when, WalkKind::Derive, Some(frontier.derives), true);
-                pair.received(when, WalkKind::KeyedCommit, Some(frontier.keyed), true);
+                pair.received(when, WalkKind::KeyedFoundation, Some(frontier.keyed), true);
             });
             let condition = collection_condition(&health, when);
             assert_eq!(condition.state, State::Current, "{when:?}");

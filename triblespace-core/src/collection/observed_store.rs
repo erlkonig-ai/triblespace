@@ -149,11 +149,11 @@ impl<S: KeyedProofStore> KeyedProofStore for ObservedStore<S> {
 impl<S: crate::repo::KeyedCommitStore> crate::repo::KeyedCommitStore for ObservedStore<S> {
     type KeyedCommitInsertError = S::KeyedCommitInsertError;
 
-    fn insert_keyed_commit(
+    fn insert_keyed_foundation(
         &mut self,
-        commit: &super::KeyedCommit,
+        claim: &super::KeyedFoundation,
     ) -> Result<(), Self::KeyedCommitInsertError> {
-        self.inner.insert_keyed_commit(commit)
+        self.inner.insert_keyed_foundation(claim)
     }
 }
 
@@ -457,16 +457,16 @@ impl<R: KeyedProofRead> KeyedProofRead for ObservedStore<R> {
 impl<R: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for ObservedStore<R> {
     type KeyedCommitsError = R::KeyedCommitsError;
 
-    fn keyed_commits(
+    fn keyed_foundations(
         &self,
         collection: super::CollectionHandle,
-    ) -> Result<Vec<super::KeyedCommit>, Self::KeyedCommitsError> {
+    ) -> Result<Vec<super::KeyedFoundation>, Self::KeyedCommitsError> {
         self.tracker
             .lock()
             .expect("store dependency tracker is not poisoned")
             .records
             .insert(super::CollectionRecordSelector::Foundations(collection));
-        self.inner.keyed_commits(collection)
+        self.inner.keyed_foundations(collection)
     }
 }
 

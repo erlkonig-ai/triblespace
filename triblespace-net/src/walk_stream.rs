@@ -561,7 +561,7 @@ mod tests {
             );
         }
         let mut unknown = open.clone();
-        // 4 is the keyed COMMIT walk; 5 is the first kind not understood.
+        // 4 is the keyed foundation walk; 5 is the first kind not understood.
         unknown[32] = 5;
         assert_eq!(Frame::decode(FRAME_OPEN, &unknown), Ok(None));
         assert_eq!(Frame::decode(0x7F, b"anything"), Ok(None));

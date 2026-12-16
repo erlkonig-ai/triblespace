@@ -239,11 +239,11 @@ impl<S: triblespace_core::repo::KeyedCommitStore> triblespace_core::repo::KeyedC
 {
     type KeyedCommitInsertError = S::KeyedCommitInsertError;
 
-    fn insert_keyed_commit(
+    fn insert_keyed_foundation(
         &mut self,
-        commit: &triblespace_core::collection::KeyedCommit,
+        claim: &triblespace_core::collection::KeyedFoundation,
     ) -> Result<(), Self::KeyedCommitInsertError> {
-        self.0.insert_keyed_commit(commit)
+        self.0.insert_keyed_foundation(claim)
     }
 }
 
@@ -526,11 +526,11 @@ impl<T: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCo
 {
     type KeyedCommitsError = T::KeyedCommitsError;
 
-    fn keyed_commits(
+    fn keyed_foundations(
         &self,
         collection: triblespace_core::collection::CollectionHandle,
-    ) -> Result<Vec<triblespace_core::collection::KeyedCommit>, Self::KeyedCommitsError> {
-        self.0.keyed_commits(collection)
+    ) -> Result<Vec<triblespace_core::collection::KeyedFoundation>, Self::KeyedCommitsError> {
+        self.0.keyed_foundations(collection)
     }
 }
 

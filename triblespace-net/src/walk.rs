@@ -121,8 +121,8 @@ pub(crate) enum WalkKind {
     Commit,
     /// The collection's signed DERIVE foundations.
     Derive,
-    /// The collection's signed keyed COMMIT claims, admitted or not.
-    KeyedCommit,
+    /// The collection's signed keyed foundation claims, admitted or not.
+    KeyedFoundation,
     /// The grants over a resource R, keyed by proof id under R.
     Authorization,
     /// The blobs it holds, as handles without values.
@@ -136,7 +136,7 @@ impl WalkKind {
             Self::Authorization => 1,
             Self::References => 2,
             Self::Derive => 3,
-            Self::KeyedCommit => 4,
+            Self::KeyedFoundation => 4,
         }
     }
 
@@ -146,7 +146,7 @@ impl WalkKind {
             1 => Some(Self::Authorization),
             2 => Some(Self::References),
             3 => Some(Self::Derive),
-            4 => Some(Self::KeyedCommit),
+            4 => Some(Self::KeyedFoundation),
             _ => None,
         }
     }
@@ -475,7 +475,7 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
                 match kind {
                     WalkKind::Commit => health.confirmed.commits = agreed_root,
                     WalkKind::Derive => health.confirmed.derives = agreed_root,
-                    WalkKind::KeyedCommit => health.confirmed.keyed = agreed_root,
+                    WalkKind::KeyedFoundation => health.confirmed.keyed = agreed_root,
                     WalkKind::Authorization | WalkKind::References => {}
                 }
             });
@@ -770,7 +770,7 @@ pub(crate) enum Admit {
 pub(crate) enum Value {
     Commit(View<EncodedCommit>),
     Derive(View<EncodedDerive>),
-    KeyedCommit(triblespace_core::collection::KeyedCommit),
+    KeyedFoundation(triblespace_core::collection::KeyedFoundation),
     Proof(crate::grants::Grant),
     /// A held reference carries no value.
     Handle,
@@ -787,12 +787,15 @@ impl Value {
     /// The value as it travels in a VALUE frame; a held reference does not.
     pub(crate) fn bytes(&self, collection: CollectionHandle) -> Option<Vec<u8>> {
         match self {
-            Self::Commit(record) => (record.collection() == collection)
-                .then(|| record.body_bytes().to_vec()),
-            Self::Derive(record) => (record.collection() == collection)
-                .then(|| record.body_bytes().to_vec()),
-            Self::KeyedCommit(claim) => (claim.collection() == collection)
-                .then(|| claim.to_bytes().to_vec()),
+            Self::Commit(record) => {
+                (record.collection() == collection).then(|| record.body_bytes().to_vec())
+            }
+            Self::Derive(record) => {
+                (record.collection() == collection).then(|| record.body_bytes().to_vec())
+            }
+            Self::KeyedFoundation(claim) => {
+                (claim.collection() == collection).then(|| claim.to_bytes().to_vec())
+            }
             Self::Proof(proof) => Some(proof.as_bytes().to_vec()),
             Self::Handle => None,
         }
@@ -825,11 +828,11 @@ pub(crate) fn admit_value(
                 Admit::Land(vec![NetEvent::CollectionRecord(record)]),
             ))
         }
-        WalkKind::KeyedCommit => {
-            let claim = decode_keyed_commit(collection, key, bytes)?;
+        WalkKind::KeyedFoundation => {
+            let claim = decode_keyed_foundation(collection, key, bytes)?;
             Ok((
-                Value::KeyedCommit(claim),
-                Admit::Land(vec![NetEvent::KeyedCommit(claim)]),
+                Value::KeyedFoundation(claim),
+                Admit::Land(vec![NetEvent::KeyedFoundation(claim)]),
             ))
         }
         WalkKind::Authorization => bail!("grants are admitted by their walk's gate"),
@@ -837,25 +840,25 @@ pub(crate) fn admit_value(
     }
 }
 
-/// The keyed COMMIT a walk's VALUE carries under `key`, structurally: the
+/// The keyed foundation a walk's VALUE carries under `key`, structurally: the
 /// fixed length and tag, the walked collection, and a fingerprint of these
 /// exact bytes equal to the key. Its signature and WRITE authority are not
 /// checked here; admission decides those against the receiver's own store.
-pub(crate) fn decode_keyed_commit(
+pub(crate) fn decode_keyed_foundation(
     collection: CollectionHandle,
     key: [u8; KEY_BYTES],
     bytes: &[u8],
-) -> anyhow::Result<triblespace_core::collection::KeyedCommit> {
-    use triblespace_core::collection::{KEYED_COMMIT_BYTES_LEN, KeyedCommit};
-    let Ok(bytes) = <&[u8; KEYED_COMMIT_BYTES_LEN]>::try_from(bytes) else {
-        bail!("a keyed COMMIT of {} bytes", bytes.len());
+) -> anyhow::Result<triblespace_core::collection::KeyedFoundation> {
+    use triblespace_core::collection::{KEYED_FOUNDATION_BYTES_LEN, KeyedFoundation};
+    let Ok(bytes) = <&[u8; KEYED_FOUNDATION_BYTES_LEN]>::try_from(bytes) else {
+        bail!("a keyed foundation of {} bytes", bytes.len());
     };
-    let claim = KeyedCommit::from_bytes_trusted(bytes)?;
+    let claim = KeyedFoundation::from_bytes_trusted(bytes)?;
     if claim.collection() != collection {
-        bail!("a keyed COMMIT of another collection");
+        bail!("a keyed foundation of another collection");
     }
     if claim.fingerprint().raw() != key {
-        bail!("a keyed COMMIT under another record's key");
+        bail!("a keyed foundation under another record's key");
     }
     Ok(claim)
 }
@@ -918,7 +921,7 @@ pub(crate) fn admit_fetched(
 pub(crate) fn base(kind: WalkKind, collection: CollectionHandle) -> Vec<u8> {
     match kind {
         WalkKind::Authorization => collection.raw.to_vec(),
-        WalkKind::Commit | WalkKind::Derive | WalkKind::KeyedCommit | WalkKind::References => {
+        WalkKind::Commit | WalkKind::Derive | WalkKind::KeyedFoundation | WalkKind::References => {
             Vec::new()
         }
     }
@@ -928,7 +931,7 @@ pub(crate) fn summary(kind: WalkKind, overlay: &CollectionRepairOverlay) -> Patc
     match kind {
         WalkKind::Commit => PatchSummary::from_patch(overlay.records().commits()),
         WalkKind::Derive => PatchSummary::from_patch(overlay.records().derives()),
-        WalkKind::KeyedCommit => PatchSummary::from_patch(overlay.records().keyed()),
+        WalkKind::KeyedFoundation => PatchSummary::from_patch(overlay.records().keyed()),
         WalkKind::Authorization => unreachable!("grants are pinned from the grant index"),
         WalkKind::References => PatchSummary::from_patch(overlay.blob_inventory()),
     }
@@ -945,7 +948,7 @@ pub(crate) fn local_summary(
     match kind {
         WalkKind::Commit => node_summary(overlay.records().commits(), prefix),
         WalkKind::Derive => node_summary(overlay.records().derives(), prefix),
-        WalkKind::KeyedCommit => node_summary(overlay.records().keyed(), prefix),
+        WalkKind::KeyedFoundation => node_summary(overlay.records().keyed(), prefix),
         WalkKind::Authorization => unreachable!("grants are pinned from the grant index"),
         WalkKind::References => node_summary(overlay.blob_inventory(), prefix),
     }
@@ -975,7 +978,7 @@ pub(crate) fn node(
         WalkKind::Derive => {
             patch_node_response(overlay.records().derives(), &[], prefix, |_, _| Ok(()))
         }
-        WalkKind::KeyedCommit => {
+        WalkKind::KeyedFoundation => {
             patch_node_response(overlay.records().keyed(), &[], prefix, |_, _| Ok(()))
         }
         WalkKind::Authorization => unreachable!("grants are pinned from the grant index"),
@@ -996,9 +999,24 @@ pub(crate) fn value(
     key: [u8; KEY_BYTES],
 ) -> Option<Value> {
     match kind {
-        WalkKind::Commit => overlay.records().commits().get(&key).cloned().map(Value::Commit),
-        WalkKind::Derive => overlay.records().derives().get(&key).cloned().map(Value::Derive),
-        WalkKind::KeyedCommit => overlay.records().keyed().get(&key).copied().map(Value::KeyedCommit),
+        WalkKind::Commit => overlay
+            .records()
+            .commits()
+            .get(&key)
+            .cloned()
+            .map(Value::Commit),
+        WalkKind::Derive => overlay
+            .records()
+            .derives()
+            .get(&key)
+            .cloned()
+            .map(Value::Derive),
+        WalkKind::KeyedFoundation => overlay
+            .records()
+            .keyed()
+            .get(&key)
+            .copied()
+            .map(Value::KeyedFoundation),
         WalkKind::Authorization => unreachable!("grants are pinned from the grant index"),
         WalkKind::References => overlay
             .blob_inventory()
@@ -2839,8 +2857,8 @@ pub(crate) mod tests {
                             )
                             .is_ok()
                         }
-                        NetEvent::KeyedCommit(claim) => {
-                            triblespace_core::repo::KeyedCommitStore::insert_keyed_commit(
+                        NetEvent::KeyedFoundation(claim) => {
+                            triblespace_core::repo::KeyedCommitStore::insert_keyed_foundation(
                                 &mut self.store,
                                 &claim,
                             )
@@ -6460,57 +6478,72 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
-mod keyed_commit_value_tests {
-    use triblespace_core::collection::{KEYED_COMMIT_BYTES_LEN, KeyedCommit};
+mod keyed_foundation_value_tests {
+    use triblespace_core::collection::{
+        KeyedAttach, KeyedCommit, KeyedDerive, KeyedFoundation, SourceLocator,
+    };
     use triblespace_core::inline::Inline;
     use triblespace_core::signing::Signer;
 
     use super::*;
 
-    fn claim(collection: CollectionHandle) -> KeyedCommit {
+    #[test]
+    fn keyed_walk_carries_both_foundations_and_no_local_attachments() {
+        let collection = Inline::new([1; 32]);
         let signer = Signer::ml_dsa_44_from_seed(&[5; 32]).unwrap();
-        KeyedCommit::sign(&signer, collection, Inline::new([6; 32]), Inline::new([7; 32]))
+        let data = Inline::new([6; 32]);
+        let commit = KeyedCommit::sign(&signer, collection, data, Inline::new([7; 32]))
             .unwrap()
-            .0
-    }
-
-    #[test]
-    fn a_keyed_commit_value_is_admitted_structurally_under_its_own_key() {
-        let collection = Inline::new([1; 32]);
-        let claim = claim(collection);
-        let bytes = claim.to_bytes();
-        let key = claim.fingerprint().raw();
-        let (value, admit) = admit_value(WalkKind::KeyedCommit, collection, key, &bytes).unwrap();
-        assert_eq!(value.bytes(collection).unwrap(), bytes.to_vec());
-        assert!(matches!(
-            admit,
-            Admit::Land(events) if matches!(events[..], [NetEvent::KeyedCommit(ref landed)] if *landed == claim)
-        ));
-        // Retained as received: an unsigned-by-anyone check is admission's.
-        assert_eq!(WalkKind::from_wire(WalkKind::KeyedCommit.wire()), Some(WalkKind::KeyedCommit));
-    }
-
-    #[test]
-    fn a_keyed_commit_value_of_another_collection_key_length_or_kind_is_refused() {
-        let collection = Inline::new([1; 32]);
-        let claim = claim(collection);
-        let bytes = claim.to_bytes();
-        let key = claim.fingerprint().raw();
-        let refused = |collection, key, bytes: &[u8]| {
-            admit_value(WalkKind::KeyedCommit, collection, key, bytes).is_err()
-        };
-        assert!(refused(Inline::new([2; 32]), key, &bytes), "another collection");
-        assert!(refused(collection, [9; 32], &bytes), "another record's key");
-        assert!(refused(collection, key, &bytes[..KEYED_COMMIT_BYTES_LEN - 1]), "short");
-        let mut long = bytes.to_vec();
-        long.push(0);
-        assert!(refused(collection, key, &long), "long");
-        let mut tagged = bytes;
-        tagged[0] ^= 1;
-        assert!(refused(collection, key, &tagged), "another kind's tag");
-        // A keyed claim is no value of the other record walks either.
-        for kind in [WalkKind::Commit, WalkKind::Derive] {
-            assert!(admit_value(kind, collection, key, &bytes).is_err(), "{kind:?}");
+            .0;
+        let derive = KeyedDerive::sign(&signer, collection, SourceLocator::of([7; 32]), data)
+            .unwrap()
+            .0;
+        let attach = KeyedAttach::sign(&signer, collection, data, Inline::new([7; 32]))
+            .unwrap()
+            .0;
+        let kind = WalkKind::KeyedFoundation;
+        assert_eq!(WalkKind::from_wire(kind.wire()), Some(kind));
+        assert!(
+            admit_value(
+                kind,
+                collection,
+                attach.fingerprint().raw(),
+                &attach.to_bytes()
+            )
+            .is_err()
+        );
+        for claim in [
+            KeyedFoundation::Commit(commit),
+            KeyedFoundation::Derive(derive),
+        ] {
+            let bytes = claim.to_bytes();
+            let key = claim.fingerprint().raw();
+            let (value, admit) = admit_value(kind, collection, key, &bytes).unwrap();
+            assert_eq!(value.bytes(collection).unwrap(), bytes.to_vec());
+            assert!(matches!(
+                admit,
+                Admit::Land(events) if matches!(events[..], [NetEvent::KeyedFoundation(landed)] if landed == claim)
+            ));
+            let refused =
+                |collection, key, bytes: &[u8]| admit_value(kind, collection, key, bytes).is_err();
+            assert!(
+                refused(Inline::new([2; 32]), key, &bytes),
+                "another collection"
+            );
+            assert!(refused(collection, [9; 32], &bytes), "another record's key");
+            assert!(refused(collection, key, &bytes[..bytes.len() - 1]), "short");
+            let mut long = bytes.to_vec();
+            long.push(0);
+            assert!(refused(collection, key, &long), "long");
+            let mut tagged = bytes;
+            tagged[0] ^= 1;
+            assert!(refused(collection, key, &tagged), "another kind's tag");
+            for other in [WalkKind::Commit, WalkKind::Derive] {
+                assert!(
+                    admit_value(other, collection, key, &bytes).is_err(),
+                    "{other:?}"
+                );
+            }
         }
     }
 }

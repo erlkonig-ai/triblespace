@@ -552,11 +552,11 @@ where
 {
     type KeyedCommitsError = <S::Snapshot as triblespace_core::repo::KeyedCommitRead>::KeyedCommitsError;
 
-    fn keyed_commits(
+    fn keyed_foundations(
         &self,
         collection: triblespace_core::collection::CollectionHandle,
-    ) -> Result<Vec<triblespace_core::collection::KeyedCommit>, Self::KeyedCommitsError> {
-        self.frozen.keyed_commits(collection)
+    ) -> Result<Vec<triblespace_core::collection::KeyedFoundation>, Self::KeyedCommitsError> {
+        self.frozen.keyed_foundations(collection)
     }
 }
 

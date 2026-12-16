@@ -31,8 +31,8 @@ type CollectionRecordIndex = PATCH<INLINE_LEN, IdentitySchema, CollectionRecord,
 type CapabilityProofIndex = PATCH<INLINE_LEN, IdentitySchema, CapabilityProof, XorSip128>;
 type KeyedProofIndex = PATCH<INLINE_LEN, IdentitySchema, KeyedCapabilityProof, XorSip128>;
 /// Keyed COMMIT claims keyed by collection, then fingerprint.
-type KeyedCommitIndex =
-    PATCH<{ 2 * INLINE_LEN }, IdentitySchema, crate::collection::KeyedCommit, XorSip128>;
+type KeyedFoundationIndex =
+    PATCH<{ 2 * INLINE_LEN }, IdentitySchema, crate::collection::KeyedFoundation, XorSip128>;
 
 /// Simple in-memory implementation of the repository storage traits.
 ///
@@ -62,7 +62,7 @@ pub struct MemoryStore {
     /// Canonical complete capability proofs keyed by exact-body content id.
     capability_proofs: CapabilityProofIndex,
     keyed_proofs: KeyedProofIndex,
-    keyed_commits: KeyedCommitIndex,
+    keyed_foundations: KeyedFoundationIndex,
 }
 
 /// One O(1)-clone immutable observation of a [`MemoryStore`].
@@ -76,7 +76,7 @@ pub struct MemoryStoreSnapshot {
     collection_records: CollectionRecordIndex,
     capability_proofs: CapabilityProofIndex,
     keyed_proofs: KeyedProofIndex,
-    keyed_commits: KeyedCommitIndex,
+    keyed_foundations: KeyedFoundationIndex,
     wants: HashSet<WantRequest>,
 }
 
@@ -91,7 +91,7 @@ impl StoreSnapshot for MemoryStoreSnapshot {
             changes = changes.union(StoreChanges::BLOBS);
         }
         if previous.collection_records != self.collection_records
-            || previous.keyed_commits != self.keyed_commits
+            || previous.keyed_foundations != self.keyed_foundations
         {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
@@ -117,7 +117,7 @@ impl SnapshotSource for MemoryStore {
             collection_records: self.collection_records.clone(),
             capability_proofs: self.capability_proofs.clone(),
             keyed_proofs: self.keyed_proofs.clone(),
-            keyed_commits: self.keyed_commits.clone(),
+            keyed_foundations: self.keyed_foundations.clone(),
             wants: self.wants.clone(),
         })
     }
@@ -320,12 +320,12 @@ impl KeyedProofRead for MemoryStoreSnapshot {
 impl crate::repo::KeyedCommitRead for MemoryStoreSnapshot {
     type KeyedCommitsError = Infallible;
 
-    fn keyed_commits(
+    fn keyed_foundations(
         &self,
         collection: crate::collection::CollectionHandle,
-    ) -> Result<Vec<crate::collection::KeyedCommit>, Self::KeyedCommitsError> {
+    ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError> {
         Ok(self
-            .keyed_commits
+            .keyed_foundations
             .iter_entries_ordered()
             .filter(|(key, _)| key[..INLINE_LEN] == collection.raw)
             .map(|(_, commit)| *commit)
@@ -338,14 +338,15 @@ impl crate::repo::KeyedCommitStore for MemoryStore {
 
     /// Retained as received; admission verifies it. A fingerprint names the
     /// complete canonical bytes, so a repeat is the same claim.
-    fn insert_keyed_commit(
+    fn insert_keyed_foundation(
         &mut self,
-        commit: &crate::collection::KeyedCommit,
+        claim: &crate::collection::KeyedFoundation,
     ) -> Result<(), Self::KeyedCommitInsertError> {
         let mut key = [0; 2 * INLINE_LEN];
-        key[..INLINE_LEN].copy_from_slice(&commit.collection().raw);
-        key[INLINE_LEN..].copy_from_slice(&commit.fingerprint().raw());
-        self.keyed_commits.insert(&Entry::with_value(&key, *commit));
+        key[..INLINE_LEN].copy_from_slice(&claim.collection().raw);
+        key[INLINE_LEN..].copy_from_slice(&claim.fingerprint().raw());
+        self.keyed_foundations
+            .insert(&Entry::with_value(&key, *claim));
         Ok(())
     }
 }
@@ -389,10 +390,10 @@ impl crate::collection::covered::RecordDelta for MemoryStoreSnapshot {
             {
                 (
                     self.keyed_proofs.difference(&before.keyed_proofs),
-                    self.keyed_commits.difference(&before.keyed_commits),
+                    self.keyed_foundations.difference(&before.keyed_foundations),
                 )
             }
-            _ => (self.keyed_proofs.clone(), self.keyed_commits.clone()),
+            _ => (self.keyed_proofs.clone(), self.keyed_foundations.clone()),
         };
         // Scratch for this observation; the PATCHes remain the source.
         proofs
@@ -413,10 +414,7 @@ impl crate::collection::covered::RecordDelta for MemoryStoreSnapshot {
         collection: crate::collection::CollectionHandle,
     ) -> Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
         Ok((
-            crate::repo::KeyedCommitRead::keyed_commits(self, collection)?
-                .into_iter()
-                .map(crate::collection::KeyedFoundation::Commit)
-                .collect(),
+            crate::repo::KeyedCommitRead::keyed_foundations(self, collection)?,
             self.keyed_proofs(collection.into())?,
             // This backend retains no keyed ATTACH records.
             Vec::new(),
@@ -647,7 +645,7 @@ impl crate::repo::BlobStoreKeep for MemoryStore {
                 }
             }
         }
-        for (_, commit) in self.keyed_commits.iter_entries_ordered() {
+        for (_, commit) in self.keyed_foundations.iter_entries_ordered() {
             for root in commit.blob_references() {
                 if reader.contains_blob(root).unwrap_or(false) {
                     roots.retain_recursive(root);

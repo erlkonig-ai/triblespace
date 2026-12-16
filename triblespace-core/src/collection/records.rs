@@ -192,10 +192,12 @@ pub const KIND_COLLECTION_GOSSIP_V1: Id = id_hex!("9BB5B1F4D6FD8FB850B494C2CF51B
 
 /// Complete canonical fixed-record sizes, including kind and signature.
 pub const COLLECTION_COMMIT_BYTES_LEN: usize = 7 * 32;
+/// Fixed width of either signed foundation, including the kind.
+pub const KEYED_FOUNDATION_BYTES_LEN: usize = 6 * 32;
 /// Complete canonical [`KeyedCommit`] size: six 32-byte fields.
-pub const KEYED_COMMIT_BYTES_LEN: usize = 6 * 32;
+pub const KEYED_COMMIT_BYTES_LEN: usize = KEYED_FOUNDATION_BYTES_LEN;
 /// Complete canonical [`KeyedDerive`] size: six 32-byte fields.
-pub const KEYED_DERIVE_BYTES_LEN: usize = 6 * 32;
+pub const KEYED_DERIVE_BYTES_LEN: usize = KEYED_FOUNDATION_BYTES_LEN;
 /// Complete canonical [`KeyedAttach`] size: six 32-byte fields.
 pub const KEYED_ATTACH_BYTES_LEN: usize = 6 * 32;
 
@@ -896,6 +898,29 @@ pub enum KeyedFoundation {
 }
 
 impl KeyedFoundation {
+    /// Decode only the two replicated keyed kinds. Signatures are checked at admission.
+    pub fn from_bytes_trusted(
+        bytes: &[u8; KEYED_FOUNDATION_BYTES_LEN],
+    ) -> Result<Self, RecordDecodeError> {
+        match canonical_kind(bytes)? {
+            KIND_COLLECTION_KEYED_COMMIT => {
+                KeyedCommit::from_bytes_trusted(bytes).map(Self::Commit)
+            }
+            KIND_COLLECTION_KEYED_DERIVE => {
+                KeyedDerive::from_bytes_trusted(bytes).map(Self::Derive)
+            }
+            other => Err(RecordDecodeError::InvalidKind(other)),
+        }
+    }
+
+    /// The original signed body, including its kind.
+    pub fn to_bytes(&self) -> [u8; KEYED_FOUNDATION_BYTES_LEN] {
+        match self {
+            Self::Commit(c) => c.to_bytes(),
+            Self::Derive(d) => d.to_bytes(),
+        }
+    }
+
     /// Collection whose WRITE policy applies.
     pub fn collection(&self) -> CollectionHandle {
         match self {

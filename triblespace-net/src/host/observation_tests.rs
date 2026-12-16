@@ -184,11 +184,11 @@ impl<R: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCo
 {
     type KeyedCommitsError = R::KeyedCommitsError;
 
-    fn keyed_commits(
+    fn keyed_foundations(
         &self,
         collection: triblespace_core::collection::CollectionHandle,
-    ) -> Result<Vec<triblespace_core::collection::KeyedCommit>, Self::KeyedCommitsError> {
-        self.inner.keyed_commits(collection)
+    ) -> Result<Vec<triblespace_core::collection::KeyedFoundation>, Self::KeyedCommitsError> {
+        self.inner.keyed_foundations(collection)
     }
 }
 

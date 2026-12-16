@@ -29,8 +29,8 @@ use triblespace_core::collection::descriptor::named_with_policies;
 use triblespace_core::collection::selection::{CONFIG_COLLECTION_NAME, write_sync_selection};
 use triblespace_core::collection::successor::quorum_binding;
 use triblespace_core::collection::{
-    ACTION_READ, ACTION_WRITE, Collection, CollectionHandle, CollectionSnapshotExt,
-    CollectionStoreExt, CoverageRead, KeyedCommit, private_policy, write_capability,
+    ACTION_READ, ACTION_WRITE, Collection, CollectionHandle, CollectionStoreExt, CoverageRead,
+    KeyedCommit, private_policy, write_capability,
 };
 use triblespace_core::metadata;
 use triblespace_core::prelude::entity;
@@ -413,4 +413,156 @@ async fn w2_a_carried_keyed_record_keeps_its_author() {
         BTreeSet::from([a_handle]),
         "B authenticated only A; C was never a host B met"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_derive_reaches_a_cold_reader_with_its_output() {
+    use triblespace_core::blob::Blob;
+    use triblespace_core::collection::{KeyedDerive, KeyedFoundation, SourceLocator};
+    use triblespace_core::inline::Inline;
+    use triblespace_core::repo::{BlobStoreList, StoreRead};
+    use triblespace_core::signing::SigningPublicKey;
+    struct Mirror;
+
+    impl triblespace_core::collection::DeriveMapping for Mirror {
+        type Source = triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+        type Target = triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+
+        fn fragment(&self) -> triblespace_core::trible::Fragment {
+            use triblespace_core::collection::records::{
+                KIND_COLLECTION_MAPPING, mapping_algorithm,
+            };
+            use triblespace_core::metadata;
+            triblespace_core::macros::entity! {
+                metadata::tag: KIND_COLLECTION_MAPPING,
+                mapping_algorithm*: triblespace_core::macros::entity! {
+                    metadata::tag: metadata::KIND_COLLECTION_MAPPING_ALGORITHM,
+                    metadata::name: "loopback mirror",
+                },
+            }
+        }
+
+        fn bind(
+            _: &triblespace_core::trible::Fragment,
+            _: &triblespace_core::trible::Fragment,
+        ) -> Result<Self, triblespace_core::collection::CollectionOperationError> {
+            Ok(Self)
+        }
+
+        fn map<R: StoreRead>(
+            &self,
+            source: &Blob<Self::Source>,
+            _: &R,
+        ) -> Result<Blob<Self::Target>, triblespace_core::collection::CollectionOperationError>
+        {
+            Ok(source.clone())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let author = offline(71);
+    let reader = offline(72);
+    let a_config = SigningKey::from_bytes(&[73; 32]);
+    let b_config = SigningKey::from_bytes(&[74; 32]);
+    let read = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [author.public_key(), reader.public_key()],
+        1,
+    )
+    .unwrap();
+    let write = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [author.public_key()],
+        1,
+    )
+    .unwrap();
+    let policy = read + write;
+    let setup = |path: &Path, config: &SigningKey| {
+        std::fs::File::create(path).unwrap();
+        let mut pile = Pile::open(path).unwrap();
+        let selection = pile
+            .collection(
+                CONFIG_COLLECTION_NAME,
+                private_policy(config.verifying_key()),
+            )
+            .unwrap();
+        let source = pile
+            .collection("source", private_policy(a_config.verifying_key()))
+            .unwrap();
+        let target = pile
+            .derive_with(source, Mirror, policy.clone())
+            .unwrap()
+            .handle();
+        write_sync_selection(&mut pile, selection, config, target, true).unwrap();
+        (pile, target)
+    };
+    let a_path = directory.path().join("writer.pile");
+    let b_path = directory.path().join("reader.pile");
+    let (mut writer, target) = setup(&a_path, &a_config);
+    let (mut cold, other) = setup(&b_path, &b_config);
+    assert_eq!(other, target);
+    let output = writer
+        .put::<SimpleArchive, _>(payload("derived").facts().clone())
+        .unwrap();
+    let (claim, key, signature) = KeyedDerive::sign(
+        &author,
+        target,
+        SourceLocator::of([75; 32]),
+        Inline::new(output.raw),
+    )
+    .unwrap();
+    writer.put::<SigningPublicKey, _>(key).unwrap();
+    writer.put::<SigningSignature, _>(signature).unwrap();
+    writer.insert_keyed_derive(&claim).unwrap();
+    let has_claim = |index: &triblespace_core::collection::coverage::CoverageIndex| {
+        index
+            .accepted_keyed_foundations_in(target)
+            .any(|c| *c == KeyedFoundation::Derive(claim))
+    };
+    assert!(has_claim(&writer.snapshot().unwrap().coverage_index()));
+    assert!(!cold.snapshot().unwrap().contains_blob(output).unwrap());
+    assert!(
+        cold.snapshot()
+            .unwrap()
+            .keyed_derives(target)
+            .unwrap()
+            .is_empty()
+    );
+    writer.close().unwrap();
+    cold.close().unwrap();
+    let (mut a, ep) = host_on(
+        endpoint_identity_of(author).unwrap(),
+        &a_config,
+        open(&a_path),
+        None,
+    )
+    .await;
+    let (mut b, _ep) = host_on(
+        endpoint_identity_of(reader).unwrap(),
+        &b_config,
+        open(&b_path),
+        Some(&ep),
+    )
+    .await;
+    for peer in [&mut a, &mut b] {
+        peer.activate_collection(target);
+    }
+    let mut reconciler = Reconciler::new().with_replication(ReplicationMode::Shallow, [target]);
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            a.refresh();
+            b.refresh();
+            {
+                let snapshot = b.snapshot().unwrap();
+                let index = snapshot.index(&BTreeSet::from([target])).unwrap();
+                if has_claim(&index) && snapshot.contains_blob(output).unwrap() {
+                    return;
+                }
+            }
+            reconciler.tick(&mut b).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("reader admits the signed leaf and obtains its output");
 }

@@ -469,7 +469,7 @@ where
                 NetEvent::CollectionRecord(record) => store.insert(record).is_ok(),
                 NetEvent::CapabilityProof(proof) => store.insert_proof(proof).is_ok(),
                 NetEvent::KeyedProof(proof) => store.insert_keyed_proof(&proof).is_ok(),
-                NetEvent::KeyedCommit(claim) => store.insert_keyed_commit(&claim).is_ok(),
+                NetEvent::KeyedFoundation(claim) => store.insert_keyed_foundation(&claim).is_ok(),
                 NetEvent::Blob(blob) => store.put::<UnknownBlob, _>(blob).is_ok(),
                 NetEvent::Held { collection, handle } => {
                     store.note_held(collection, Inline::new(handle));
@@ -1182,9 +1182,9 @@ where
                             tracing::warn!(%error, "admitting keyed authorization proof failed")
                         }
                     }
-                    NetEvent::KeyedCommit(claim) => {
-                        if let Err(error) = store.insert_keyed_commit(&claim) {
-                            tracing::warn!(%error, "retaining keyed COMMIT claim failed")
+                    NetEvent::KeyedFoundation(claim) => {
+                        if let Err(error) = store.insert_keyed_foundation(&claim) {
+                            tracing::warn!(%error, "retaining keyed foundation claim failed")
                         }
                     }
                 }
@@ -1528,11 +1528,11 @@ where
 {
     type KeyedCommitInsertError = <S as KeyedCommitStore>::KeyedCommitInsertError;
 
-    fn insert_keyed_commit(
+    fn insert_keyed_foundation(
         &mut self,
-        commit: &triblespace_core::collection::KeyedCommit,
+        claim: &triblespace_core::collection::KeyedFoundation,
     ) -> Result<(), Self::KeyedCommitInsertError> {
-        self.store().insert_keyed_commit(commit)
+        self.store().insert_keyed_foundation(claim)
     }
 }
 

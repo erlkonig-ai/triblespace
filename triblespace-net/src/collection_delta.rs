@@ -5,8 +5,8 @@
 //! fingerprint ordering, and bounded `current - previous` selection. It deliberately
 //! does not resolve referenced blobs or decide READ/WRITE policy.
 //!
-//! Only foundations replicate: a collection's COMMITs, keyed COMMITs and
-//! DERIVEs. A MERGE is
+//! Only foundations replicate: COMMIT and DERIVE in legacy and keyed form.
+//! A MERGE is
 //! the signing host's own lattice node; it never enters a record PATCH, is
 //! never encoded for a peer, and a peer's MERGE is refused on decode.
 
@@ -15,11 +15,11 @@ use std::error::Error;
 use std::fmt;
 use anybytes::View;
 
+use triblespace_core::collection::KeyedFoundation;
 use triblespace_core::collection::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordView, CollectionRecordFingerprint,
     CollectionRecordSelector, RecordDecodeError, RecordViewChanges, EncodedCommit, EncodedDerive,
 };
-use triblespace_core::collection::KeyedCommit;
 use triblespace_core::patch::{Blake3Merkle, Entry as PatchEntry, IdentitySchema, PATCH};
 use triblespace_core::repo::KeyedCommitRead;
 
@@ -31,9 +31,9 @@ pub struct CollectionRecordPatch {
     collection: CollectionHandle,
     commits: PATCH<32, IdentitySchema, View<EncodedCommit>, Blake3Merkle>,
     derives: PATCH<32, IdentitySchema, View<EncodedDerive>, Blake3Merkle>,
-    /// Signed keyed COMMIT claims by fingerprint, retained as received:
+    /// Signed keyed foundation claims by fingerprint, retained as received:
     /// inclusion is structural, admission is each reader's own decision.
-    keyed: PATCH<32, IdentitySchema, KeyedCommit, Blake3Merkle>,
+    keyed: PATCH<32, IdentitySchema, KeyedFoundation, Blake3Merkle>,
 }
 
 impl CollectionRecordPatch {
@@ -42,7 +42,7 @@ impl CollectionRecordPatch {
         self.collection
     }
 
-    /// Independent COMMIT, DERIVE and keyed COMMIT summaries, never a
+    /// Independent COMMIT, DERIVE and keyed foundation summaries, never a
     /// synthetic union root.
     pub fn summaries(&self) -> [PatchSummary; 3] {
         [
@@ -62,20 +62,20 @@ impl CollectionRecordPatch {
         self.commits.is_empty() && self.derives.is_empty() && self.keyed.is_empty()
     }
 
-    /// The immutable keyed COMMIT fingerprint-to-claim relation.
-    pub fn keyed(&self) -> &PATCH<32, IdentitySchema, KeyedCommit, Blake3Merkle> {
+    /// The immutable keyed foundation fingerprint-to-claim relation.
+    pub fn keyed(&self) -> &PATCH<32, IdentitySchema, KeyedFoundation, Blake3Merkle> {
         &self.keyed
     }
 
-    /// This PATCH with exactly the keyed COMMITs `snapshot` holds for its
+    /// This PATCH with exactly the keyed foundations `snapshot` holds for its
     /// collection. Claims are grow-only, so a prior PATCH whose keys all
     /// remain is extended and its subtrees kept; otherwise it is rebuilt.
-    pub fn with_keyed_commits<R: KeyedCommitRead>(
+    pub fn with_keyed_foundations<R: KeyedCommitRead>(
         mut self,
         snapshot: &R,
     ) -> Result<Self, CollectionRecordPatchError<R::KeyedCommitsError>> {
         let claims = snapshot
-            .keyed_commits(self.collection)
+            .keyed_foundations(self.collection)
             .map_err(CollectionRecordPatchError::Store)?;
         let mut current = PATCH::<32, IdentitySchema, (), Blake3Merkle>::new();
         for claim in &claims {
