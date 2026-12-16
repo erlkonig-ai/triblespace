@@ -195,10 +195,13 @@ pub struct Coverage {
     /// they arrived in; a collection with none has no entry at all. Only
     /// that collection's own records can unblock them.
     blocked: PATCH<32, IdentitySchema, BlockedJoins>,
-    /// `collection || node || signer` for every believed foundation and
+    /// `collection || node || signer` for every believed legacy foundation and
     /// leaf: the signer of each COMMIT or DERIVE that produced the node. A
     /// join records no owner: every join the index believes is the host's.
     owners: OwnerSet,
+    /// Same coordinates, separate key domain. The final segment is a
+    /// signing public key blob handle, never raw Ed25519 public key bytes.
+    keyed_owners: OwnerSet,
     /// `collection || locator || output` for every believed leaf. Answers
     /// "has the source foundation with this locator been derived into this
     /// collection, and to what?" by the DERIVE relation's own key.
@@ -373,7 +376,7 @@ impl Coverage {
             .collect()
     }
 
-    /// Every signer of a believed COMMIT or DERIVE that produced this node,
+    /// Every legacy signer of a believed COMMIT or DERIVE producing this node,
     /// ascending. A node only a join produced has none.
     pub fn owners(
         &self,
@@ -391,7 +394,7 @@ impl Coverage {
         owners
     }
 
-    /// Whether `signer` signed a believed record that produced this node.
+    /// Whether `signer` signed a believed legacy record that produced this node.
     pub fn owned_by(
         &self,
         collection: CollectionHandle,
@@ -399,6 +402,20 @@ impl Coverage {
         signer: Inline<ED25519PublicKey>,
     ) -> bool {
         self.owners
+            .get(&triple(collection.raw, node.raw, signer.raw))
+            .is_some()
+    }
+
+    /// Whether an admitted keyed claim by this signer produced the foundation.
+    /// This scopes per-writer derivation. It says nothing about another
+    /// claim's metadata or the signer's authority to write the target.
+    pub fn owned_by_key(
+        &self,
+        collection: CollectionHandle,
+        node: CollectionData,
+        signer: crate::capability::keyed::Principal,
+    ) -> bool {
+        self.keyed_owners
             .get(&triple(collection.raw, node.raw, signer.raw))
             .is_some()
     }
@@ -2011,7 +2028,14 @@ impl CoverageIndex {
             QuorumOutcome::Met => {
                 self.accepted_keyed
                     .insert(&Entry::with_value(&key, *commit));
-                // Key handles never enter the legacy Ed25519 owner relation.
+                // Publish ownership even if this payload already has support
+                // through a different author. Like the support itself, it is
+                // rebuilt when a re-decision loses an accepted claim.
+                self.published.keyed_owners.insert(&Entry::new(&triple(
+                    collection.raw,
+                    commit.data().raw,
+                    commit.public_key().raw,
+                )));
                 self.believe(
                     collection,
                     Attestation::Foundation {

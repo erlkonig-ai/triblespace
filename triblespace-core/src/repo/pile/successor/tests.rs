@@ -803,6 +803,9 @@ fn keyed_admission_inventory_tracks_exact_cold_operands_and_claims() {
     assert_eq!(cold.unadmitted_keyed_in(c), 1);
     assert_eq!(pending(&cold, c), BTreeSet::from([c.raw]));
     assert_eq!(cold.accepted_keyed_commits_in(c).count(), 0);
+    assert!(!cold
+        .published()
+        .owned_by_key(c, claim.data(), claim.public_key()));
 
     copy_blob(&mut sink, &source_view, c.raw);
     assert_eq!(
@@ -926,6 +929,14 @@ fn keyed_admission_inventory_tracks_exact_cold_operands_and_claims() {
     );
     assert_eq!(replayed.unadmitted_keyed_in(c), 1);
     assert!(pending(&replayed, c).is_empty());
+    for view in [&mixed, &replayed] {
+        let coverage = view.published();
+        assert!(coverage.owned_by_key(c, claim.data(), claim.public_key()));
+        assert!(!coverage.owned_by_key(c, claim.data(), inert.public_key()));
+        assert!(!coverage.owned_by_key(c, foreign.data(), claim.public_key()));
+        assert!(!coverage.owned_by_key(other.handle(), claim.data(), claim.public_key()));
+        assert!(coverage.owners(c, claim.data()).is_empty());
+    }
     reopened.close().unwrap();
     source.close().unwrap();
 }
@@ -1017,6 +1028,17 @@ fn selective_admission_loss(independent: bool) {
         .count();
     assert_eq!(admitted_claims, 1 + usize::from(independent));
 
+    let c = collection.handle();
+    let data = lost_claim.data();
+    let first = lost_claim.public_key();
+    let second = kept_author.public_key().get_handle();
+    let before = admitted.index(&scope).unwrap();
+    assert!(before.published().owned_by_key(c, data, first));
+    assert_eq!(
+        before.published().owned_by_key(c, data, second),
+        independent
+    );
+
     // Lose exactly the signature of the proof admitting `lost_author`.
     let resident: Vec<Inline<Handle<UnknownBlob>>> = hybrid
         .blobs
@@ -1033,6 +1055,12 @@ fn selective_admission_loss(independent: bool) {
     assert!(lost.contains_blob(Inline::<Handle<UnknownBlob>>::new(lost_claim.data().raw)).unwrap(), "payload stays");
     assert!(lost.contains_blob(Inline::<Handle<UnknownBlob>>::new(collection.handle().raw)).unwrap(), "descriptor stays");
     let lost_index = lost.index(&scope).unwrap();
+    assert!(!lost_index.published().owned_by_key(c, data, first));
+    assert_eq!(
+        lost_index.published().owned_by_key(c, data, second),
+        independent
+    );
+    assert!(before.published().owned_by_key(c, data, first));
     assert_eq!(
         lost_index
             .accepted_keyed_commits_in(collection.handle())
