@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added a keyed DERIVE record with its own signature domain. Its source
+  locator is signed and excluded from blob requests. Storage, admission
+  and network publication remain separate work.
+
 - Listing collections alongside an index read now preserves notifications when
   a late signature or capability proof changes which claims the index accepts.
 

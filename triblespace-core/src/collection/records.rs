@@ -111,6 +111,10 @@ pub const KIND_COLLECTION_ATTACH: [u8; 32] =
 /// protocol message signs under it. See [`KeyedCommit::signing_transcript`].
 pub const KIND_COLLECTION_KEYED_COMMIT: [u8; 32] =
     hex_literal::hex!("F3E4B31B6F4A54A2C126E779505E0097BADB856A3328EC46E37F1C7EA5E83FF6");
+/// KEYED DERIVE signature domain. As for [`KIND_COLLECTION_KEYED_COMMIT`],
+/// the marker concatenates two `trible genid` results (2026-12-16).
+pub const KIND_COLLECTION_KEYED_DERIVE: [u8; 32] =
+    hex_literal::hex!("0D15962A11544F88FD5FB6143E9AB1BBB8B47D57DE88BBF7A261E06F8929B89F");
 /// KEYED ATTACH kind: an ATTACH whose signer is named by key handle.
 ///
 /// An opaque marker, minted as [`KIND_COLLECTION_KEYED_COMMIT`] was: two
@@ -190,6 +194,8 @@ pub const KIND_COLLECTION_GOSSIP_V1: Id = id_hex!("9BB5B1F4D6FD8FB850B494C2CF51B
 pub const COLLECTION_COMMIT_BYTES_LEN: usize = 7 * 32;
 /// Complete canonical [`KeyedCommit`] size: six 32-byte fields.
 pub const KEYED_COMMIT_BYTES_LEN: usize = 6 * 32;
+/// Complete canonical [`KeyedDerive`] size: six 32-byte fields.
+pub const KEYED_DERIVE_BYTES_LEN: usize = 6 * 32;
 /// Complete canonical [`KeyedAttach`] size: six 32-byte fields.
 pub const KEYED_ATTACH_BYTES_LEN: usize = 6 * 32;
 
@@ -644,7 +650,7 @@ impl CollectionCommit {
     }
 }
 
-/// Why a [`KeyedCommit`] did not verify.
+/// Why a keyed collection record did not verify.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyedCommitVerificationError {
     /// The signer's key blob could not be read by its handle.
@@ -665,9 +671,9 @@ pub enum KeyedCommitVerificationError {
 impl fmt::Display for KeyedCommitVerificationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyUnavailable => write!(f, "keyed commit's key blob is unavailable"),
+            Self::KeyUnavailable => write!(f, "keyed record's key blob is unavailable"),
             Self::SignatureUnavailable => {
-                write!(f, "keyed commit's signature blob is unavailable")
+                write!(f, "keyed record's signature blob is unavailable")
             }
             Self::KeyHandleMismatch => write!(f, "key blob does not match the record's key handle"),
             Self::SignatureHandleMismatch => {
@@ -683,6 +689,50 @@ impl fmt::Display for KeyedCommitVerificationError {
 }
 
 impl Error for KeyedCommitVerificationError {}
+
+// All three keyed statements end in the same detached key and signature
+// handles. Verify the literal prefix, including the statement's own kind.
+// Only the typed record knows what the three fields between them mean.
+fn verify_keyed<B: BlobStoreGet>(
+    bytes: &[u8; 6 * 32],
+    blobs: &B,
+) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
+    let key = blobs
+        .get(Inline::new(field(bytes, 4)))
+        .map_err(|_| KeyedCommitVerificationError::KeyUnavailable)?;
+    let signature = blobs
+        .get(Inline::new(field(bytes, 5)))
+        .map_err(|_| KeyedCommitVerificationError::SignatureUnavailable)?;
+    verify_keyed_blobs(bytes, &key, &signature)
+}
+
+fn verify_keyed_blobs(
+    bytes: &[u8; 6 * 32],
+    key: &Blob<SigningPublicKey>,
+    signature: &Blob<SigningSignature>,
+) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
+    if key.get_handle().raw != field(bytes, 4) {
+        return Err(KeyedCommitVerificationError::KeyHandleMismatch);
+    }
+    if signature.get_handle().raw != field(bytes, 5) {
+        return Err(KeyedCommitVerificationError::SignatureHandleMismatch);
+    }
+    let key = PublicKey::try_from_blob(key.clone())
+        .map_err(KeyedCommitVerificationError::MalformedKey)?;
+    #[cfg(test)]
+    match field(bytes, 0) {
+        KIND_COLLECTION_KEYED_COMMIT => {
+            KEYED_COMMIT_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1))
+        }
+        KIND_COLLECTION_KEYED_ATTACH => {
+            KEYED_ATTACH_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1))
+        }
+        _ => {}
+    }
+    crate::signing::verify(&key, &bytes[..5 * 32], signature.bytes.as_ref())
+        .map_err(KeyedCommitVerificationError::Signature)?;
+    Ok(key.scheme())
+}
 
 /// Signed exogenous membership assertion whose signer is named by the handle
 /// of a [`SigningPublicKey`] blob and whose signature is a
@@ -787,43 +837,16 @@ impl KeyedCommit {
         &self,
         blobs: &B,
     ) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
-        let key: Blob<SigningPublicKey> = blobs
-            .get(self.public_key)
-            .map_err(|_| KeyedCommitVerificationError::KeyUnavailable)?;
-        let signature: Blob<SigningSignature> = blobs
-            .get(self.signature)
-            .map_err(|_| KeyedCommitVerificationError::SignatureUnavailable)?;
-        self.verified_blob_scheme(&key, &signature)
+        verify_keyed(&self.to_bytes(), blobs)
     }
 
-    /// Verify against blobs already in hand. Each must hash to the handle the
-    /// record names.
+    /// Verify the key and signature against both signed bytes and handles.
     pub fn verify_blobs(
         &self,
         key: &Blob<SigningPublicKey>,
         signature: &Blob<SigningSignature>,
     ) -> Result<(), KeyedCommitVerificationError> {
-        self.verified_blob_scheme(key, signature).map(drop)
-    }
-
-    fn verified_blob_scheme(
-        &self,
-        key: &Blob<SigningPublicKey>,
-        signature: &Blob<SigningSignature>,
-    ) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
-        if key.get_handle() != self.public_key {
-            return Err(KeyedCommitVerificationError::KeyHandleMismatch);
-        }
-        if signature.get_handle() != self.signature {
-            return Err(KeyedCommitVerificationError::SignatureHandleMismatch);
-        }
-        let key = PublicKey::try_from_blob(key.clone())
-            .map_err(KeyedCommitVerificationError::MalformedKey)?;
-        #[cfg(test)]
-        KEYED_COMMIT_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
-        crate::signing::verify(&key, &self.signing_transcript(), signature.bytes.as_ref())
-            .map_err(KeyedCommitVerificationError::Signature)?;
-        Ok(key.scheme())
+        verify_keyed_blobs(&self.to_bytes(), key, signature).map(drop)
     }
 
     /// Collection receiving the asserted member.
@@ -858,6 +881,125 @@ impl KeyedCommit {
             self.collection.transmute(),
             Handle::<UnknownBlob>::from_hash(self.data),
             self.metadata.transmute(),
+            self.public_key.transmute(),
+            self.signature.transmute(),
+        ]
+    }
+}
+
+/// A signed leaf mapping a source locator to an output in a derived collection.
+/// As in [`CollectionDerive`], the descriptor names the mapping and source.
+/// The locator is signed but never a request for the source bytes.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct KeyedDerive {
+    target: CollectionHandle,
+    output: CollectionData,
+    input: SourceLocator,
+    public_key: Inline<Handle<SigningPublicKey>>,
+    signature: Inline<Handle<SigningSignature>>,
+}
+
+impl KeyedDerive {
+    /// Sign `DERIVE(target, input -> output)` and return both detached blobs.
+    pub fn sign(
+        signer: &crate::signing::Signer,
+        target: CollectionHandle,
+        input: SourceLocator,
+        output: CollectionData,
+    ) -> Result<(Self, Blob<SigningPublicKey>, Blob<SigningSignature>), SigningFailed> {
+        let key = signer.public_key();
+        let mut record = Self {
+            target,
+            output,
+            input,
+            public_key: key.get_handle(),
+            signature: Inline::new([0; 32]),
+        };
+        let signature = signer.sign(&record.signing_transcript())?;
+        record.signature = signature.get_handle();
+        Ok((record, key, signature))
+    }
+
+    /// Decode structure only. Call [`Self::verify`] to check authorship.
+    pub fn from_bytes_trusted(
+        bytes: &[u8; KEYED_DERIVE_BYTES_LEN],
+    ) -> Result<Self, RecordDecodeError> {
+        require_kind(bytes, KIND_COLLECTION_KEYED_DERIVE)?;
+        Ok(Self {
+            target: Inline::new(field(bytes, 1)),
+            output: Inline::new(field(bytes, 2)),
+            input: SourceLocator::from_raw(field(bytes, 3)),
+            public_key: Inline::new(field(bytes, 4)),
+            signature: Inline::new(field(bytes, 5)),
+        })
+    }
+
+    /// Encode `kind | target | output | locator | key handle | signature handle`.
+    pub fn to_bytes(&self) -> [u8; KEYED_DERIVE_BYTES_LEN] {
+        concat_fields([
+            KIND_COLLECTION_KEYED_DERIVE,
+            self.target.raw,
+            self.output.raw,
+            self.input.raw(),
+            self.public_key.raw,
+            self.signature.raw,
+        ])
+    }
+
+    /// The exact prefix through the key handle, including the DERIVE domain.
+    pub fn signing_transcript(&self) -> Vec<u8> {
+        self.to_bytes()[..KEYED_DERIVE_BYTES_LEN - 32].to_vec()
+    }
+
+    /// Fingerprint of the full record, including the signature handle.
+    pub fn fingerprint(&self) -> CollectionRecordFingerprint {
+        collection_record_fingerprint(&self.to_bytes())
+    }
+
+    /// Verify authorship. Target WRITE authority is a separate decision.
+    pub fn verify<B: BlobStoreGet>(&self, blobs: &B) -> Result<(), KeyedCommitVerificationError> {
+        verify_keyed(&self.to_bytes(), blobs).map(drop)
+    }
+
+    /// Verify the key and signature against both signed bytes and handles.
+    pub fn verify_blobs(
+        &self,
+        key: &Blob<SigningPublicKey>,
+        signature: &Blob<SigningSignature>,
+    ) -> Result<(), KeyedCommitVerificationError> {
+        verify_keyed_blobs(&self.to_bytes(), key, signature).map(drop)
+    }
+
+    /// Derived collection receiving the output.
+    pub fn target(&self) -> CollectionHandle {
+        self.target
+    }
+
+    /// Locator of the source foundation.
+    pub fn input(&self) -> SourceLocator {
+        self.input
+    }
+
+    /// Derived member's content hash.
+    pub fn output(&self) -> CollectionData {
+        self.output
+    }
+
+    /// Handle of the signer's key blob.
+    pub fn public_key(&self) -> Inline<Handle<SigningPublicKey>> {
+        self.public_key
+    }
+
+    /// Handle of the detached signature.
+    pub fn signature(&self) -> Inline<Handle<SigningSignature>> {
+        self.signature
+    }
+
+    /// Only the target, output, key and signature can be fetched.
+    pub fn blob_references(&self) -> [Inline<Handle<UnknownBlob>>; 4] {
+        [
+            self.target.transmute(),
+            Handle::<UnknownBlob>::from_hash(self.output),
             self.public_key.transmute(),
             self.signature.transmute(),
         ]
@@ -944,34 +1086,16 @@ impl KeyedAttach {
 
     /// Verify by resolving the key and signature blobs by their handles.
     pub fn verify<B: BlobStoreGet>(&self, blobs: &B) -> Result<(), KeyedCommitVerificationError> {
-        let key: Blob<SigningPublicKey> = blobs
-            .get(self.public_key)
-            .map_err(|_| KeyedCommitVerificationError::KeyUnavailable)?;
-        let signature: Blob<SigningSignature> = blobs
-            .get(self.signature)
-            .map_err(|_| KeyedCommitVerificationError::SignatureUnavailable)?;
-        self.verify_blobs(&key, &signature)
+        verify_keyed(&self.to_bytes(), blobs).map(drop)
     }
 
-    /// Verify against blobs already in hand. Each must hash to the handle the
-    /// record names.
+    /// Verify the key and signature against both signed bytes and handles.
     pub fn verify_blobs(
         &self,
         key: &Blob<SigningPublicKey>,
         signature: &Blob<SigningSignature>,
     ) -> Result<(), KeyedCommitVerificationError> {
-        if key.get_handle() != self.public_key {
-            return Err(KeyedCommitVerificationError::KeyHandleMismatch);
-        }
-        if signature.get_handle() != self.signature {
-            return Err(KeyedCommitVerificationError::SignatureHandleMismatch);
-        }
-        let key = PublicKey::try_from_blob(key.clone())
-            .map_err(KeyedCommitVerificationError::MalformedKey)?;
-        #[cfg(test)]
-        KEYED_ATTACH_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1));
-        crate::signing::verify(&key, &self.signing_transcript(), signature.bytes.as_ref())
-            .map_err(KeyedCommitVerificationError::Signature)
+        verify_keyed_blobs(&self.to_bytes(), key, signature).map(drop)
     }
 
     /// The attached collection this record indexes.
@@ -3169,6 +3293,61 @@ mod tests {
 
     fn rejected(error: SignatureCheckError) -> Result<(), KeyedCommitVerificationError> {
         Err(KeyedCommitVerificationError::Signature(error))
+    }
+
+    #[test]
+    fn keyed_derive_signs_the_locator_without_requesting_it() {
+        for signer in keyed_signers() {
+            let (leaf, key, sig) =
+                KeyedDerive::sign(&signer, collection(1), locator(2), hash(3)).unwrap();
+            let bytes = leaf.to_bytes();
+            assert_eq!(KeyedDerive::from_bytes_trusted(&bytes), Ok(leaf));
+            assert_eq!(field(&bytes, 0), KIND_COLLECTION_KEYED_DERIVE);
+            assert_eq!(field(&bytes, 1), collection(1).raw);
+            assert_eq!(field(&bytes, 2), hash(3).raw);
+            assert_eq!(field(&bytes, 3), locator(2).raw());
+            assert_eq!(field(&bytes, 4), key.get_handle().raw);
+            assert_eq!(field(&bytes, 5), sig.get_handle().raw);
+            assert_eq!(leaf.signing_transcript(), &bytes[..160]);
+            assert_eq!(
+                leaf.blob_references().map(|h| h.raw),
+                [
+                    collection(1).raw,
+                    hash(3).raw,
+                    key.get_handle().raw,
+                    sig.get_handle().raw
+                ]
+            );
+            assert_eq!(
+                leaf.verify(&keyed_store(&[&key], &[])),
+                Err(KeyedCommitVerificationError::SignatureUnavailable)
+            );
+            let store = keyed_store(&[&key], &[&sig]);
+            assert_eq!(leaf.verify(&store), Ok(()));
+            assert_eq!(leaf.verify_blobs(&key, &sig), Ok(()));
+            let bad = rejected(SignatureCheckError::InvalidSignature);
+            for offset in [32, 64, 96] {
+                let mut changed = bytes;
+                changed[offset] ^= 1;
+                let other = KeyedDerive::from_bytes_trusted(&changed).unwrap();
+                assert_ne!(other.fingerprint(), leaf.fingerprint());
+                assert_eq!(other.verify(&store), bad);
+            }
+            // Same width and same two detached blobs. Only the kind changes.
+            assert!(KeyedCommit::from_bytes_trusted(&bytes).is_err());
+            let mut swapped = bytes;
+            swapped[..32].copy_from_slice(&KIND_COLLECTION_KEYED_COMMIT);
+            assert!(KeyedDerive::from_bytes_trusted(&swapped).is_err());
+            let commit = KeyedCommit::from_bytes_trusted(&swapped).unwrap();
+            assert_eq!(commit.verify(&store), bad);
+            swapped[..32].copy_from_slice(&KIND_COLLECTION_KEYED_ATTACH);
+            assert_eq!(
+                KeyedAttach::from_bytes_trusted(&swapped)
+                    .unwrap()
+                    .verify(&store),
+                bad
+            );
+        }
     }
 
     #[test]
