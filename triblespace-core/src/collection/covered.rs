@@ -52,16 +52,16 @@ use super::coverage::{Coverage, CoverageIndex, RecordAdmission, SourceResolution
 use super::held::{HeldBlobs, HeldIndex, HeldRead, HeldSource, HeldStore, HeldView, HeldWork};
 use super::{
     CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionStore,
-    CoverageRead, KeyedAttach, KeyedFoundation,
+    CoverageRead, KeyedAttach, KeyedFoundation, KeyedMerge,
 };
 
-/// Exact keyed claims, proof candidates and keyed ATTACH records for a
-/// collection in one observation. A keyed ATTACH belongs to the collection
-/// it attaches.
+/// Exact keyed claims, proof candidates, keyed ATTACH records and local keyed
+/// MERGE records for a collection in one observation.
 pub type KeyedReplayEvidence = (
     Vec<KeyedFoundation>,
     Vec<KeyedCapabilityProof>,
     Vec<KeyedAttach>,
+    Vec<KeyedMerge>,
 );
 
 /// What a snapshot exposes so the index can be fed by difference.
@@ -470,6 +470,10 @@ where
                             .index
                             .accepted_keyed_attaches_in(*collection)
                             .is_empty()
+                        || !memo
+                            .index
+                            .accepted_keyed_merges_in(*collection)
+                            .is_empty()
                     {
                         CoveredSnapshot::<S::Snapshot>::forget(memo);
                         return;
@@ -616,6 +620,20 @@ impl<S: SnapshotSource + crate::repo::KeyedAttachStore> crate::repo::KeyedAttach
         attachment: super::CollectionData,
     ) -> Result<KeyedAttach, Self::KeyedAttachError> {
         self.inner.attach_keyed(signer, attached, node, attachment)
+    }
+}
+
+impl<S: SnapshotSource + crate::repo::KeyedMergeStore> crate::repo::KeyedMergeStore for Covered<S> {
+    type KeyedMergeError = S::KeyedMergeError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        collection: CollectionHandle,
+        inputs: [super::CollectionData; super::MERGE_INPUTS],
+        result: super::CollectionData,
+    ) -> Result<KeyedMerge, Self::KeyedMergeError> {
+        self.inner.merge_keyed(signer, collection, inputs, result)
     }
 }
 
@@ -838,13 +856,14 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
             evidence.push((collection, self.inner.keyed_replay_evidence(collection)?));
         }
         let mut lost = false;
-        for (collection, (claims, proofs, attaches)) in evidence {
+        for (collection, (claims, proofs, attaches, merges)) in evidence {
             let accepted: Vec<KeyedFoundation> = memo
                 .index
                 .accepted_keyed_foundations_in(collection)
                 .copied()
                 .collect();
             let attached = memo.index.accepted_keyed_attaches_in(collection);
+            let merged = memo.index.accepted_keyed_merges_in(collection);
             memo.index.clear_keyed_in(collection);
             // Only the keyed host's own records are verified at all. Each is
             // verified against this snapshot's blobs before it is believed:
@@ -878,14 +897,39 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                 }
                 memo.index.believe_keyed_attach(attach);
             }
+            for merge in &merges {
+                if !memo.index.trusts_keyed_merge(merge) {
+                    continue;
+                }
+                let fingerprint = merge.fingerprint().raw();
+                if memo.verified_keyed.get(&fingerprint).is_none() {
+                    use super::KeyedCommitVerificationError as Unverified;
+                    match merge.verify(&self.inner) {
+                        Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
+                        Err(Unverified::KeyUnavailable) => {
+                            memo.index
+                                .await_keyed_merge(collection, merge.public_key().raw);
+                            continue;
+                        }
+                        Err(Unverified::SignatureUnavailable) => {
+                            memo.index
+                                .await_keyed_merge(collection, merge.signature().raw);
+                            continue;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                memo.index.believe_keyed_merge(merge);
+            }
             lost |= memo.index.lost_keyed_attach(collection, &attached);
+            lost |= memo.index.lost_keyed_merge(collection, &merged);
             if claims.is_empty() {
                 lost |= !accepted.is_empty();
-                // A collection with keyed ATTACH records stays settled until
-                // its keyed evidence changes, so a repeated read verifies
+                // A collection with keyed ATTACH or MERGE records stays settled
+                // until its keyed evidence changes, so a repeated read verifies
                 // nothing again. One without any keyed record is read afresh,
                 // as before.
-                if !attaches.is_empty() {
+                if !attaches.is_empty() || !merges.is_empty() {
                     memo.keyed_settled.insert(&Entry::new(&collection.raw));
                 }
                 continue;

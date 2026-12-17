@@ -1070,6 +1070,21 @@ where
     .await
 }
 
+pub(crate) async fn maintain_root_keyed_acquiring<S, E>(
+    store: &mut S,
+    target: Collection<E>,
+    signer: &crate::signing::Signer,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedMergeStore,
+    E: CollectionEncoding,
+{
+    acquiring(store, |store, _unfetched, _wanted, frontier| {
+        super::maintenance::carry_root_keyed(store, target, signer, frontier)
+    })
+    .await
+}
+
 /// Acquire an attached collection's descriptor and its parent's: all an
 /// attachment needs to be bound. Neither carries a policy the attachment
 /// answers to, so nothing else is fetched.

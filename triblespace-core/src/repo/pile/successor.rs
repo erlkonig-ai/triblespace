@@ -13,10 +13,11 @@ use crate::capability::keyed::{
 use crate::capability::CapabilityResource;
 use crate::collection::records::{
     KIND_COLLECTION_KEYED_ATTACH, KIND_COLLECTION_KEYED_COMMIT, KIND_COLLECTION_KEYED_DERIVE,
+    KIND_COLLECTION_KEYED_MERGE,
 };
 use crate::collection::{
     Collection, CollectionData, CollectionHandle, KeyedAttach, KeyedCommit, KeyedDerive,
-    KeyedFoundation, PreparedCollectionCommit,
+    KeyedFoundation, KeyedMerge, KeyedMergeSignError, PreparedCollectionCommit, MERGE_INPUTS,
 };
 use crate::inline::Inline;
 use crate::patch::{Entry, PATCH};
@@ -40,10 +41,18 @@ pub(super) enum KeyedFrameKind {
     Proof,
     /// A keyed ATTACH, indexed by its attached collection.
     Attach,
+    /// A local keyed MERGE, indexed by the collection it joins.
+    Merge,
 }
 
 impl KeyedFrameKind {
-    const ALL: [Self; 4] = [Self::Commit, Self::Derive, Self::Proof, Self::Attach];
+    const ALL: [Self; 5] = [
+        Self::Commit,
+        Self::Derive,
+        Self::Proof,
+        Self::Attach,
+        Self::Merge,
+    ];
 
     fn prefix(self, resource: &[u8; 32]) -> [u8; 33] {
         let mut prefix = [0; 33];
@@ -72,6 +81,7 @@ pub(super) fn index_keyed_frame(
         super::OpaqueKind::Described(KIND_COLLECTION_KEYED_DERIVE) => KeyedFrameKind::Derive,
         super::OpaqueKind::Described(KEYED_CAPABILITY_PROOF_MAGIC) => KeyedFrameKind::Proof,
         super::OpaqueKind::Described(KIND_COLLECTION_KEYED_ATTACH) => KeyedFrameKind::Attach,
+        super::OpaqueKind::Described(KIND_COLLECTION_KEYED_MERGE) => KeyedFrameKind::Merge,
         _ => return,
     };
     let resource = frame[FRAME_BODY_OFFSET..FRAME_BODY_OFFSET + 32]
@@ -213,6 +223,44 @@ impl PileFile {
             .map_err(SuccessorWriteError::Blob)?;
         self.append_successor_body(&record.to_bytes())?;
         Ok(record)
+    }
+
+    /// Sign and append a local keyed MERGE: `signer`'s statement that `result`
+    /// joins the exact eight distinct `inputs` inside `collection`. The key
+    /// and signature blobs precede the record; `result` itself is stored first
+    /// by the caller. Local only, never sent on the wire.
+    pub fn merge_keyed(
+        &mut self,
+        signer: &Signer,
+        collection: CollectionHandle,
+        inputs: [CollectionData; MERGE_INPUTS],
+        result: CollectionData,
+    ) -> Result<KeyedMerge, SuccessorWriteError> {
+        let (record, key, signature) = KeyedMerge::sign(signer, collection, inputs, result)
+            .map_err(|error| match error {
+                KeyedMergeSignError::Sign(sign) => SuccessorWriteError::Sign(sign),
+                KeyedMergeSignError::Arity(arity) => {
+                    SuccessorWriteError::Frame(CollectionInsertError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        arity.to_string(),
+                    )))
+                }
+            })?;
+        // A host signs every MERGE with one key: append its blob once.
+        if !self.blobs.has_prefix(&key.get_handle().raw) {
+            self.put::<SigningPublicKey, _>(key)
+                .map_err(SuccessorWriteError::Blob)?;
+        }
+        self.put::<SigningSignature, _>(signature)
+            .map_err(SuccessorWriteError::Blob)?;
+        self.append_successor_body(&record.to_bytes())?;
+        Ok(record)
+    }
+
+    /// Retain a keyed MERGE exactly as received. Its signature is not checked
+    /// here; a reader opened as its host verifies it before believing it.
+    pub fn insert_keyed_merge(&mut self, record: &KeyedMerge) -> Result<(), SuccessorWriteError> {
+        self.append_successor_body(&record.to_bytes())
     }
 
     /// Retain a keyed ATTACH exactly as received. Its signature is not
@@ -380,6 +428,17 @@ impl PileFileSnapshot {
         )
     }
 
+    /// Read distinct local keyed MERGE records for this exact collection in
+    /// fingerprint order. Holding one joins nothing: a reader opened as its
+    /// host verifies it before believing it.
+    pub fn keyed_merges(&self, collection: CollectionHandle) -> Result<Vec<KeyedMerge>, ReadError> {
+        self.read_keyed_records(
+            KeyedFrameKind::Merge,
+            collection,
+            KeyedMerge::from_bytes_trusted,
+        )
+    }
+
     fn visit_keyed_bodies(
         &self,
         kind: KeyedFrameKind,
@@ -433,12 +492,16 @@ impl PileFileSnapshot {
         if self.keyed_foundations_changed(before, collection) {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
-        // A keyed ATTACH is believed once its key and signature blobs read,
-        // so its resource watches blob arrivals as a claim's does.
+        // A keyed ATTACH or MERGE is believed once its key and signature blobs
+        // read, so its resource watches blob arrivals as a claim's does.
         let attach = KeyedFrameKind::Attach.prefix(&collection.raw);
+        let merge = KeyedFrameKind::Merge.prefix(&collection.raw);
         if !self
             .keyed_frames
             .shares_prefix(&before.keyed_frames, &attach)
+            || !self
+                .keyed_frames
+                .shares_prefix(&before.keyed_frames, &merge)
         {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
@@ -451,6 +514,7 @@ impl PileFileSnapshot {
                 .has_prefix(&KeyedFrameKind::Derive.prefix(&collection.raw))
             || self.keyed_frames.has_prefix(&proof)
             || self.keyed_frames.has_prefix(&attach)
+            || self.keyed_frames.has_prefix(&merge)
         {
             if !self.blobs.shares_root(&before.blobs) {
                 changes = changes.union(StoreChanges::BLOBS);
@@ -537,7 +601,8 @@ impl PileFileSnapshot {
         let claims = crate::repo::KeyedCommitRead::keyed_foundations(self, collection)?;
         let proofs = self.keyed_proofs(collection.into())?;
         let attaches = self.keyed_attaches(collection)?;
-        Ok((claims, proofs, attaches))
+        let merges = self.keyed_merges(collection)?;
+        Ok((claims, proofs, attaches, merges))
     }
 }
 
@@ -569,6 +634,20 @@ impl crate::repo::KeyedAttachStore for PileFile {
         attachment: CollectionData,
     ) -> Result<KeyedAttach, Self::KeyedAttachError> {
         PileFile::attach_keyed(self, signer, attached, node, attachment)
+    }
+}
+
+impl crate::repo::KeyedMergeStore for PileFile {
+    type KeyedMergeError = SuccessorWriteError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &Signer,
+        collection: CollectionHandle,
+        inputs: [CollectionData; MERGE_INPUTS],
+        result: CollectionData,
+    ) -> Result<KeyedMerge, Self::KeyedMergeError> {
+        PileFile::merge_keyed(self, signer, collection, inputs, result)
     }
 }
 
@@ -628,6 +707,8 @@ impl KeyedProofRead for PileFileSnapshot {
 
 #[cfg(test)]
 mod attach_tests;
+#[cfg(test)]
+mod merge_tests;
 #[cfg(test)]
 mod switched_tests;
 #[cfg(test)]

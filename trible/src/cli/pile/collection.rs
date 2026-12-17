@@ -2070,6 +2070,9 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         let keyed_attaches = snapshot
             .keyed_attaches(handle)
             .map_err(|e| anyhow!("decode keyed attaches: {e:?}"))?;
+        let keyed_merges = snapshot
+            .keyed_merges(handle)
+            .map_err(|e| anyhow!("decode keyed merges: {e:?}"))?;
         let row = rows
             .iter()
             .find(|row| row.handle == handle)
@@ -2090,8 +2093,8 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         println!();
         println!(
             "records: {} (commits={} merges={} derives-from={} derives-into={} attaches={} \
-             keyed-commits={} keyed-attaches={})",
-            row.refs.total() + keyed_commits.len() + keyed_attaches.len(),
+             keyed-commits={} keyed-attaches={} keyed-merges={})",
+            row.refs.total() + keyed_commits.len() + keyed_attaches.len() + keyed_merges.len(),
             row.refs.commits,
             row.refs.merges,
             row.refs.derives_from,
@@ -2099,6 +2102,7 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
             row.refs.attaches,
             keyed_commits.len(),
             keyed_attaches.len(),
+            keyed_merges.len(),
         );
         println!();
 

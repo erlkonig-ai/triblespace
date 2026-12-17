@@ -973,6 +973,13 @@ pub struct CoverageIndex {
     // could not be verified without, taken only from current decisions.
     // Apart from `awaiting_keyed`, which names admission dependencies.
     awaiting_keyed_attaches: PATCH<64, IdentitySchema>,
+    // Collection || verified keyed MERGE fingerprint, taken only from current
+    // decisions, so a changed snapshot that no longer verifies a carried join
+    // is detected and decided again from scratch.
+    accepted_keyed_merges: PATCH<64, IdentitySchema>,
+    // Collection || key or signature blob a trusted keyed MERGE could not be
+    // verified without, taken only from current decisions.
+    awaiting_keyed_merges: PATCH<64, IdentitySchema>,
 }
 
 /// The keys of one collection's parked attestations in a waiter map.
@@ -1088,6 +1095,73 @@ impl CoverageIndex {
         self.keyed_host == Some(record.public_key())
     }
 
+    /// Whether a keyed MERGE is this index's host's own, and so worth
+    /// verifying at all. Another key's record, or any record without a keyed
+    /// host, stays untrusted before any blob is read.
+    pub(crate) fn trusts_keyed_merge(&self, record: &super::KeyedMerge) -> bool {
+        self.keyed_host == Some(record.public_key())
+    }
+
+    /// Believe a keyed MERGE whose signature was just verified against the
+    /// keyed host's key. The join enters the same lattice as a legacy host
+    /// MERGE; another host's merges are never believed.
+    pub(crate) fn believe_keyed_merge(&mut self, record: &super::KeyedMerge) {
+        debug_assert!(self.trusts_keyed_merge(record));
+        self.accepted_keyed_merges.insert(&Entry::new(&row_key(
+            record.collection(),
+            Inline::new(record.fingerprint().raw()),
+        )));
+        self.believe(
+            record.collection(),
+            Attestation::Join {
+                inputs: record.merge_inputs(),
+                result: record.result(),
+            },
+            None,
+        );
+    }
+
+    /// Believe a keyed MERGE the running operation signed and verified by
+    /// construction. The operation overlay only; no store fold calls this.
+    pub(crate) fn believe_authored_keyed_merge(
+        &mut self,
+        collection: CollectionHandle,
+        inputs: super::MergeInputs,
+        result: CollectionData,
+    ) {
+        self.believe(collection, Attestation::Join { inputs, result }, None);
+    }
+
+    /// Note that a trusted keyed MERGE of `collection` waits on `blob`, its
+    /// key or signature, which this snapshot could not read.
+    pub(crate) fn await_keyed_merge(&mut self, collection: CollectionHandle, blob: [u8; 32]) {
+        self.awaiting_keyed_merges
+            .insert(&Entry::new(&row_key(collection, Inline::new(blob))));
+    }
+
+    /// Fingerprints of the keyed MERGE records of `collection` this index
+    /// verified and believed.
+    pub(crate) fn accepted_keyed_merges_in(&self, collection: CollectionHandle) -> Vec<[u8; 32]> {
+        self.accepted_keyed_merges
+            .entries_under(&collection.raw)
+            .map(|(key, _)| segment(key, 32))
+            .collect()
+    }
+
+    /// Whether any keyed MERGE an earlier decision believed for `collection`
+    /// is no longer believed here.
+    pub(crate) fn lost_keyed_merge(
+        &self,
+        collection: CollectionHandle,
+        previous: &[[u8; 32]],
+    ) -> bool {
+        previous.iter().any(|fingerprint| {
+            self.accepted_keyed_merges
+                .get(&row_key(collection, Inline::new(*fingerprint)))
+                .is_none()
+        })
+    }
+
     /// Believe a keyed ATTACH whose signature was just verified against the
     /// keyed host's key. The attachment joins the same relation a legacy
     /// host ATTACH does; nothing else is touched.
@@ -1136,6 +1210,7 @@ impl CoverageIndex {
         self.awaiting_keyed
             .iter_ordered()
             .chain(self.awaiting_keyed_attaches.iter_ordered())
+            .chain(self.awaiting_keyed_merges.iter_ordered())
             .map(|key| (Inline::new(segment(key, 0)), Inline::new(segment(key, 32))))
     }
 
@@ -1980,13 +2055,15 @@ impl CoverageIndex {
             && self.unadmitted_keyed.is_empty()
             && self.awaiting_keyed.is_empty()
             && self.accepted_keyed_attaches.is_empty()
-            && self.awaiting_keyed_attaches.is_empty())
+            && self.awaiting_keyed_attaches.is_empty()
+            && self.accepted_keyed_merges.is_empty()
+            && self.awaiting_keyed_merges.is_empty())
     }
 
     /// Every keyed resource this index holds any keyed decision for:
     /// accepted, unadmitted or awaiting claims, and believed or awaiting
-    /// keyed ATTACH records. A resource can be here and not settled, when a
-    /// later snapshot un-settled it and no read has redecided it yet.
+    /// keyed ATTACH and MERGE records. A resource can be here and not settled,
+    /// when a later snapshot un-settled it and no read has redecided it yet.
     pub(crate) fn keyed_resources(&self) -> std::collections::BTreeSet<CollectionHandle> {
         let mut resources = std::collections::BTreeSet::new();
         let mut add = |key: &[u8; 64]| {
@@ -1999,6 +2076,12 @@ impl CoverageIndex {
             .iter_ordered()
             .for_each(&mut add);
         self.awaiting_keyed_attaches
+            .iter_ordered()
+            .for_each(&mut add);
+        self.accepted_keyed_merges
+            .iter_ordered()
+            .for_each(&mut add);
+        self.awaiting_keyed_merges
             .iter_ordered()
             .for_each(&mut add);
         resources
@@ -2022,6 +2105,8 @@ impl CoverageIndex {
         clear(&mut self.awaiting_keyed, collection);
         clear(&mut self.accepted_keyed_attaches, collection);
         clear(&mut self.awaiting_keyed_attaches, collection);
+        clear(&mut self.accepted_keyed_merges, collection);
+        clear(&mut self.awaiting_keyed_merges, collection);
     }
 
     pub(crate) fn observe_keyed_foundation(

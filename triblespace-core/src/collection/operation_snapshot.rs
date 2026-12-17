@@ -32,6 +32,19 @@ type AuthoredRecords = PATCH<32, IdentitySchema, CollectionRecord, XorSip128>;
 /// only the coverage it adds is overlaid; a retried pass believes it and
 /// signs no second, distinct hedged signature over the same attachment.
 type AuthoredKeyedAttachments = PATCH<96, IdentitySchema>;
+/// Canonical digest of `(collection, result, inputs)` -> join for every keyed
+/// MERGE the operation signed, overlaid into coverage so the next carry round
+/// sees its own merges without re-reading or re-signing.
+type AuthoredKeyedMerges = PATCH<
+    32,
+    IdentitySchema,
+    (
+        super::CollectionHandle,
+        super::CollectionData,
+        super::MergeInputs,
+    ),
+    XorSip128,
+>;
 
 /// The immutable control-plane observation for one active operation.
 #[derive(Clone)]
@@ -39,6 +52,7 @@ pub(crate) struct OperationFrontier<C> {
     control: C,
     authored: AuthoredRecords,
     keyed_attachments: AuthoredKeyedAttachments,
+    keyed_merges: AuthoredKeyedMerges,
 }
 
 impl<C> OperationFrontier<C> {
@@ -47,6 +61,7 @@ impl<C> OperationFrontier<C> {
             control,
             authored: AuthoredRecords::new(),
             keyed_attachments: AuthoredKeyedAttachments::new(),
+            keyed_merges: AuthoredKeyedMerges::new(),
         }
     }
 
@@ -62,6 +77,24 @@ impl<C> OperationFrontier<C> {
         key[32..64].copy_from_slice(&node.raw);
         key[64..].copy_from_slice(&attachment.raw);
         self.keyed_attachments.insert(&Entry::new(&key));
+    }
+
+    /// Believe, for the rest of this operation, a keyed MERGE it signed.
+    pub(crate) fn include_keyed_merge(
+        &mut self,
+        collection: super::CollectionHandle,
+        inputs: super::MergeInputs,
+        result: super::CollectionData,
+    ) {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&collection.raw);
+        hasher.update(&result.raw);
+        for input in inputs.as_slice() {
+            hasher.update(&input.raw);
+        }
+        let digest = *hasher.finalize().as_bytes();
+        self.keyed_merges
+            .insert(&Entry::with_value(&digest, (collection, result, inputs)));
     }
 
     pub(crate) fn include_record(&mut self, record: CollectionRecord) {
@@ -82,6 +115,7 @@ impl<C> OperationFrontier<C> {
             residency,
             authored: self.authored.clone(),
             keyed_attachments: self.keyed_attachments.clone(),
+            keyed_merges: self.keyed_merges.clone(),
         }
     }
 }
@@ -93,6 +127,7 @@ pub(crate) struct OperationSnapshot<C, R> {
     residency: R,
     authored: AuthoredRecords,
     keyed_attachments: AuthoredKeyedAttachments,
+    keyed_merges: AuthoredKeyedMerges,
 }
 
 impl<C, R> OperationSnapshot<C, R> {
@@ -147,6 +182,7 @@ where
         }
         if self.authored != previous.authored
             || self.keyed_attachments != previous.keyed_attachments
+            || self.keyed_merges != previous.keyed_merges
         {
             changes = changes.union(StoreChanges::COLLECTION_RECORDS);
         }
@@ -274,6 +310,15 @@ where
                     Inline::new(segment(32)),
                     Inline::new(segment(64)),
                 );
+            }
+        }
+        for key in self.keyed_merges.iter_ordered() {
+            let (collection, result, inputs) = *self
+                .keyed_merges
+                .get(key)
+                .expect("authored keyed merge PATCH key must retain its join");
+            if lineage.contains(&collection) {
+                index.believe_authored_keyed_merge(collection, inputs, result);
             }
         }
         Ok(index)

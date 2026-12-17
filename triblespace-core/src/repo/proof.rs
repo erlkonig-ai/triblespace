@@ -232,6 +232,37 @@ impl<S: KeyedAttachStore + ?Sized> KeyedAttachStore for &mut S {
     }
 }
 
+/// A store that signs and retains its host's keyed MERGE records.
+///
+/// The key and signature blobs precede the record. The record is local: no
+/// sync path carries it, and only a reader opened as the signer's key handle
+/// believes it, after verifying it.
+pub trait KeyedMergeStore {
+    type KeyedMergeError: Error + Send + Sync + 'static;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        collection: crate::collection::CollectionHandle,
+        inputs: [crate::collection::CollectionData; crate::collection::MERGE_INPUTS],
+        result: crate::collection::CollectionData,
+    ) -> Result<crate::collection::KeyedMerge, Self::KeyedMergeError>;
+}
+
+impl<S: KeyedMergeStore + ?Sized> KeyedMergeStore for &mut S {
+    type KeyedMergeError = S::KeyedMergeError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        collection: crate::collection::CollectionHandle,
+        inputs: [crate::collection::CollectionData; crate::collection::MERGE_INPUTS],
+        result: crate::collection::CollectionData,
+    ) -> Result<crate::collection::KeyedMerge, Self::KeyedMergeError> {
+        (**self).merge_keyed(signer, collection, inputs, result)
+    }
+}
+
 impl<S: KeyedCommitStore + ?Sized> KeyedCommitStore for &mut S {
     type KeyedCommitInsertError = S::KeyedCommitInsertError;
 
@@ -390,11 +421,12 @@ mod tests {
         drop((before, after, repeated, later, observed));
 
         let snapshot = store.snapshot().unwrap();
-        let (claims, proofs, attaches) = snapshot.keyed_replay_evidence(collection).unwrap();
+        let (claims, proofs, attaches, merges) = snapshot.keyed_replay_evidence(collection).unwrap();
         assert_eq!(
-            (claims, proofs.len(), attaches.len()),
+            (claims, proofs.len(), attaches.len(), merges.len()),
             (
                 vec![crate::collection::KeyedFoundation::Commit(commit)],
+                0,
                 0,
                 0
             )

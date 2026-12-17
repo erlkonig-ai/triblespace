@@ -1818,6 +1818,22 @@ impl CollectionRealization for SimpleArchive {
     }
 }
 
+async fn realize_root_keyed<S>(
+    store: &mut S,
+    target: Collection<SimpleArchive>,
+    signer: &crate::signing::Signer,
+) -> Result<S::Snapshot, CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedMergeStore,
+{
+    super::maintenance::refuse_unbelieved_keyed_signer(store, signer)?;
+    super::exact_derived::acquire_authority(store, target).await?;
+    super::exact_derived::maintain_root_keyed_acquiring(store, target, signer).await?;
+    store.snapshot().map_err(|error| {
+        CollectionRealizationError::storage("freeze realized keyed root snapshot", error)
+    })
+}
+
 async fn realize_root<S>(
     store: &mut S,
     target: Collection<SimpleArchive>,
@@ -2060,6 +2076,104 @@ pub trait CollectionStoreExt: BlobStorePut + CollectionStore + Sized {
                 attached,
                 signing_key,
                 limit,
+            )
+            .await?;
+            let snapshot = self.snapshot().map_err(|error| {
+                CollectionRealizationError::storage("freeze post-attach snapshot", error)
+            })?;
+            Ok((snapshot, progress))
+        }
+    }
+
+    /// [`Self::ensure_attached_keyed`] for a store opened as a typed key,
+    /// carrying the parent root to its 8-way LSM fixed point with local
+    /// [`KeyedMerge`](crate::collection::KeyedMerge) records before attaching
+    /// the resulting frontier nodes. Refuses an unbelieved signer before
+    /// reading, fetching, or writing anything.
+    fn maintain_keyed<'a>(
+        &'a mut self,
+        target: Collection<SimpleArchive>,
+        signer: &'a crate::signing::Signer,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        Self: Store + AsyncBlobStoreAcquire + crate::repo::KeyedMergeStore + Send,
+    {
+        realize_root_keyed(self, target, signer)
+    }
+
+    /// [`Self::maintain_attached`] for a store opened as a typed key: carries
+    /// the parent root with local [`KeyedMerge`](crate::collection::KeyedMerge)
+    /// records, then signs [`KeyedAttach`](crate::collection::KeyedAttach)
+    /// records for the merged frontier nodes.
+    fn maintain_attached_keyed<'a, T>(
+        &'a mut self,
+        attached: Collection<T>,
+        signer: &'a crate::signing::Signer,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        T: CollectionAttachment,
+        Self: Store
+            + AsyncBlobStoreAcquire
+            + crate::repo::KeyedAttachStore
+            + crate::repo::KeyedMergeStore
+            + Send,
+        Handle<T>: InlineEncoding,
+    {
+        self.maintain_attached_keyed_with::<CanonicalAttachment<T>>(attached, signer)
+    }
+
+    /// [`Self::maintain_attached_keyed`] through one explicit mapping.
+    fn maintain_attached_keyed_with<'a, M>(
+        &'a mut self,
+        attached: Collection<M::Target>,
+        signer: &'a crate::signing::Signer,
+    ) -> impl Future<Output = Result<Self::Snapshot, CollectionRealizationError>> + Send + 'a
+    where
+        M: AttachMapping,
+        Self: Store
+            + AsyncBlobStoreAcquire
+            + crate::repo::KeyedAttachStore
+            + crate::repo::KeyedMergeStore
+            + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
+            let (snapshot, _) = self
+                .maintain_attached_keyed_limited_with::<M>(attached, signer, Budget::Full)
+                .await?;
+            Ok(snapshot)
+        }
+    }
+
+    /// Keyed maintenance with a per-pass attachment budget, carrying the
+    /// parent root first via local [`KeyedMerge`](crate::collection::KeyedMerge)
+    /// records and then attaching the merged frontier within `budget`.
+    fn maintain_attached_keyed_limited_with<'a, M>(
+        &'a mut self,
+        attached: Collection<M::Target>,
+        signer: &'a crate::signing::Signer,
+        budget: Budget,
+    ) -> impl Future<Output = Result<(Self::Snapshot, Progress), CollectionRealizationError>> + Send + 'a
+    where
+        M: AttachMapping,
+        Self: Store
+            + AsyncBlobStoreAcquire
+            + crate::repo::KeyedAttachStore
+            + crate::repo::KeyedMergeStore
+            + Send,
+        Handle<M::Target>: InlineEncoding,
+    {
+        async move {
+            super::maintenance::refuse_unbelieved_keyed_signer(self, signer)?;
+            super::exact_derived::acquire_attached_lineage(self, attached).await?;
+            let snapshot = self.snapshot().map_err(|error| {
+                CollectionRealizationError::storage("observe attached parent", error)
+            })?;
+            let (parent, _, _) = super::maintenance::attached_lineage(&snapshot, attached)?;
+            drop(snapshot);
+            realize_root_keyed(self, parent, signer).await?;
+            let progress = super::exact_derived::attach_keyed_acquiring_with::<Self, M>(
+                self, attached, signer, budget,
             )
             .await?;
             let snapshot = self.snapshot().map_err(|error| {

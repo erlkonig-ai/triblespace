@@ -83,7 +83,12 @@ fn repairing_snapshots_offer_the_backing_store_keyed_replay() {
     assert_eq!(plain_since, vec![handle]);
     assert_eq!(
         plain_evidence,
-        (vec![KeyedFoundation::Commit(claim)], vec![proof], vec![])
+        (
+            vec![KeyedFoundation::Commit(claim)],
+            vec![proof],
+            vec![],
+            vec![]
+        )
     );
 
     assert_eq!(
