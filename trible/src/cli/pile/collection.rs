@@ -2629,6 +2629,22 @@ fn print_maintenance_event(event: crate::maintenance::Event) {
         }
         Event::HopFinished {
             collection,
+            elapsed,
+            census: None,
+            publications,
+            error: None,
+        } => {
+            println!(
+                "maintained blake3:{} in {:.1} s: published merges={}, derives={}, attaches={}",
+                handle_hex(collection),
+                elapsed.as_secs_f64(),
+                publications.merges,
+                publications.derives,
+                publications.attaches,
+            );
+        }
+        Event::HopFinished {
+            collection,
             error: Some(error),
             ..
         } => {
@@ -2651,18 +2667,51 @@ fn print_maintenance_event(event: crate::maintenance::Event) {
     }
 }
 
+enum MaintainKey {
+    Legacy(SigningKey),
+    Keyed(triblespace_core::signing::Signer),
+}
+
+impl MaintainKey {
+    fn load(path: &std::path::Path) -> Result<Self> {
+        match triblespace_core::signing_key_file::load_typed(path) {
+            Ok(signer) if signer.scheme() == triblespace_core::signing::SCHEME_ML_DSA_44 => {
+                Ok(Self::Keyed(signer))
+            }
+            Ok(signer) => Err(anyhow!(
+                "{} is a typed key of scheme {}. Keyed maintenance signs with ML-DSA-44 only",
+                path.display(),
+                hex::encode_upper(signer.scheme().raw())
+            )),
+            Err(triblespace_core::signing_key_file::Error::LegacyUntyped { .. }) => {
+                triblespace_core::signing_key_file::load_existing(path)
+                    .map(Self::Legacy)
+                    .map_err(|error| anyhow!("load signing key {}: {error}", path.display()))
+            }
+            Err(error) => Err(anyhow!("load signing key {}: {error}", path.display())),
+        }
+    }
+}
+
 async fn maintenance_loop(
     pile: &mut Pile,
-    signer: &SigningKey,
+    signer: &MaintainKey,
     driver: &mut crate::maintenance::Driver<PileSnapshot>,
     watch: bool,
     interval: Duration,
 ) -> Result<()> {
     loop {
-        if let Some(pass) = driver
-            .tick(pile, signer, &mut print_maintenance_event)
-            .await?
-        {
+        let tick = match signer {
+            MaintainKey::Legacy(key) => {
+                driver.tick(pile, key, &mut print_maintenance_event).await?
+            }
+            MaintainKey::Keyed(key) => {
+                driver
+                    .tick_keyed(pile, key, &mut print_maintenance_event)
+                    .await?
+            }
+        };
+        if let Some(pass) = tick {
             if !watch {
                 return if pass.failures == 0 {
                     Ok(())
@@ -2695,8 +2744,12 @@ fn run_maintain(
     // Reject an unavailable implementation before opening/mutating the pile.
     succinct_backend.check_available()?;
     let key_path = triblespace_core::signing_key_file::resolve_path(key.as_deref(), &path);
-    let signer = triblespace_core::signing_key_file::load_existing(&key_path)
-        .map_err(|error| anyhow!("load signing key {}: {error}", key_path.display()))?;
+    let signer = MaintainKey::load(&key_path)?;
+    if matches!(signer, MaintainKey::Keyed(_)) && telemetry_config.is_some() {
+        return Err(anyhow!(
+            "--telemetry-collection is not supported with a typed ML-DSA-44 key; omit it for keyed CLI maintenance"
+        ));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -2706,22 +2759,34 @@ fn run_maintain(
     };
     // The fold believes the MERGEs and ATTACHes of the key this pass signs with,
     // and no other key's.
-    let mut pile = open_refreshed_as(&path, signer.verifying_key())?;
-    let mut telemetry = match telemetry_config {
-        Some(config) => match maintenance_telemetry::Telemetry::open(&mut pile, config, &signer) {
-            Ok(telemetry) => Some(telemetry),
-            Err(error) => {
-                let close = pile.close();
-                if close.is_err() {
-                    eprintln!("maintenance telemetry setup: cannot close pile");
+    let mut pile = match &signer {
+        MaintainKey::Legacy(key) => open_refreshed_as(&path, key.verifying_key())?,
+        MaintainKey::Keyed(key) => {
+            super::open_refreshed_as_keyed(&path, key.public_key().get_handle())?
+        }
+    };
+    let mut telemetry = match (telemetry_config, &signer) {
+        (Some(config), MaintainKey::Legacy(key)) => {
+            match maintenance_telemetry::Telemetry::open(&mut pile, config, key) {
+                Ok(telemetry) => Some(telemetry),
+                Err(error) => {
+                    let close = pile.close();
+                    if close.is_err() {
+                        eprintln!("maintenance telemetry setup: cannot close pile");
+                    }
+                    return Err(error.into());
                 }
-                return Err(error.into());
             }
-        },
-        None => None,
+        }
+        _ => None,
     };
     let mut driver =
         crate::maintenance::Driver::from_references(references, dependencies, succinct_backend)?;
+    if !watch {
+        // One-shot CLI maintenance runs the full attachment backlog rather than
+        // stopping after the cooperative daemon's 8 MiB per-tick slice.
+        driver = driver.with_attachment_limit(triblespace_core::budget::Budget::Full);
+    }
     if let Some(telemetry) = telemetry.take() {
         driver = driver.with_telemetry(telemetry);
     }

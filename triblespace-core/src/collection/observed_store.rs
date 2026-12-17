@@ -157,6 +157,34 @@ impl<S: crate::repo::KeyedCommitStore> crate::repo::KeyedCommitStore for Observe
     }
 }
 
+impl<S: crate::repo::KeyedAttachStore> crate::repo::KeyedAttachStore for ObservedStore<S> {
+    type KeyedAttachError = S::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        attached: super::CollectionHandle,
+        node: super::CollectionData,
+        attachment: super::CollectionData,
+    ) -> Result<super::KeyedAttach, Self::KeyedAttachError> {
+        self.inner.attach_keyed(signer, attached, node, attachment)
+    }
+}
+
+impl<S: crate::repo::KeyedMergeStore> crate::repo::KeyedMergeStore for ObservedStore<S> {
+    type KeyedMergeError = S::KeyedMergeError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &crate::signing::Signer,
+        collection: super::CollectionHandle,
+        inputs: [super::CollectionData; super::MERGE_INPUTS],
+        result: super::CollectionData,
+    ) -> Result<super::KeyedMerge, Self::KeyedMergeError> {
+        self.inner.merge_keyed(signer, collection, inputs, result)
+    }
+}
+
 impl<S: AsyncBlobStoreAcquire> AsyncBlobStoreAcquire for ObservedStore<S> {
     type AcquireError = S::AcquireError;
 

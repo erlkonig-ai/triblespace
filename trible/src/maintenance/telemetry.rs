@@ -15,10 +15,13 @@
 use super::*;
 use triblespace_core::blob::{encodings::UnknownBlob, BlobEncoding};
 use triblespace_core::capability::CapabilityProof;
-use triblespace_core::collection::CollectionStore;
+use triblespace_core::collection::{CollectionStore, KeyedAttach, KeyedFoundation, KeyedMerge};
 use triblespace_core::inline::InlineEncoding;
 use triblespace_core::prelude::{entity, genid, inlineencodings, ExclusiveId, TryToInline};
-use triblespace_core::repo::{BlobStorePut, CapabilityProofStore};
+use triblespace_core::repo::{
+    BlobStorePut, CapabilityProofStore, KeyedAttachStore, KeyedCommitStore, KeyedMergeStore,
+    KeyedProofStore,
+};
 use triblespace_net::{health_record, telemetry};
 
 #[derive(Clone, Debug, Default, clap::Args)]
@@ -160,6 +163,65 @@ impl<S: CapabilityProofStore> CapabilityProofStore for CountedStore<'_, S> {
         proof: CapabilityProof,
     ) -> std::result::Result<(), Self::InsertError> {
         self.inner.insert_proof(proof)
+    }
+}
+
+impl<S: KeyedProofStore> KeyedProofStore for CountedStore<'_, S> {
+    type KeyedInsertError = S::KeyedInsertError;
+
+    fn insert_keyed_proof(
+        &mut self,
+        proof: &triblespace_core::capability::keyed::KeyedCapabilityProof,
+    ) -> std::result::Result<(), Self::KeyedInsertError> {
+        self.inner.insert_keyed_proof(proof)
+    }
+}
+
+impl<S: KeyedCommitStore> KeyedCommitStore for CountedStore<'_, S> {
+    type KeyedCommitInsertError = S::KeyedCommitInsertError;
+
+    fn insert_keyed_foundation(
+        &mut self,
+        claim: &KeyedFoundation,
+    ) -> std::result::Result<(), Self::KeyedCommitInsertError> {
+        self.inner.insert_keyed_foundation(claim)?;
+        if matches!(claim, KeyedFoundation::Derive(_)) {
+            self.counts.derives = self.counts.derives.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+impl<S: KeyedMergeStore> KeyedMergeStore for CountedStore<'_, S> {
+    type KeyedMergeError = S::KeyedMergeError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &triblespace_core::signing::Signer,
+        collection: CollectionHandle,
+        inputs: [triblespace_core::collection::CollectionData;
+            triblespace_core::collection::MERGE_INPUTS],
+        result: triblespace_core::collection::CollectionData,
+    ) -> std::result::Result<KeyedMerge, Self::KeyedMergeError> {
+        let merge = self.inner.merge_keyed(signer, collection, inputs, result)?;
+        self.counts.merges = self.counts.merges.saturating_add(1);
+        Ok(merge)
+    }
+}
+
+impl<S: KeyedAttachStore> KeyedAttachStore for CountedStore<'_, S> {
+    type KeyedAttachError = S::KeyedAttachError;
+
+    fn attach_keyed(
+        &mut self,
+        signer: &triblespace_core::signing::Signer,
+        attached: CollectionHandle,
+        node: triblespace_core::collection::CollectionData,
+        attachment: triblespace_core::collection::CollectionData,
+    ) -> std::result::Result<KeyedAttach, Self::KeyedAttachError> {
+        let attach = self.inner.attach_keyed(signer, attached, node, attachment)?;
+        self.counts.attaches = self.counts.attaches.saturating_add(1);
+        Ok(attach)
     }
 }
 
