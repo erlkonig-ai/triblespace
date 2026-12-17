@@ -350,3 +350,188 @@ fn on_a_pile_only_the_missing_blob_wakes_a_blocked_driver() {
     assert!(matches!(step.outcome, Outcome::Quiescent));
     assert_eq!((step.firings, step.commits.len()), (1, 1));
 }
+
+fn time_interval(lo: i128, hi: i128) -> Inline<inlineencodings::NsTAIInterval> {
+    (lo, hi).try_to_inline().unwrap()
+}
+
+fn clock_rule(rule: Id, source: Id, output: Id, bound: bool) -> Fragment {
+    use triblespace_core::reactive::text;
+    let [m, e, c, item, window, fresh] = std::array::from_fn(|_| id());
+    let tick = if bound { window } else { fresh };
+    let src = format!(
+        r#"
+        rule id"{rule:x}" {{
+            operation POSITIVE;
+            matches id"{m:x}" (id"{item:x}" id"{source:x}" id"{window:x}");
+            constraint id"{c:x}" CLOCK_ELAPSED(id"{window:x}", id"{tick:x}");
+            emits id"{e:x}" (id"{item:x}" id"{output:x}" id"{tick:x}");
+        }}"#
+    );
+    let parsed = text::parse(src.into_bytes().into()).unwrap();
+    let mut rendered = String::new();
+    text::write(parsed.facts(), &mut rendered).unwrap();
+    assert!(rendered.contains("CLOCK_ELAPSED"));
+    assert_eq!(
+        parsed.facts(),
+        text::parse(rendered.into_bytes().into()).unwrap().facts()
+    );
+    parsed
+}
+
+#[test]
+fn unchanged_store_wakes_at_each_deadline_and_reopens_without_new_ticks() {
+    let (mut store, key, root, anchor) = setup();
+    let [rule, source, output, a, b] = std::array::from_fn(|_| id());
+    let mut program = clock_rule(rule, source, output, true) + reading(anchor, &[rule]);
+    for (item, ns) in [(a, 100), (b, 105)] {
+        program
+            .facts_mut()
+            .insert(&Trible::force(&item, &source, &time_interval(ns, ns)));
+    }
+    let initial = program.facts().clone();
+    store.commit(root, &key, program).unwrap();
+    let mut d = driver(root, anchor, &key);
+    assert_eq!(d.poll_at(&mut store, 99).unwrap().firings, 0);
+    assert_eq!(d.next_deadline(), Some(100));
+    assert_eq!(d.poll_at(&mut store, 98).unwrap().firings, 0);
+    assert_eq!(d.poll_at(&mut store, 100).unwrap().firings, 1);
+    assert_eq!(d.next_deadline(), Some(105));
+    assert_eq!(d.poll_at(&mut store, 101).unwrap().firings, 0);
+    assert_eq!(d.poll_at(&mut store, 90).unwrap().firings, 0);
+    // A prior accepted conclusion remains history. Recovery under a rewound
+    // wall clock cannot publish the second, still-pending conclusion.
+    let mut d = driver(root, anchor, &key);
+    assert_eq!(d.poll_at(&mut store, 99).unwrap().firings, 0);
+    assert_eq!(d.poll_at(&mut store, 100).unwrap().commits.len(), 0);
+    assert_eq!(d.next_deadline(), Some(105));
+    assert_eq!(d.poll_at(&mut store, 104).unwrap().firings, 0);
+    assert_eq!(d.poll_at(&mut store, 105).unwrap().firings, 1);
+    assert_eq!(d.next_deadline(), None);
+    assert_eq!(d.poll_at(&mut store, 106).unwrap().firings, 0);
+    let facts: TribleSet = store
+        .snapshot()
+        .unwrap()
+        .collection(root)
+        .unwrap()
+        .view()
+        .unwrap();
+    assert!(facts.contains(&Trible::force(&a, &output, &time_interval(100, 100))));
+    assert!(facts.contains(&Trible::force(&b, &output, &time_interval(105, 105))));
+    assert_eq!(
+        facts.difference(&initial).len(),
+        2,
+        "only the two conclusions were stored"
+    );
+}
+
+#[test]
+fn bounded_clock_enumeration_is_inclusive_lazy_and_rejects_an_unbound_window() {
+    use triblespace_core::reactive::{Environment, Error};
+    let [r, source, output, a] = std::array::from_fn(|_| id());
+    let program = clock_rule(r, source, output, false);
+    let mut env = Environment::new();
+    env.extend(program.facts());
+    env.select([r]);
+    let facts = TribleSet::from_iter([Trible::force(&a, &source, &time_interval(-3, i128::MAX))]);
+    env.extend(&facts);
+    assert_eq!(env.advance(1).unwrap_err(), Error::MissingClockSample(r));
+    env.observe_time(-1);
+    assert_eq!(env.advance(9).unwrap().firings.len(), 3);
+    assert_eq!(env.next_deadline(), Some(0));
+    env.observe_time(i128::MAX);
+    assert_eq!(env.advance(2).unwrap().firings.len(), 2);
+    assert!(env
+        .facts()
+        .contains(&Trible::force(&a, &output, &time_interval(1, 1))));
+    let mut no_bound = Environment::new();
+    let only_constraint: TribleSet = program
+        .facts()
+        .iter()
+        .filter(|t| t.a() != &r::matches.id())
+        .copied()
+        .collect();
+    no_bound.extend(&only_constraint);
+    no_bound.select([r]);
+    no_bound.observe_time(0);
+    assert!(matches!(
+        no_bound.advance(1),
+        Err(Error::UnresolvedTerms { .. })
+    ));
+}
+
+#[test]
+fn an_invalid_time_interval_has_no_rows_or_deadline() {
+    use triblespace_core::reactive::Environment;
+    let [r, source, output, a] = std::array::from_fn(|_| id());
+    let program = clock_rule(r, source, output, false);
+    let mut invalid = time_interval(2, 3).raw;
+    invalid.rotate_left(16);
+    let mut facts = program.into_facts();
+    facts.insert(&Trible::force(
+        &a,
+        &source,
+        &Inline::<UnknownInline>::new(invalid),
+    ));
+    let mut env = Environment::new();
+    env.extend(&facts);
+    env.select([r]);
+    env.observe_time(3);
+    assert!(env.advance(4).unwrap().firings.is_empty());
+    assert_eq!(env.next_deadline(), None);
+}
+
+#[test]
+fn forward_and_backward_samples_between_bounded_steps_keep_the_cursor_honest() {
+    use triblespace_core::reactive::{Environment, Progress};
+    let [r, source, output, a] = std::array::from_fn(|_| id());
+    let mut program = clock_rule(r, source, output, false);
+    program
+        .facts_mut()
+        .insert(&Trible::force(&a, &source, &time_interval(5, 9)));
+    let mut env = Environment::new();
+    env.select([r]);
+    env.extend(program.facts());
+    env.observe_time(7);
+    assert_eq!(env.advance(1).unwrap().progress, Progress::Pending);
+    env.observe_time(8);
+    let next = env.advance(8).unwrap();
+    assert_eq!(
+        (next.progress, next.firings.len()),
+        (Progress::Quiescent, 3)
+    );
+    assert_eq!(env.next_deadline(), Some(9));
+    env.observe_time(4);
+    assert!(env.advance(8).unwrap().firings.is_empty());
+    assert_eq!(env.next_deadline(), Some(5));
+    env.observe_time(9);
+    assert_eq!(env.advance(8).unwrap().firings.len(), 1);
+    assert_eq!(env.next_deadline(), None);
+}
+
+#[test]
+fn bound_tick_in_the_full_representable_window_is_one_membership_lookup() {
+    use triblespace_core::reactive::Environment;
+    let [rev, source, output, item] = std::array::from_fn(|_| id());
+    let mut facts = clock_rule(rev, source, output, false).into_facts();
+    let tick = find!(tick: Id, pattern!(&facts, [{ _?clause @ r::operation: r::CLOCK_ELAPSED, r::right: ?tick }])).next().unwrap();
+    facts.insert(&Trible::force(
+        &tick,
+        &r::literal.id(),
+        &time_interval(i128::MAX, i128::MAX),
+    ));
+    facts.insert(&Trible::force(
+        &item,
+        &source,
+        &time_interval(i128::MIN, i128::MAX),
+    ));
+    let mut env = Environment::new();
+    env.select([rev]);
+    env.extend(&facts);
+    env.observe_time(i128::MAX - 1);
+    assert!(env.advance(2).unwrap().firings.is_empty());
+    assert_eq!(env.next_deadline(), Some(i128::MAX));
+    env.observe_time(i128::MAX);
+    assert_eq!(env.advance(2).unwrap().firings.len(), 1);
+    assert_eq!(env.next_deadline(), None);
+}

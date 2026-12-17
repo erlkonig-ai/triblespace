@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Avalanche rules can match elapsed TAI nanoseconds in bounded intervals with
+  `CLOCK_ELAPSED`. The collection driver accepts an explicit time sample and
+  exposes the next deadline without publishing clock ticks.
+
 - Allow native maintenance drivers to skip diagnostic record counts with
   `Driver::without_census()`.
 

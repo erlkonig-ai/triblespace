@@ -94,6 +94,9 @@ pub mod text;
 #[path = "reactive/analysis.rs"]
 pub mod analysis;
 
+#[path = "reactive/clock.rs"]
+mod clock;
+
 /// Native rule vocabulary. Anchors were minted with `trible genid` on 2026-11-05.
 pub mod schema {
     use super::*;
@@ -134,6 +137,8 @@ pub mod schema {
     pub const STRING_CONTAINS: Id = crate::id_hex!("8EF54F3AA52E28F3D9CBCAB4D3C177E9");
     /// The positive conjunction / fact-emission operation.
     pub const POSITIVE: Id = crate::id_hex!("92BE7FE5E9579770A96E8C67316434EA");
+    /// Virtual tick membership in an explicitly bounded TAI nanosecond interval.
+    pub const CLOCK_ELAPSED: Id = crate::id_hex!("6D47489680B3FC0531A22834DD02142E");
     /// Strict less-than over finite `F64` inline values (minted 2026-12-12).
     pub const F64_LT: Id = crate::id_hex!("251F7AC483C2D051BB08DC471A3E6F5A");
     /// Less-than-or-equal over finite `F64` inline values (minted 2026-12-12).
@@ -198,6 +203,8 @@ fn touches_program_vocabulary(set: &TribleSet) -> bool {
 pub enum Error {
     /// A revision has no supported, decodable operation yet.
     MissingOperation(Id),
+    /// An elapsed-time constraint requires a clock sample supplied by the caller.
+    MissingClockSample(Id),
     /// A selected revision explicitly requests an unknown operation.
     UnsupportedOperation { revision: Id, operation: Id },
     /// A linked clause has no complete typed subject/predicate/object tuple.
@@ -325,6 +332,7 @@ struct Wave {
 /// and immutable revision semantics.
 #[derive(Default)]
 pub struct Environment {
+    sampled_at: Option<i128>,
     facts: TribleSet,
     fired: PATCH<32, IdentitySchema, ()>,
     executions: Vec<(Id, Execution)>,
@@ -418,8 +426,12 @@ impl ScalarCompareOp {
 
     fn eval(self, left: RawInline, right: RawInline) -> bool {
         match self {
-            Self::F64Lt => matches!((decode_f64(left), decode_f64(right)), (Some(l), Some(r)) if l < r),
-            Self::F64Le => matches!((decode_f64(left), decode_f64(right)), (Some(l), Some(r)) if l <= r),
+            Self::F64Lt => {
+                matches!((decode_f64(left), decode_f64(right)), (Some(l), Some(r)) if l < r)
+            }
+            Self::F64Le => {
+                matches!((decode_f64(left), decode_f64(right)), (Some(l), Some(r)) if l <= r)
+            }
             Self::NsDurationLt => matches!(
                 (decode_ns_duration(left), decode_ns_duration(right)),
                 (Some(l), Some(r)) if l < r
@@ -556,6 +568,7 @@ pub(crate) struct ComputeClause {
 pub(crate) struct DecodedRule {
     pub(crate) revision: Id,
     pub(crate) slots: BTreeMap<Id, usize>,
+    pub(crate) clock: Vec<(Id, Id)>,
     pub(crate) body: Vec<(Id, Id, Id)>,
     pub(crate) templates: Vec<(Id, Id, Id)>,
     pub(crate) cores: BTreeMap<Id, Vec<(Id, Id)>>,
@@ -706,6 +719,7 @@ impl DecodedRule {
                 }
             }
         }
+        let mut clock = Vec::new();
         let mut content = Vec::new();
         let mut scalar_constraints = Vec::new();
         for constraint in find!(c: Id,
@@ -734,6 +748,18 @@ impl DecodedRule {
                             container,
                             needle,
                         });
+                    }
+                } else if operation == schema::CLOCK_ELAPSED {
+                    for (window, tick) in find!((window: Id, tick: Id), and!(
+                        snapshot.pattern(c, schema::left.id().to_inline(), window),
+                        snapshot.pattern(c, schema::right.id().to_inline(), tick)
+                    )) {
+                        decoded = true;
+                        for term in [window, tick] {
+                            let n = slots.len();
+                            slots.entry(term).or_insert(n);
+                        }
+                        clock.push((window, tick));
                     }
                 } else if let Some(op) = ScalarCompareOp::from_id(operation) {
                     for (left, right) in find!((left: Id, right: Id),
@@ -834,6 +860,15 @@ impl DecodedRule {
                 literal_terms.insert(term);
             }
         }
+        // An elapsed range must have explicit bounds from an ordinary match or literal.
+        for &(window, _) in &clock {
+            if !bound.contains(&window) {
+                return Err(Error::UnresolvedTerms {
+                    revision,
+                    terms: [window].into_iter().collect(),
+                });
+            }
+        }
         for constraint in &content {
             for term in [constraint.container, constraint.needle] {
                 if !bound.contains(&term) {
@@ -854,16 +889,21 @@ impl DecodedRule {
             content,
             scalar_constraints,
             computes,
+            clock,
             literal_terms,
             bound,
         })
     }
 
-    pub(crate) fn resolve_computes_and_cores(&self) -> Result<(Vec<ComputeClause>, Vec<Id>), Error> {
+    pub(crate) fn resolve_computes_and_cores(
+        &self,
+    ) -> Result<(Vec<ComputeClause>, Vec<Id>), Error> {
+        let mut bound = self.bound.clone();
+        bound.extend(self.clock.iter().map(|&(_, tick)| tick));
         resolve_computes_and_cores(
             self.revision,
             &self.slots,
-            &self.bound,
+            &bound,
             &self.computes,
             &self.scalar_constraints,
             &self.cores,
@@ -899,6 +939,8 @@ type ComputePlan = Vec<CachedCompute>;
 type CorePlan = Vec<(Id, usize, Vec<(Id, usize)>)>;
 
 struct CachedRule {
+    clock: Vec<(Id, Id)>,
+    full_projection: Vec<(Id, usize)>,
     inputs: Vec<(usize, Id, usize)>,
     input_predicates: Vec<Id>,
     equalities: Vec<(usize, usize)>,
@@ -964,28 +1006,30 @@ impl CachedRule {
                 right_slot: decoded.slots[&c.right],
             })
             .collect();
-        let plan = decoded.resolve_computes_and_cores().map(|(compute_order, core_order)| {
-            let computes = compute_order
-                .into_iter()
-                .map(|c| CachedCompute {
-                    op: c.op,
-                    left_slot: decoded.slots[&c.left],
-                    right_slot: decoded.slots[&c.right],
-                    output_slot: decoded.slots[&c.output],
-                })
-                .collect();
-            let cores = core_order
-                .into_iter()
-                .map(|term| {
-                    let fields = decoded.cores[&term]
-                        .iter()
-                        .map(|&(attribute, object)| (attribute, decoded.slots[&object]))
-                        .collect();
-                    (term, decoded.slots[&term], fields)
-                })
-                .collect();
-            (computes, cores)
-        });
+        let plan = decoded
+            .resolve_computes_and_cores()
+            .map(|(compute_order, core_order)| {
+                let computes = compute_order
+                    .into_iter()
+                    .map(|c| CachedCompute {
+                        op: c.op,
+                        left_slot: decoded.slots[&c.left],
+                        right_slot: decoded.slots[&c.right],
+                        output_slot: decoded.slots[&c.output],
+                    })
+                    .collect();
+                let cores = core_order
+                    .into_iter()
+                    .map(|term| {
+                        let fields = decoded.cores[&term]
+                            .iter()
+                            .map(|&(attribute, object)| (attribute, decoded.slots[&object]))
+                            .collect();
+                        (term, decoded.slots[&term], fields)
+                    })
+                    .collect();
+                (computes, cores)
+            });
         let templates = decoded
             .templates
             .iter()
@@ -998,7 +1042,15 @@ impl CachedRule {
                 )
             })
             .collect();
+        let mut full_terms = decoded.bound.clone();
+        full_terms.extend(decoded.clock.iter().map(|&(_, tick)| tick));
+        let full_projection = full_terms
+            .iter()
+            .map(|&term| (term, decoded.slots[&term]))
+            .collect();
         Self {
+            full_projection,
+            clock: decoded.clock,
             inputs,
             input_predicates,
             equalities,
@@ -1021,6 +1073,7 @@ impl CachedRule {
 
 #[derive(Default)]
 struct Execution {
+    next_deadline: Option<i128>,
     frontier: Option<TribleSet>,
     cached: Option<Arc<CachedRule>>,
     batch: Option<Batch>,
@@ -1029,6 +1082,7 @@ struct Execution {
 }
 
 struct Batch {
+    clock_rows: Option<clock::Matches>,
     snapshot: TribleSet,
     /// Per-branch queries stored in reverse order so `last_mut`/`pop` drains
     /// them in clause order while giving every active delta branch its own
@@ -1043,6 +1097,36 @@ struct Batch {
 impl Environment {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Earliest instant at which a clock match can change without new facts.
+    pub fn next_deadline(&self) -> Option<i128> {
+        self.executions
+            .iter()
+            .filter_map(|(_, e)| e.next_deadline)
+            .min()
+    }
+
+    /// Supply one TAI nanosecond observation for subsequent advances. A backward
+    /// adjustment discards in-flight clock cursors, never published history.
+    pub fn observe_time(&mut self, now: i128) -> bool {
+        let previous = self.sampled_at.replace(now);
+        let mut invalidated = false;
+        for (_, exec) in &mut self.executions {
+            if !exec.cached.as_ref().is_some_and(|r| !r.clock.is_empty()) {
+                continue;
+            }
+            let rewind = previous.is_none_or(|t| now < t);
+            if rewind || (exec.batch.is_none() && exec.next_deadline.is_some_and(|t| t <= now)) {
+                exec.frontier = None;
+                exec.batch = None;
+                exec.pending_delta = None;
+                exec.next_deadline = None;
+                self.active_wave = 0;
+                invalidated = true;
+            }
+        }
+        invalidated
     }
 
     /// Add observations, programs, annotations or register edges. Duplicate
@@ -1354,16 +1438,30 @@ impl Environment {
                 } else {
                     let rule = &batch.rule;
                     let mut found = None;
-                    while let Some(query) = batch.queries.last_mut() {
-                        if let Some(binding) =
-                            query.try_next_where(|binding| -> Result<bool, ReadAdvanceError<E>> {
+                    if !rule.clock.is_empty() && self.sampled_at.is_none() {
+                        return Err(Error::MissingClockSample(revision).into());
+                    }
+                    loop {
+                        if let Some(row) = batch.clock_rows.as_mut().and_then(Iterator::next) {
+                            found = Some(row);
+                            break;
+                        }
+                        batch.clock_rows = None;
+                        let Some(query) = batch.queries.last_mut() else {
+                            break;
+                        };
+                        if let Some(binding) = query.try_next_where(
+                            |binding| -> Result<bool, ReadAdvanceError<E>> {
                                 if rule.content.is_empty() {
                                     return Ok(true);
                                 }
-                                let key = firing_key_from_query(revision, &rule.projection, binding);
+                                let key =
+                                    firing_key_from_query(revision, &rule.projection, binding);
                                 // A completed firing does not need its content again,
                                 // even if this delta rediscovers it after blob eviction.
-                                if self.fired.has_prefix(&key) {
+                                if rule.full_projection.len() == rule.projection.len()
+                                    && self.fired.has_prefix(&key)
+                                {
                                     return Ok(false);
                                 }
                                 for content in &rule.content {
@@ -1391,10 +1489,19 @@ impl Environment {
                                     }
                                 }
                                 Ok(true)
-                            })?
-                        {
-                            found = Some(binding);
-                            break;
+                            },
+                        )? {
+                            if rule.clock.is_empty() {
+                                found = Some(binding);
+                                break;
+                            }
+                            batch.clock_rows = clock::Matches::new(
+                                binding,
+                                &rule.clock,
+                                self.sampled_at.expect("clock checked"),
+                                &mut execution.next_deadline,
+                            );
+                            continue;
                         }
                         batch.queries.pop();
                     }
@@ -1422,7 +1529,21 @@ impl Environment {
                     }
                 }
             }
-            execution.frontier = Some(execution.batch.take().expect("exhausted batch").snapshot);
+            let finished = execution.batch.take().expect("exhausted batch");
+            if self
+                .sampled_at
+                .zip(execution.next_deadline)
+                .is_some_and(|(now, deadline)| deadline <= now)
+            {
+                // A bounded poll can resume a cursor opened at an earlier time.
+                // Finish that cursor, then include the ticks since its sample
+                // before declaring this poll quiescent.
+                execution.frontier = None;
+                execution.next_deadline = None;
+                execution.pending_delta = None;
+            } else {
+                execution.frontier = Some(finished.snapshot);
+            }
         }
     }
 }
@@ -1506,6 +1627,7 @@ impl Batch {
         }
 
         Self {
+            clock_rows: None,
             snapshot,
             queries,
             rule,
@@ -1517,11 +1639,11 @@ impl Batch {
 
     fn fire(&self, revision: Id, binding: &Binding) -> Result<Option<Firing>, Error> {
         let (compute_order, core_order) = self.rule.plan.as_ref().map_err(Clone::clone)?;
-        debug_assert_eq!(self.rule.projection.len(), binding.len());
+        debug_assert_eq!(self.rule.full_projection.len(), binding.len());
         let mut values = vec![[0u8; 32]; self.rule.num_terms];
         let mut binding_map = BTreeMap::new();
         for (&(p_term, slot), &(b_term, raw)) in
-            self.rule.projection.iter().zip(binding.iter())
+            self.rule.full_projection.iter().zip(binding.iter())
         {
             debug_assert_eq!(p_term, b_term);
             values[slot] = raw;
@@ -1849,8 +1971,8 @@ mod delta_tests {
     }
 
     #[test]
-    fn wave_scheduling_converges_cyclic_scc_before_downstream_and_handles_incremental_budget_pauses()
-    {
+    fn wave_scheduling_converges_cyclic_scc_before_downstream_and_handles_incremental_budget_pauses(
+    ) {
         // Copy-only transitive closure (cyclic SCC in wave 0/1) feeding a downstream
         // terminal rule: downstream must see the converged closure in ONE batch.
         let [edge_a, reach_a, done_a] = std::array::from_fn(|_| *genid());
@@ -1859,7 +1981,12 @@ mod delta_tests {
         let r_step = *genid();
         {
             let [x, y, z] = std::array::from_fn(|_| *genid());
-            test_edge(&mut program, r_step, schema::operation.id(), schema::POSITIVE);
+            test_edge(
+                &mut program,
+                r_step,
+                schema::operation.id(),
+                schema::POSITIVE,
+            );
             test_clause(&mut program, r_step, schema::matches.id(), x, reach_a, y);
             test_clause(&mut program, r_step, schema::matches.id(), y, edge_a, z);
             test_clause(&mut program, r_step, schema::emits.id(), x, reach_a, z);
@@ -1886,7 +2013,11 @@ mod delta_tests {
                 break;
             }
         }
-        assert_eq!(total, 28 + 28, "28 reach firings + 28 downstream done firings");
+        assert_eq!(
+            total,
+            28 + 28,
+            "28 reach firings + 28 downstream done firings"
+        );
         assert!(exists!(env.facts().pattern::<GenId>(
             nodes[0].to_inline(),
             done_a.to_inline(),
@@ -1929,7 +2060,12 @@ mod delta_tests {
         let r_div = *genid();
         {
             let [x, y, z] = std::array::from_fn(|_| *genid());
-            test_edge(&mut program, r_div, schema::operation.id(), schema::POSITIVE);
+            test_edge(
+                &mut program,
+                r_div,
+                schema::operation.id(),
+                schema::POSITIVE,
+            );
             test_clause(&mut program, r_div, schema::matches.id(), x, step_a, y);
             test_clause(&mut program, r_div, schema::core.id(), z, tag_a, x);
             test_clause(&mut program, r_div, schema::emits.id(), z, step_a, y);
@@ -1989,8 +2125,14 @@ mod delta_tests {
         // Deselect r2, keep r1 and r3: r1 and r3 must retain their decoded rules and frontiers.
         env.select([r3, r1]);
         assert_eq!(env.advance(10).unwrap().progress, Progress::Quiescent);
-        assert_eq!(env.rules_decoded, 3, "surviving rules must retain cached decode");
-        assert_eq!(env.batches_built, 3, "surviving rules must retain frontier without re-seeding");
+        assert_eq!(
+            env.rules_decoded, 3,
+            "surviving rules must retain cached decode"
+        );
+        assert_eq!(
+            env.batches_built, 3,
+            "surviving rules must retain frontier without re-seeding"
+        );
 
         // Reselect r2: seeds fresh, but PATCH fired memo suppresses re-firing (e0, v0).
         env.select([r1, r2, r3]);
@@ -2157,7 +2299,11 @@ rule @rev_over {{
 
         let obs_over = *genid();
         data.insert(&Trible::force(&obs_over, &a_used, &F64::encode(41.0)));
-        data.insert(&Trible::force(&obs_over, &a_window, &NsDuration::encode(win_ns)));
+        data.insert(&Trible::force(
+            &obs_over,
+            &a_window,
+            &NsDuration::encode(win_ns),
+        ));
         data.insert(&Trible::force(&obs_over, &a_resets, &tai_point(resets_ns)));
         data.insert(&Trible::force(
             &obs_over,
@@ -2167,7 +2313,11 @@ rule @rev_over {{
 
         let obs_under = *genid();
         data.insert(&Trible::force(&obs_under, &a_used, &F64::encode(20.0)));
-        data.insert(&Trible::force(&obs_under, &a_window, &NsDuration::encode(win_ns)));
+        data.insert(&Trible::force(
+            &obs_under,
+            &a_window,
+            &NsDuration::encode(win_ns),
+        ));
         data.insert(&Trible::force(&obs_under, &a_resets, &tai_point(resets_ns)));
         data.insert(&Trible::force(
             &obs_under,
