@@ -154,6 +154,13 @@ pub trait KeyedCommitRead {
         collection: crate::collection::CollectionHandle,
     ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError>;
 
+    /// Every collection at least one stored keyed foundation (COMMIT or DERIVE)
+    /// names, each once, in ascending handle order. Naming is not trust;
+    /// nothing is verified.
+    fn keyed_foundation_collections(
+        &self,
+    ) -> Result<Vec<crate::collection::CollectionHandle>, Self::KeyedCommitsError>;
+
     /// Root claims only, excluding derived leaves.
     fn keyed_commits(
         &self,
@@ -178,6 +185,12 @@ impl<R: KeyedCommitRead + ?Sized> KeyedCommitRead for &R {
         collection: crate::collection::CollectionHandle,
     ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError> {
         (**self).keyed_foundations(collection)
+    }
+
+    fn keyed_foundation_collections(
+        &self,
+    ) -> Result<Vec<crate::collection::CollectionHandle>, Self::KeyedCommitsError> {
+        (**self).keyed_foundation_collections()
     }
 }
 

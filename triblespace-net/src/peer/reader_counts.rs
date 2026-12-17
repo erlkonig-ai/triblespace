@@ -370,6 +370,12 @@ impl<R: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCo
     ) -> Result<Vec<triblespace_core::collection::KeyedFoundation>, Self::KeyedCommitsError> {
         self.inner.keyed_foundations(collection)
     }
+
+    fn keyed_foundation_collections(
+        &self,
+    ) -> Result<Vec<triblespace_core::collection::CollectionHandle>, Self::KeyedCommitsError> {
+        self.inner.keyed_foundation_collections()
+    }
 }
 
 impl<S: WantStore> WantStore for Counted<S> {

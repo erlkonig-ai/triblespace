@@ -344,3 +344,108 @@ fn log_finds_a_collection_named_only_by_a_keyed_attach() {
     assert_eq!(line["node"], "55".repeat(32));
     assert_eq!(line["signature"], "ok");
 }
+
+#[test]
+fn log_prints_keyed_derive_only_and_keyed_merge_records() {
+    use triblespace_core::blob::Blob;
+    use triblespace_core::collection::{
+        records::{mapping_algorithm, KIND_COLLECTION_MAPPING},
+        CollectionOperationError, DeriveMapping, KeyedDerive, KeyedMerge, SourceLocator,
+    };
+    use triblespace_core::id::Id;
+    use triblespace_core::repo::StoreRead;
+    use triblespace_core::signing::SigningPublicKey;
+    use triblespace_core::trible::Fragment;
+
+    struct TestDerive;
+    impl DeriveMapping for TestDerive {
+        type Source = SimpleArchive;
+        type Target = SimpleArchive;
+        fn fragment(&self) -> Fragment {
+            entity! {
+                metadata::tag: KIND_COLLECTION_MAPPING,
+                mapping_algorithm: Id::new([0xD2; 16]).unwrap(),
+            }
+        }
+        fn bind(_: &Fragment, _: &Fragment) -> Result<Self, CollectionOperationError> {
+            Ok(Self)
+        }
+        fn map<R: StoreRead>(
+            &self,
+            source: &Blob<SimpleArchive>,
+            _reader: &R,
+        ) -> Result<Blob<SimpleArchive>, CollectionOperationError> {
+            Ok(source.clone())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-derive-merge-log.pile");
+    std::fs::File::create(&path).unwrap();
+    let root = Signer::ml_dsa_44_from_seed(&[98; 32]).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [root.public_key()],
+        1,
+    )
+    .unwrap();
+    let source = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "log-merge-source",
+            binding.clone(),
+        ))
+        .unwrap();
+    let derived = pile.derive_with(source, TestDerive, binding).unwrap();
+
+    let mut inputs = Vec::new();
+    for i in 0u8..8 {
+        let c = pile
+            .commit_keyed(
+                source,
+                &root,
+                entity! { metadata::name: format!("log-item-{i}") },
+            )
+            .unwrap();
+        inputs.push(c.data());
+    }
+    let merged_handle = pile
+        .put::<SimpleArchive, _>(entity! { metadata::name: "log-merged-8" }.facts().clone())
+        .unwrap();
+    let (merge, merge_key, merge_sig) =
+        KeyedMerge::sign(&root, source.handle(), inputs.clone(), merged_handle.into()).unwrap();
+    pile.put::<SigningPublicKey, _>(merge_key).unwrap();
+    pile.put::<SigningSignature, _>(merge_sig).unwrap();
+    pile.insert_keyed_merge(&merge).unwrap();
+
+    let derived_out = pile
+        .put::<SimpleArchive, _>(entity! { metadata::name: "log-derived" }.facts().clone())
+        .unwrap();
+    let locator = SourceLocator::of(inputs[0].raw);
+    let (derive, derive_key, derive_sig) =
+        KeyedDerive::sign(&root, derived.handle(), locator, derived_out.into()).unwrap();
+    pile.put::<SigningPublicKey, _>(derive_key).unwrap();
+    pile.put::<SigningSignature, _>(derive_sig).unwrap();
+    pile.insert_keyed_derive(&derive).unwrap();
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let derived_log = log(&path, &format!("blake3:{}", lower(derived.handle().raw)));
+    assert!(derived_log.contains("keyed-derives=1"), "{derived_log}");
+    let dline = line_of(&derived_log, &id(derive.fingerprint()));
+    assert_eq!(dline["kind"], "keyed-derive", "{}", dline["line"]);
+    assert_eq!(dline["locator"], lower(locator.raw()));
+    assert_eq!(dline["output"], lower(derived_out.raw));
+    assert_eq!(dline["signer"], lower(root.public_key().get_handle().raw));
+    assert_eq!(dline["scheme"], "ml-dsa-44");
+    assert_eq!(dline["signature"], "ok");
+
+    let source_log = log(&path, &format!("blake3:{}", lower(source.handle().raw)));
+    assert!(source_log.contains("keyed-merges=1"), "{source_log}");
+    let mline = line_of(&source_log, &id(merge.fingerprint()));
+    assert_eq!(mline["kind"], "keyed-merge", "{}", mline["line"]);
+    assert_eq!(mline["result"], lower(merged_handle.raw));
+    assert_eq!(mline["signer"], lower(root.public_key().get_handle().raw));
+    assert_eq!(mline["scheme"], "ml-dsa-44");
+    assert_eq!(mline["signature"], "ok");
+}

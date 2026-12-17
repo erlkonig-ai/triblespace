@@ -558,6 +558,12 @@ where
     ) -> Result<Vec<triblespace_core::collection::KeyedFoundation>, Self::KeyedCommitsError> {
         self.frozen.keyed_foundations(collection)
     }
+
+    fn keyed_foundation_collections(
+        &self,
+    ) -> Result<Vec<triblespace_core::collection::CollectionHandle>, Self::KeyedCommitsError> {
+        self.frozen.keyed_foundation_collections()
+    }
 }
 
 impl<S: SnapshotSource> WantRead for PeerSnapshot<S>

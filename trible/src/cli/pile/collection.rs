@@ -1043,11 +1043,23 @@ struct Refs {
     derives_into: usize,
     /// Maps attaching into this collection.
     attaches: usize,
+    keyed_commits: usize,
+    keyed_merges: usize,
+    keyed_derives_into: usize,
+    keyed_attaches: usize,
 }
 
 impl Refs {
     fn total(&self) -> usize {
-        self.commits + self.merges + self.derives_from + self.derives_into + self.attaches
+        self.commits
+            + self.merges
+            + self.derives_from
+            + self.derives_into
+            + self.attaches
+            + self.keyed_commits
+            + self.keyed_merges
+            + self.keyed_derives_into
+            + self.keyed_attaches
     }
 }
 
@@ -1205,6 +1217,33 @@ fn enumerate(snapshot: &PileSnapshot) -> Result<Vec<Enumerated>> {
         snapshot,
         referenced_collections(snapshot)?,
     ))
+}
+
+/// Legacy and keyed collection references over core's named set for operator
+/// inspection (`list`, `show`). Counts raw record claims regardless of WRITE
+/// admission.
+fn enumerate_named(snapshot: &PileSnapshot) -> Result<Vec<Enumerated>> {
+    let mut refs = referenced_collections(snapshot)?;
+    for collection in snapshot.named_collections() {
+        let commits = snapshot
+            .keyed_commits(collection)
+            .map_err(|e| anyhow!("decode keyed collection claims: {e:?}"))?;
+        let merges = snapshot
+            .keyed_merges(collection)
+            .map_err(|e| anyhow!("decode keyed merges: {e:?}"))?;
+        let derives = snapshot
+            .keyed_derives(collection)
+            .map_err(|e| anyhow!("decode keyed derives: {e:?}"))?;
+        let attaches = snapshot
+            .keyed_attaches(collection)
+            .map_err(|e| anyhow!("decode keyed attaches: {e:?}"))?;
+        let row = refs.entry(collection).or_default();
+        row.keyed_commits += commits.len();
+        row.keyed_merges += merges.len();
+        row.keyed_derives_into += derives.len();
+        row.keyed_attaches += attaches.len();
+    }
+    Ok(enumerate_references(snapshot, refs))
 }
 
 fn enumerate_references(
@@ -1505,23 +1544,11 @@ fn run_list(
         let mut snapshot = pile
             .snapshot()
             .map_err(|e| anyhow!("pile snapshot: {e:?}"))?;
-        let mut refs = referenced_collections(&snapshot)?;
         // Listing counts raw references, regardless of WRITE admission, over
         // core's named set. Legacy record consumers (including migrations)
         // keep CollectionRead's narrower set; they do not gain support for
         // another grammar merely because we can list it.
-        for collection in snapshot.named_collections() {
-            let commits = snapshot
-                .keyed_commits(collection)
-                .map_err(|e| anyhow!("decode keyed collection claims: {e:?}"))?;
-            let attaches = snapshot
-                .keyed_attaches(collection)
-                .map_err(|e| anyhow!("decode keyed attaches: {e:?}"))?;
-            let row = refs.entry(collection).or_default();
-            row.commits += commits.len();
-            row.attaches += attaches.len();
-        }
-        let mut rows = enumerate_references(&snapshot, refs);
+        let mut rows = enumerate_named(&snapshot)?;
         if !collections.is_empty() {
             let selected = collections
                 .iter()
@@ -1953,7 +1980,7 @@ fn run_show(path: PathBuf, reference: String) -> Result<()> {
         let snapshot = pile
             .snapshot()
             .map_err(|e| anyhow!("pile snapshot: {e:?}"))?;
-        let rows = enumerate(&snapshot)?;
+        let rows = enumerate_named(&snapshot)?;
         let handle = resolve(&rows, &reference)?;
         let blob: Blob<SimpleArchive> = snapshot
             .get(handle)
@@ -2026,13 +2053,18 @@ fn run_show(path: PathBuf, reference: String) -> Result<()> {
             .map(|row| row.refs)
             .unwrap_or_default();
         println!(
-            "records:        {} (commits={} merges={} derives-from={} derives-into={} attaches={})",
+            "records:        {} (commits={} merges={} derives-from={} derives-into={} attaches={} \
+             keyed-commits={} keyed-merges={} keyed-derives={} keyed-attaches={})",
             counts.total(),
             counts.commits,
             counts.merges,
             counts.derives_from,
             counts.derives_into,
             counts.attaches,
+            counts.keyed_commits,
+            counts.keyed_merges,
+            counts.keyed_derives_into,
+            counts.keyed_attaches,
         );
         Ok(())
     })();
@@ -2067,6 +2099,9 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         let keyed_commits = snapshot
             .keyed_commits(handle)
             .map_err(|e| anyhow!("decode keyed commits: {e:?}"))?;
+        let keyed_derives = snapshot
+            .keyed_derives(handle)
+            .map_err(|e| anyhow!("decode keyed derives: {e:?}"))?;
         let keyed_attaches = snapshot
             .keyed_attaches(handle)
             .map_err(|e| anyhow!("decode keyed attaches: {e:?}"))?;
@@ -2093,14 +2128,19 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
         println!();
         println!(
             "records: {} (commits={} merges={} derives-from={} derives-into={} attaches={} \
-             keyed-commits={} keyed-attaches={} keyed-merges={})",
-            row.refs.total() + keyed_commits.len() + keyed_attaches.len() + keyed_merges.len(),
+             keyed-commits={} keyed-derives={} keyed-attaches={} keyed-merges={})",
+            row.refs.total()
+                + keyed_commits.len()
+                + keyed_derives.len()
+                + keyed_attaches.len()
+                + keyed_merges.len(),
             row.refs.commits,
             row.refs.merges,
             row.refs.derives_from,
             row.refs.derives_into,
             row.refs.attaches,
             keyed_commits.len(),
+            keyed_derives.len(),
             keyed_attaches.len(),
             keyed_merges.len(),
         );
@@ -2230,6 +2270,43 @@ fn run_log(path: PathBuf, reference: String, limit: usize, long: bool) -> Result
                 abbrev(&hex::encode_upper(commit.public_key().raw), long),
                 scheme(commit.public_key()),
                 keyed_signature(commit.verify(&snapshot)),
+            );
+        }
+        for merge in &keyed_merges {
+            if limit != 0 && printed == limit {
+                skipped += 1;
+                continue;
+            }
+            printed += 1;
+            let inputs: Vec<String> = merge
+                .inputs()
+                .iter()
+                .map(|input| short(input.raw))
+                .collect();
+            println!(
+                "keyed-merge   {:X}  inputs=[{}]  result={}  signer={}  scheme={}  signature={}",
+                merge.fingerprint(),
+                inputs.join(","),
+                short(merge.result().raw),
+                abbrev(&hex::encode_upper(merge.public_key().raw), long),
+                scheme(merge.public_key()),
+                keyed_signature(merge.verify(&snapshot)),
+            );
+        }
+        for derive in &keyed_derives {
+            if limit != 0 && printed == limit {
+                skipped += 1;
+                continue;
+            }
+            printed += 1;
+            println!(
+                "keyed-derive  {:X}  locator={}  output={}  signer={}  scheme={}  signature={}",
+                derive.fingerprint(),
+                short(derive.input().raw()),
+                short(derive.output().raw),
+                abbrev(&hex::encode_upper(derive.public_key().raw), long),
+                scheme(derive.public_key()),
+                keyed_signature(derive.verify(&snapshot)),
             );
         }
         for attach in &keyed_attaches {

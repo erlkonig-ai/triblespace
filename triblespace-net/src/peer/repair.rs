@@ -532,6 +532,12 @@ impl<T: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCo
     ) -> Result<Vec<triblespace_core::collection::KeyedFoundation>, Self::KeyedCommitsError> {
         self.0.keyed_foundations(collection)
     }
+
+    fn keyed_foundation_collections(
+        &self,
+    ) -> Result<Vec<triblespace_core::collection::CollectionHandle>, Self::KeyedCommitsError> {
+        self.0.keyed_foundation_collections()
+    }
 }
 
 impl<T: WantRead> WantRead for RepairingSnapshot<T> {

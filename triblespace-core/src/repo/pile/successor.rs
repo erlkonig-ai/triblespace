@@ -682,6 +682,15 @@ impl crate::repo::KeyedCommitRead for PileFileSnapshot {
         claims.sort_unstable_by_key(KeyedFoundation::fingerprint);
         Ok(claims)
     }
+
+    fn keyed_foundation_collections(&self) -> Result<Vec<CollectionHandle>, ReadError> {
+        let mut collections: BTreeSet<CollectionHandle> = self
+            .resources_of(KeyedFrameKind::Commit)
+            .into_iter()
+            .collect();
+        collections.extend(self.resources_of(KeyedFrameKind::Derive));
+        Ok(collections.into_iter().collect())
+    }
 }
 
 impl KeyedProofRead for PileFileSnapshot {

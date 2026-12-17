@@ -331,6 +331,17 @@ impl crate::repo::KeyedCommitRead for MemoryStoreSnapshot {
             .map(|(_, commit)| *commit)
             .collect())
     }
+
+    fn keyed_foundation_collections(
+        &self,
+    ) -> Result<Vec<crate::collection::CollectionHandle>, Self::KeyedCommitsError> {
+        let collections: BTreeSet<crate::collection::CollectionHandle> = self
+            .keyed_foundations
+            .iter_entries_ordered()
+            .map(|(_, claim)| claim.collection())
+            .collect();
+        Ok(collections.into_iter().collect())
+    }
 }
 
 impl crate::repo::KeyedCommitStore for MemoryStore {

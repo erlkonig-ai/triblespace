@@ -1316,6 +1316,10 @@ impl<T: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for CoveredSn
     ) -> Result<Vec<KeyedFoundation>, Self::KeyedCommitsError> {
         self.inner.keyed_foundations(collection)
     }
+
+    fn keyed_foundation_collections(&self) -> Result<Vec<CollectionHandle>, Self::KeyedCommitsError> {
+        self.inner.keyed_foundation_collections()
+    }
 }
 
 impl<T: WantRead> WantRead for CoveredSnapshot<T> {

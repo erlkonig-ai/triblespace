@@ -496,6 +496,16 @@ impl<R: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for ObservedS
             .insert(super::CollectionRecordSelector::Foundations(collection));
         self.inner.keyed_foundations(collection)
     }
+
+    fn keyed_foundation_collections(
+        &self,
+    ) -> Result<Vec<super::CollectionHandle>, Self::KeyedCommitsError> {
+        self.tracker
+            .lock()
+            .expect("store dependency tracker is not poisoned")
+            .all_records = true;
+        self.inner.keyed_foundation_collections()
+    }
 }
 
 // WANT is not an input to passive collection interpretation. Forward it
