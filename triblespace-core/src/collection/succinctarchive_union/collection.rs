@@ -66,12 +66,12 @@ impl TryFromCover<SuccinctArchiveBlob> for UnionArchive<OrderedUniverse> {
 pub enum Rank9AcceleratedViewError {
     /// The accelerated root header or exact raw/index pair is invalid.
     Invalid(SuccinctArchiveError),
-    /// The exact raw child named by an accelerated root is not resident.
+    /// The exact raw child named by an accelerated root could not be fetched.
     MissingRaw {
         /// Accelerated root whose child could not be loaded.
         member: CollectionData,
-        /// Backend diagnostic.
-        reason: String,
+        /// Preserve the backend cause, including cancellation during the child read.
+        reason: Box<dyn Error + Send + Sync>,
     },
 }
 
@@ -92,7 +92,7 @@ impl Error for Rank9AcceleratedViewError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Invalid(source) => Some(source),
-            Self::MissingRaw { .. } => None,
+            Self::MissingRaw { reason, .. } => Some(reason.as_ref()),
         }
     }
 }
@@ -122,7 +122,7 @@ impl TryFromCover<Rank9AcceleratedSuccinctArchiveBlob> for UnionArchive<OrderedU
                 .map_err(|source| {
                     TryFromCoverError::View(Rank9AcceleratedViewError::MissingRaw {
                         member,
-                        reason: source.to_string(),
+                        reason: Box::new(source),
                     })
                 })?;
             segments.push(
@@ -336,6 +336,35 @@ mod tests {
     }
 
     #[test]
+    fn rank9_raw_fetch_retains_the_backend_error() {
+        use crate::collection::{Collection, CollectionHandle};
+        let root = accelerated(&raw([row(1, 2, 3)]));
+        let member = Handle::<Rank9AcceleratedSuccinctArchiveBlob>::to_hash(root.get_handle());
+        let target = Collection::<Rank9AcceleratedSuccinctArchiveBlob>::from_handle(
+            CollectionHandle::new([0xab; 32]),
+        );
+        let mut store = MemoryRepo::default();
+        store
+            .put::<Rank9AcceleratedSuccinctArchiveBlob, _>(root)
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let failure = UnionArchive::<OrderedUniverse>::try_from_cover(
+            &Cover::from_data(target, [member]),
+            &Fragment::empty(),
+            &snapshot,
+        )
+        .err()
+        .expect("the root alone cannot supply its raw child");
+        let TryFromCoverError::View(error @ Rank9AcceleratedViewError::MissingRaw { .. }) = failure
+        else {
+            panic!("expected a raw child fetch error");
+        };
+        type Backend =
+            <<MemoryRepo as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>;
+        assert!(error.source().unwrap().is::<Backend>());
+    }
+
+    #[test]
     fn accelerated_member_validation_rejects_a_corrupt_index() {
         let raw = raw([row(1, 2, 3)]);
         let root = accelerated(&raw);
@@ -367,8 +396,7 @@ mod tests {
         let handle = CollectionHandle::new([0xAB; 32]);
         let target: Collection<Rank9AcceleratedSuccinctArchiveBlob> =
             Collection::from_handle(handle);
-        let parent: Collection<SimpleArchive> =
-            Collection::from_handle(Inline::new([0xCD; 32]));
+        let parent: Collection<SimpleArchive> = Collection::from_handle(Inline::new([0xCD; 32]));
         let attached = AttachedSnapshot::new(
             snapshot,
             Cover::from_data(target, std::iter::empty()),
