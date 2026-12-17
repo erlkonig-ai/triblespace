@@ -28,7 +28,7 @@ use triblespace_core::patch::{Entry as PatchEntry, PATCH};
 use triblespace_core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace_core::repo::{
     BlobChildren, BlobStore, BlobStoreGet, BlobStorePut, CapabilityProofStore, KeyedAttachStore,
-    SnapshotSource, StorageClose, StorageFlush, StoreChanges, StoreRead,
+    KeyedMergeStore, SnapshotSource, StorageClose, StorageFlush, StoreChanges, StoreRead,
     StoreSnapshot as CoreStoreSnapshot, WantStore,
 };
 
@@ -1487,6 +1487,37 @@ where
     ) -> Result<triblespace_core::collection::KeyedAttach, Self::KeyedAttachError> {
         self.store()
             .attach_keyed(signer, attached, node, attachment)
+    }
+}
+
+/// Keyed MERGE goes strictly to the local store; never transmitted on the wire.
+impl<S> KeyedMergeStore for Peer<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedProofStore
+        + KeyedCommitStore
+        + KeyedMergeStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
+{
+    type KeyedMergeError = <S as KeyedMergeStore>::KeyedMergeError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &triblespace_core::signing::Signer,
+        collection: triblespace_core::collection::CollectionHandle,
+        inputs: [triblespace_core::collection::CollectionData;
+            triblespace_core::collection::MERGE_INPUTS],
+        result: triblespace_core::collection::CollectionData,
+    ) -> Result<triblespace_core::collection::KeyedMerge, Self::KeyedMergeError> {
+        self.store()
+            .merge_keyed(signer, collection, inputs, result)
     }
 }
 

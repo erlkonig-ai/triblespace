@@ -317,6 +317,36 @@ where
     }
 }
 
+/// Keyed MERGE goes through the foreground peer strictly to the local store.
+impl<S> KeyedMergeStore for Leech<S>
+where
+    S: BlobStore
+        + CollectionStore
+        + CapabilityProofStore
+        + KeyedProofStore
+        + KeyedCommitStore
+        + KeyedMergeStore
+        + WantStore
+        + StorageFlush
+        + HeldStore
+        + Send
+        + 'static,
+    S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
+{
+    type KeyedMergeError = <S as KeyedMergeStore>::KeyedMergeError;
+
+    fn merge_keyed(
+        &mut self,
+        signer: &triblespace_core::signing::Signer,
+        collection: triblespace_core::collection::CollectionHandle,
+        inputs: [triblespace_core::collection::CollectionData;
+            triblespace_core::collection::MERGE_INPUTS],
+        result: triblespace_core::collection::CollectionData,
+    ) -> Result<triblespace_core::collection::KeyedMerge, Self::KeyedMergeError> {
+        self.peer.merge_keyed(signer, collection, inputs, result)
+    }
+}
+
 impl<S> KeyedProofStore for Leech<S>
 where
     S: BlobStore
