@@ -277,7 +277,8 @@ fn telemetry_endpoint_and_commit_author_are_the_maintenance_signer() {
     let expected = fixture.signer.verifying_key().to_bytes();
     let reports = fixture.reports();
     assert_eq!(reports.len(), 4);
-    assert!(reports.iter().all(|report| report.node == expected));
+    assert!(reports.iter().all(|report| report.node
+        == triblespace_net::health_record::HealthEndpoint::from(fixture.signer.verifying_key())));
 
     let snapshot = fixture.store.snapshot().unwrap();
     let mut commits = 0;

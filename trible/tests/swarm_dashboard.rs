@@ -191,9 +191,9 @@ fn metric(report: &WorkerReport, metric: Metric) -> u128 {
 
 fn assert_finished(fixture: &Fixture, reports: &[WorkerReport]) {
     assert_eq!(reports.len(), 4);
-    assert!(reports
-        .iter()
-        .all(|report| report.node == fixture.author.to_bytes() && report.worker == WORKER));
+    assert!(reports.iter().all(|report| report.node
+        == triblespace_net::health_record::HealthEndpoint::from(fixture.author)
+        && report.worker == WORKER));
     for stage in [None, Some("maintenance-hop"), Some("pass")] {
         assert_eq!(metric(scope(reports, stage), Metric::Active), 0);
     }

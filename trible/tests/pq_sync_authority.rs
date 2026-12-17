@@ -303,9 +303,9 @@ fn typed_ml_dsa_44_sync_records_addresses_health_and_telemetry() {
             "expected 5 keyed telemetry worker roles, got {reports:?}"
         );
         assert!(
-            reports
-                .iter()
-                .all(|r| r.node == principal.raw && r.worker == "pq-custody"),
+            reports.iter().all(|r| r.node
+                == triblespace_net::health_record::HealthEndpoint::Keyed(principal)
+                && r.worker == "pq-custody"),
             "all telemetry reports must attribute to the ML-DSA-44 key handle"
         );
         drop(snap);

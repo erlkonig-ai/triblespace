@@ -481,16 +481,17 @@ fn render_mesh(ui: &mut egui::Ui, frame: &Frame) {
     // never reported here, and on a live pile that is usually the ONLY edge
     // evidence available — worker link telemetry is opt-in and often absent.
     // Including them is what makes this draw anything outside the fixture.
-    let mut nodes: BTreeSet<[u8; 32]> = frame.nodes();
+    let peer_endpoint = |raw| HealthEndpoint::Keyed(Inline::new(raw));
+    let mut nodes = frame.nodes();
     for observer in &frame.health {
         for condition in &observer.conditions {
-            nodes.extend(condition.peers.iter().copied());
+            nodes.extend(condition.peers.iter().copied().map(peer_endpoint));
         }
     }
     for worker in &frame.workers {
-        nodes.extend(worker.peers.iter().copied());
+        nodes.extend(worker.peers.iter().copied().map(peer_endpoint));
     }
-    let nodes: Vec<[u8; 32]> = nodes.into_iter().collect();
+    let nodes: Vec<_> = nodes.into_iter().collect();
     // The heading is drawn before the early return: a card that draws nothing
     // at all is a 24-pixel strip nobody can tell from a failed render.
     ui.label(
@@ -508,7 +509,7 @@ fn render_mesh(ui: &mut egui::Ui, frame: &Frame) {
         ui.separator();
         return;
     }
-    let index = |handle: &[u8; 32]| nodes.iter().position(|node| node == handle);
+    let index = |handle: &HealthEndpoint| nodes.binary_search(handle).ok();
 
     let mesh_nodes: Vec<MeshNode> = nodes
         .iter()
@@ -576,7 +577,7 @@ fn render_mesh(ui: &mut egui::Ui, frame: &Frame) {
             };
             for condition in &observer.conditions {
                 for peer in &condition.peers {
-                    if let Some(to) = index(peer) {
+                    if let Some(to) = index(&peer_endpoint(*peer)) {
                         if from != to && !links.contains(&MeshLink { from, to }) {
                             links.push(MeshLink { from, to });
                         }
@@ -593,7 +594,7 @@ fn render_mesh(ui: &mut egui::Ui, frame: &Frame) {
             continue;
         };
         for peer in &worker.peers {
-            if let Some(to) = index(peer) {
+            if let Some(to) = index(&peer_endpoint(*peer)) {
                 if from != to && !links.contains(&MeshLink { from, to }) {
                     links.push(MeshLink { from, to });
                 }
@@ -1328,8 +1329,16 @@ fn render_nodes(ui: &mut egui::Ui, frame: &Frame) {
         }
         for node in frame.nodes() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(format!("Node {}", short(&node))).strong().size(19.0));
-                if !frame.workers.iter().any(|worker| worker.node == node && worker.role == "process") {
+                ui.label(
+                    egui::RichText::new(format!("Node {}", node.short_label()))
+                        .strong()
+                        .size(19.0),
+                );
+                if !frame
+                    .workers
+                    .iter()
+                    .any(|worker| worker.node == node && worker.role == "process")
+                {
                     ui.small("process CPU unobserved");
                 }
             });
@@ -1405,7 +1414,11 @@ fn render_links(ui: &mut egui::Ui, frame: &Frame) {
                 .show_header(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("{} → {}", short(&link.node), handles(&link.peers)));
+                            ui.strong(format!(
+                                "{} → {}",
+                                link.node.short_label(),
+                                handles(&link.peers)
+                            ));
                             ui.label(labels(&link.paths));
                             render_freshness(ui, link);
                         });

@@ -34,7 +34,7 @@ use triblespace_core::repo::pile::{Pile, PileSnapshot};
 use triblespace_core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace_core::trible::TribleSet;
 use triblespace_net::dashboard::{self, CountMetric, Freshness, ObserverReport};
-use triblespace_net::health_record;
+use triblespace_net::health_record::{self, HealthEndpoint};
 use triblespace_net::telemetry::{self, Metric, WorkerReport};
 
 #[cfg(feature = "dashboard-gui")]
@@ -943,7 +943,7 @@ fn mapping_name<R: triblespace_core::repo::StoreRead>(
 /// disagrees: a peer named only inside somebody else's condition has no daemon
 /// here to name it, and it keeps the bare handle rather than borrowing a name
 /// from a neighbour.
-fn node_label(frame: &Frame, node: &[u8; 32]) -> String {
+fn node_label(frame: &Frame, node: &HealthEndpoint) -> String {
     let mut host: Option<&str> = None;
     for worker in frame.workers.iter().filter(|worker| worker.node == *node) {
         // Only read the convention where it is visibly followed. `sky-sync`
@@ -959,13 +959,13 @@ fn node_label(frame: &Frame, node: &[u8; 32]) -> String {
             None => host = Some(declared),
             // Two daemons on one node disagreeing about which host they are on
             // is not something to average. Fall back to the handle.
-            Some(seen) if seen != declared => return short(node),
+            Some(seen) if seen != declared => return node.short_label(),
             Some(_) => {}
         }
     }
     match host {
-        Some(host) => format!("{host} · {}", short(node)),
-        None => short(node),
+        Some(host) => format!("{host} · {}", node.short_label()),
+        None => node.short_label(),
     }
 }
 
@@ -1461,7 +1461,7 @@ impl Frame {
         frame
     }
 
-    fn nodes(&self) -> BTreeSet<[u8; 32]> {
+    fn nodes(&self) -> BTreeSet<HealthEndpoint> {
         self.workers
             .iter()
             .map(|worker| worker.node)
@@ -1691,7 +1691,7 @@ fn run_terminal(options: Options, live: bool) -> Result<()> {
 /// an ASCII bar costs a reader tokens to decode into the number it already
 /// encodes. `None` means the node reported no comparable work at all, which is
 /// absence of evidence and must never print as full convergence.
-fn node_convergence(frame: &Frame, node: &[u8; 32]) -> Option<(u128, u128)> {
+fn node_convergence(frame: &Frame, node: &HealthEndpoint) -> Option<(u128, u128)> {
     let mut done = 0u128;
     let mut pending = 0u128;
     for worker in frame.workers.iter().filter(|worker| worker.node == *node) {
@@ -1935,7 +1935,7 @@ fn render_terminal(frame: &Frame) -> String {
             let _ = writeln!(
                 out,
                 "  {} -> {} · {} · {} · RTT {}",
-                short(&link.node),
+                link.node.short_label(),
                 handles(&link.peers),
                 labels(&link.paths),
                 observation_age(link),
@@ -2782,7 +2782,7 @@ mod tests {
         let id = Id::new([1; 16]).unwrap();
         WorkerReport {
             subject: id,
-            node: [1; 32],
+            node: HealthEndpoint::Legacy(Inline::new([1; 32])),
             worker: "maintainer".into(),
             role: "maintenance".into(),
             report: id,
@@ -2819,39 +2819,55 @@ mod tests {
             max_age: Duration::from_secs(30),
         };
 
+        let legacy = worker();
+        let mut keyed = legacy.clone();
+        keyed.node = HealthEndpoint::Keyed(Inline::new([1; 32]));
+        frame.workers = vec![legacy, keyed];
+        assert_eq!(frame.nodes().len(), 2);
+        assert!(render_terminal(&frame).contains("keyed:010101010101"));
+
         // A role-only worker name carries no host. Inventing one from it would
         // put "maintainer" where a machine belongs.
         let mut role_only = worker();
-        role_only.node = [7; 32];
+        role_only.node = HealthEndpoint::Legacy(Inline::new([7; 32]));
         role_only.worker = "maintainer".into();
         frame.workers = vec![role_only];
-        assert_eq!(node_label(&frame, &[7; 32]), short(&[7; 32]));
+        assert_eq!(
+            node_label(&frame, &HealthEndpoint::Legacy(Inline::new([7; 32]))),
+            short(&[7; 32])
+        );
 
         // The live convention is host-role, and the handle STAYS: mid-cutover
         // one machine reports under two identities and both sets of daemons
         // call themselves the same host.
         let mut host_role = worker();
-        host_role.node = [8; 32];
+        host_role.node = HealthEndpoint::Legacy(Inline::new([8; 32]));
         host_role.worker = "sky-maintenance".into();
         frame.workers = vec![host_role];
-        let labelled = node_label(&frame, &[8; 32]);
+        let labelled = node_label(&frame, &HealthEndpoint::Legacy(Inline::new([8; 32])));
         assert!(labelled.starts_with("sky · "), "{labelled}");
         assert!(labelled.ends_with(&short(&[8; 32])), "{labelled}");
 
         // Two daemons on one node disagreeing is not something to average.
         let mut one = worker();
-        one.node = [9; 32];
+        one.node = HealthEndpoint::Legacy(Inline::new([9; 32]));
         one.worker = "sky-sync".into();
         let mut two = worker();
-        two.node = [9; 32];
+        two.node = HealthEndpoint::Legacy(Inline::new([9; 32]));
         two.worker = "mac-sync".into();
         frame.workers = vec![one, two];
-        assert_eq!(node_label(&frame, &[9; 32]), short(&[9; 32]));
+        assert_eq!(
+            node_label(&frame, &HealthEndpoint::Legacy(Inline::new([9; 32]))),
+            short(&[9; 32])
+        );
 
         // A peer named only inside somebody else's condition has no daemon
         // here to name it.
         frame.workers = vec![];
-        assert_eq!(node_label(&frame, &[1; 32]), short(&[1; 32]));
+        assert_eq!(
+            node_label(&frame, &HealthEndpoint::Legacy(Inline::new([1; 32]))),
+            short(&[1; 32])
+        );
     }
 
     #[test]
@@ -2964,7 +2980,7 @@ mod tests {
                 node: id,
                 report: id,
                 sessions: vec![id],
-                endpoints: vec![[2; 32]],
+                endpoints: vec![HealthEndpoint::Legacy(Inline::new([2; 32]))],
                 created_ns: 0,
                 age_seconds: Some(2),
                 freshness: Freshness::Fresh,

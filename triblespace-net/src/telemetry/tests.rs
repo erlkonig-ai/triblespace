@@ -494,7 +494,7 @@ fn subject_labels_are_whole_witnesses_and_optional_scope_is_preserved() {
         vec!["custody", "reader"]
     );
     for row in observed {
-        assert_eq!(row.node, node.to_bytes());
+        assert_eq!(row.node, HealthEndpoint::from(node));
         assert_eq!(row.role, "link");
         assert_eq!(row.peers, vec![peer.raw]);
         assert_eq!(row.targets, vec![target.raw]);
@@ -766,4 +766,22 @@ fn generated_history_keeps_latest_reports_fixed_while_counting_header_work() {
         entity_count,
         entity_count + 3,
     );
+}
+
+#[test]
+fn same_bytes_on_two_endpoint_attributes_identify_two_workers() {
+    let subject = genid();
+    let node = SigningKey::from_bytes(&[21; 32]).verifying_key();
+    let handle = triblespace_core::capability::keyed::Principal::new(node.to_bytes());
+    let mut facts = entity! { &subject @
+        health_record::attrs::endpoint: node,
+        health_record::attrs::endpoint_key: handle,
+        attrs::worker: "reader",
+        attrs::role: "process",
+    };
+    facts += sample(subject.id, genid().id, 100, 20).1;
+    let observed = reports(&facts, 101, 30);
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[0].node, HealthEndpoint::from(node));
+    assert_eq!(observed[1].node, HealthEndpoint::Keyed(handle));
 }

@@ -29,6 +29,72 @@ use triblespace_core::signing::{Signer, SigningPublicKey};
 
 use crate::transport::PeerId;
 
+/// Identity on a swarm health observation. A typed signing key handle and
+/// a legacy endpoint remain distinct even if their 32 bytes coincide.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum HealthEndpoint {
+    Legacy(Inline<inlineencodings::ED25519PublicKey>),
+    Keyed(Principal),
+}
+
+impl From<VerifyingKey> for HealthEndpoint {
+    fn from(key: VerifyingKey) -> Self {
+        Self::Legacy(Inline::new(key.to_bytes()))
+    }
+}
+
+impl HealthEndpoint {
+    /// Preserve the endpoint kind while showing only the first six bytes.
+    pub fn short_label(self) -> String {
+        match self {
+            Self::Legacy(key) => hex::encode(&key.raw[..6]),
+            Self::Keyed(handle) => format!("keyed:{}", hex::encode(&handle.raw[..6])),
+        }
+    }
+}
+
+impl std::fmt::Display for HealthEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(key) => f.write_str(&hex::encode(key.raw)),
+            Self::Keyed(handle) => write!(f, "keyed:{}", hex::encode(handle.raw)),
+        }
+    }
+}
+
+impl std::str::FromStr for HealthEndpoint {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        let text = text.trim();
+        let keyed = text.strip_prefix("keyed:");
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(keyed.unwrap_or(text), &mut bytes).map_err(|_| {
+            anyhow::anyhow!("expected 64 hex digits, prefixed with keyed: for a signing key handle")
+        })?;
+        Ok(if keyed.is_some() {
+            Self::Keyed(Inline::new(bytes))
+        } else {
+            Self::Legacy(Inline::new(bytes))
+        })
+    }
+}
+
+#[test]
+fn health_endpoint_kind_survives_text_round_trip() {
+    let raw = "ab".repeat(32);
+    let handle = format!("keyed:{raw}");
+    let a: HealthEndpoint = raw.parse().unwrap();
+    let b: HealthEndpoint = handle.parse().unwrap();
+    assert_ne!(a, b);
+    assert_eq!(a.short_label(), &raw[..12]);
+    assert_eq!(b.short_label(), &handle[..18]);
+    assert_eq!(a.to_string(), raw);
+    assert_eq!(b.to_string(), handle);
+    for bad in ["keyed:", "keyed:aa", "unknown:", "abcd"] {
+        assert!(bad.parse::<HealthEndpoint>().is_err());
+    }
+}
+
 pub const COLLECTION_NAME: &str = "swarm-health";
 pub const DEFAULT_SCOPE_ID: Id = id_hex!("CF3A399CA5EB9BAAD5EF283002F5A4D3");
 pub const KIND_REPORT: Id = id_hex!("D470B317FA1790BDB89C3D47921A4EEC");

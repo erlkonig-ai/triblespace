@@ -247,9 +247,9 @@ mod tests {
             .total_nanoseconds();
         let reports = t::observe(&facts, &snapshot, now, Duration::from_secs(180));
         assert_eq!(reports.len(), 5);
-        assert!(reports
-            .iter()
-            .all(|report| report.node == node.to_bytes() && report.worker == "test-sync"));
+        assert!(reports.iter().all(|report| report.node
+            == triblespace_net::health_record::HealthEndpoint::from(node)
+            && report.worker == "test-sync"));
         assert!(collection
             .writer_is_admitted(&snapshot, signer.verifying_key())
             .unwrap());

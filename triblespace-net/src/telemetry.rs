@@ -31,7 +31,7 @@ use triblespace_core::prelude::*;
 use triblespace_core::repo::BlobStoreGet;
 
 use crate::dashboard::{CountMetric, Freshness};
-use crate::health_record;
+use crate::health_record::{self, HealthEndpoint};
 
 mod process;
 pub mod sync;
@@ -196,7 +196,7 @@ pub struct MetricValue {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerReport {
     pub subject: Id,
-    pub node: [u8; 32],
+    pub node: HealthEndpoint,
     pub worker: String,
     pub role: String,
     pub report: Id,
@@ -375,7 +375,9 @@ pub fn observe<B: BlobStoreGet>(
                 attrs::role: ?role,
             }])
         )
-        .filter_map(|(node, worker, role)| Some((node.to_bytes(), text(worker)?, text(role)?)))
+        .filter_map(|(node, worker, role)| {
+            Some((HealthEndpoint::from(node), text(worker)?, text(role)?))
+        })
         .collect();
         subjects.extend(
             find!(
@@ -386,7 +388,7 @@ pub fn observe<B: BlobStoreGet>(
                     attrs::role: ?role,
                 }])
             )
-            .filter_map(|(node, worker, role)| Some((node.raw, text(worker)?, text(role)?))),
+            .filter_map(|(node, worker, role)| Some((HealthEndpoint::Keyed(node), text(worker)?, text(role)?))),
         );
         subjects.sort_unstable();
         subjects.dedup();

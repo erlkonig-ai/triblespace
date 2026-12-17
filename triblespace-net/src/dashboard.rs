@@ -27,7 +27,7 @@ use triblespace_core::query::{ContainsConstraint, TriblePattern};
 use triblespace_core::repo::{StoreRead, WantRequest};
 use triblespace_core::trible::TribleSet;
 
-use crate::health_record::{self, Component, State};
+use crate::health_record::{self, Component, HealthEndpoint, State};
 
 /// Default bound for exact-handle samples shown by terminal and GUI views.
 pub const DEFAULT_SAMPLE_LIMIT: usize = 20;
@@ -184,7 +184,7 @@ pub struct ObserverReport {
     pub node: Id,
     pub report: Id,
     pub sessions: Vec<Id>,
-    pub endpoints: Vec<[u8; 32]>,
+    pub endpoints: Vec<HealthEndpoint>,
     pub created_ns: i128,
     pub age_seconds: Option<u64>,
     pub freshness: Freshness,
@@ -434,11 +434,18 @@ fn project_health<F: TriblePattern>(
             .collect();
             sessions.sort_unstable();
             sessions.dedup();
-            let mut endpoints: Vec<[u8; 32]> = find!(
+            let mut endpoints: Vec<_> = find!(
                 endpoint: VerifyingKey,
                 pattern!(facts, [{ node @ health_record::attrs::endpoint: ?endpoint }])
             )
-            .map(|endpoint| endpoint.to_bytes())
+            .map(HealthEndpoint::from)
+            .chain(
+                find!(
+                    handle: triblespace_core::capability::keyed::Principal,
+                    pattern!(facts, [{ node @ health_record::attrs::endpoint_key: ?handle }])
+                )
+                .map(HealthEndpoint::Keyed),
+            )
             .collect();
             endpoints.sort_unstable();
             endpoints.dedup();
@@ -777,6 +784,27 @@ mod tests {
             WantRequest::blob(absent_blob)
         );
         assert!(report.blob_sample_truncated);
+    }
+
+    #[test]
+    fn legacy_and_keyed_observers_with_matching_bytes_remain_distinct() {
+        let key = SigningKey::from_bytes(&[5; 32]).verifying_key();
+        let handle = triblespace_core::capability::keyed::Principal::new(key.to_bytes());
+        let at = hifitime::Epoch::from_unix_seconds(1_700_000_000.0);
+        let mut facts = health_record::Recorder::new(key).record(at, []).unwrap();
+        facts += health_record::Recorder::new_keyed(handle)
+            .record(at, [])
+            .unwrap();
+        let reports = observe_health(
+            facts.facts(),
+            at.to_tai_duration().total_nanoseconds(),
+            Duration::from_secs(10),
+        );
+        let endpoints: BTreeSet<_> = reports.into_iter().flat_map(|r| r.endpoints).collect();
+        assert_eq!(
+            endpoints,
+            BTreeSet::from([HealthEndpoint::from(key), HealthEndpoint::Keyed(handle)])
+        );
     }
 
     #[test]

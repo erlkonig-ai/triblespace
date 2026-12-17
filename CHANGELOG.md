@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Worker reports and dashboard observers now expose typed health endpoints.
+  Legacy public keys and signing key handles remain distinct even when their
+  bytes coincide. Keyed labels carry a `keyed:` prefix.
+
 - Background indexers can discover signed DERIVE targets and resume
   unfinished work with a typed signing key. Discovery alone grants no
   authority and leaves keyed source COMMITs out of legacy enumeration.

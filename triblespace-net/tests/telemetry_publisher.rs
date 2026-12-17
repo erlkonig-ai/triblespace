@@ -94,11 +94,9 @@ fn an_outside_caller_opens_reconciles_and_publishes() {
         roles,
         ["hydration", "process", "publication", "repair", "serve"]
     );
-    assert!(
-        reports
-            .iter()
-            .all(|report| report.node == node.to_bytes() && report.worker == "app-sync")
-    );
+    assert!(reports.iter().all(|report| report.node
+        == triblespace_net::health_record::HealthEndpoint::from(node)
+        && report.worker == "app-sync"));
     let hydration = reports
         .iter()
         .find(|report| report.role == "hydration")

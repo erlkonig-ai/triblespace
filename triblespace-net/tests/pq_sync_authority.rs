@@ -287,11 +287,17 @@ fn keyed_health_recorder_and_telemetry_publisher_round_trip_beside_legacy() {
     let reports = t::observe(&combined, &snap, now, Duration::from_secs(180));
     let keyed_reports: Vec<_> = reports
         .iter()
-        .filter(|r| r.node == pq_principal.raw && r.worker == "pq-sync")
+        .filter(|r| {
+            r.node == triblespace_net::health_record::HealthEndpoint::Keyed(pq_principal)
+                && r.worker == "pq-sync"
+        })
         .collect();
     let legacy_reports: Vec<_> = reports
         .iter()
-        .filter(|r| r.node == legacy_vk.to_bytes() && r.worker == "ed-sync")
+        .filter(|r| {
+            r.node == triblespace_net::health_record::HealthEndpoint::from(legacy_vk)
+                && r.worker == "ed-sync"
+        })
         .collect();
     assert_eq!(
         keyed_reports.len(),
