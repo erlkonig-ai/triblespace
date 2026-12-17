@@ -387,6 +387,16 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             + Send,
         R: KeyedProofRead,
     {
+        // A legacy telemetry writer can sign before the first hop, even
+        // when there is no work. Check both signers before entering tick_with.
+        anyhow::ensure!(
+            self.telemetry.is_none(),
+            "keyed maintenance cannot publish legacy telemetry"
+        );
+        anyhow::ensure!(
+            signer.scheme() == triblespace_core::signing::SCHEME_ML_DSA_44,
+            "keyed maintenance requires an ML-DSA-44 signer"
+        );
         self.tick_with(store, &KeyedSigner(signer), observer).await
     }
 

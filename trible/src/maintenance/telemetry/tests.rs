@@ -596,3 +596,58 @@ async fn real_pass_counts_publications_then_successful_settled_no_publication_pa
     assert_eq!(producer.no_publication_passes, 1);
     assert!(!producer.hops.active && !producer.passes.active);
 }
+
+#[tokio::test]
+async fn keyed_tick_refuses_legacy_telemetry_before_any_publication() {
+    let (_directory, mut fixture) = pile_fixture();
+    let mut driver = Driver::new(
+        [Target::Handle(fixture.source.handle())],
+        true,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap()
+    .with_telemetry(fixture.telemetry());
+    let signer = triblespace_core::signing::Signer::ml_dsa_44_from_seed(&[75; 32]).unwrap();
+    let before = fixture.store.snapshot().unwrap();
+    let result = driver
+        .tick_keyed(&mut fixture.store, &signer, &mut |_| {})
+        .await;
+    assert!(
+        fixture.reports().is_empty(),
+        "keyed tick published legacy telemetry"
+    );
+    assert!(fixture
+        .store
+        .snapshot()
+        .unwrap()
+        .changes_since(&before)
+        .is_empty());
+    assert_eq!(
+        result.err().expect("incompatible telemetry").to_string(),
+        "keyed maintenance cannot publish legacy telemetry"
+    );
+    fixture.store.close().unwrap();
+}
+
+#[tokio::test]
+async fn keyed_tick_rejects_an_ed25519_signer_before_maintenance() {
+    let (_directory, mut fixture) = pile_fixture();
+    let mut driver = Driver::new(
+        [Target::Handle(fixture.source.handle())],
+        true,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap();
+    let signer = triblespace_core::signing::Signer::Ed25519(fixture.signer.clone());
+    let result = driver
+        .tick_keyed(&mut fixture.store, &signer, &mut |_| {})
+        .await;
+    assert_eq!(
+        result
+            .err()
+            .expect("legacy signer reached keyed maintenance")
+            .to_string(),
+        "keyed maintenance requires an ML-DSA-44 signer"
+    );
+    fixture.store.close().unwrap();
+}
