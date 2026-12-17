@@ -125,6 +125,17 @@ pub const KIND_COLLECTION_KEYED_DERIVE: [u8; 32] =
 /// other statement signs under it.
 pub const KIND_COLLECTION_KEYED_ATTACH: [u8; 32] =
     hex_literal::hex!("E0BFC0578F9E92A5C635F9FF9A4F801CD6153F1ADBB54E7AA1BA8E6C7A603A55");
+/// KEYED MERGE kind: an exact-eight join inside one collection whose signer is
+/// named by key handle.
+///
+/// An opaque marker, minted as [`KIND_COLLECTION_KEYED_COMMIT`] was: two
+/// `trible genid` calls on 2026-12-17, `1F659D0BD2F54E8B38165CEEB83BF4A0` and
+/// `36B0829794826017BE273F4F28CECB2A`, concatenated. Local only: never sent on
+/// the wire, and a reader that does not know it skips the record as opaque. It
+/// opens the signed transcript of every [`KeyedMerge`], so no other statement
+/// signs under it.
+pub const KIND_COLLECTION_KEYED_MERGE: [u8; 32] =
+    hex_literal::hex!("1F659D0BD2F54E8B38165CEEB83BF4A036B0829794826017BE273F4F28CECB2A");
 /// RETIRED tombstone: the witness-bound MERGE (pile kind v6, dense tag 6).
 ///
 /// Minted with `trible genid` on 2026-09-14 and retired without ever being
@@ -200,11 +211,17 @@ pub const KEYED_COMMIT_BYTES_LEN: usize = KEYED_FOUNDATION_BYTES_LEN;
 pub const KEYED_DERIVE_BYTES_LEN: usize = KEYED_FOUNDATION_BYTES_LEN;
 /// Complete canonical [`KeyedAttach`] size: six 32-byte fields.
 pub const KEYED_ATTACH_BYTES_LEN: usize = 6 * 32;
+/// Complete canonical [`KeyedMerge`] size: kind, collection, result, eight
+/// inputs, key handle, and signature handle (13 × 32 = 416 bytes).
+pub const KEYED_MERGE_BYTES_LEN: usize = (3 + MERGE_INPUTS + 2) * 32;
 
 #[cfg(test)]
 thread_local! {
     /// Keyed ATTACH signature checks run on this thread, for receipts.
     pub(crate) static KEYED_ATTACH_SIGNATURE_CHECKS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// Keyed MERGE signature checks run on this thread, for receipts.
+    pub(crate) static KEYED_MERGE_SIGNATURE_CHECKS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
     /// Keyed COMMIT signature checks run on this thread, for receipts.
     pub(crate) static KEYED_COMMIT_SIGNATURE_CHECKS: std::cell::Cell<u64> =
@@ -692,46 +709,59 @@ impl fmt::Display for KeyedCommitVerificationError {
 
 impl Error for KeyedCommitVerificationError {}
 
-// All three keyed statements end in the same detached key and signature
-// handles. Verify the literal prefix, including the statement's own kind.
-// Only the typed record knows what the three fields between them mean.
+fn keyed_field(bytes: &[u8], index: usize) -> [u8; 32] {
+    let start = index * 32;
+    bytes[start..start + 32]
+        .try_into()
+        .expect("keyed record is 32-byte field aligned")
+}
+
+// All keyed statements end in the same detached key and signature handles.
+// Verify the literal prefix, including the statement's own kind.
 fn verify_keyed<B: BlobStoreGet>(
-    bytes: &[u8; 6 * 32],
+    bytes: &[u8],
     blobs: &B,
 ) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
+    debug_assert!(bytes.len() >= 3 * 32 && bytes.len() % 32 == 0);
+    let fields = bytes.len() / 32;
     let key = blobs
-        .get(Inline::new(field(bytes, 4)))
+        .get(Inline::new(keyed_field(bytes, fields - 2)))
         .map_err(|_| KeyedCommitVerificationError::KeyUnavailable)?;
     let signature = blobs
-        .get(Inline::new(field(bytes, 5)))
+        .get(Inline::new(keyed_field(bytes, fields - 1)))
         .map_err(|_| KeyedCommitVerificationError::SignatureUnavailable)?;
     verify_keyed_blobs(bytes, &key, &signature)
 }
 
 fn verify_keyed_blobs(
-    bytes: &[u8; 6 * 32],
+    bytes: &[u8],
     key: &Blob<SigningPublicKey>,
     signature: &Blob<SigningSignature>,
 ) -> Result<crate::id::RawId, KeyedCommitVerificationError> {
-    if key.get_handle().raw != field(bytes, 4) {
+    debug_assert!(bytes.len() >= 3 * 32 && bytes.len() % 32 == 0);
+    let fields = bytes.len() / 32;
+    if key.get_handle().raw != keyed_field(bytes, fields - 2) {
         return Err(KeyedCommitVerificationError::KeyHandleMismatch);
     }
-    if signature.get_handle().raw != field(bytes, 5) {
+    if signature.get_handle().raw != keyed_field(bytes, fields - 1) {
         return Err(KeyedCommitVerificationError::SignatureHandleMismatch);
     }
     let key = PublicKey::try_from_blob(key.clone())
         .map_err(KeyedCommitVerificationError::MalformedKey)?;
     #[cfg(test)]
-    match field(bytes, 0) {
+    match keyed_field(bytes, 0) {
         KIND_COLLECTION_KEYED_COMMIT => {
             KEYED_COMMIT_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1))
         }
         KIND_COLLECTION_KEYED_ATTACH => {
             KEYED_ATTACH_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1))
         }
+        KIND_COLLECTION_KEYED_MERGE => {
+            KEYED_MERGE_SIGNATURE_CHECKS.with(|checks| checks.set(checks.get() + 1))
+        }
         _ => {}
     }
-    crate::signing::verify(&key, &bytes[..5 * 32], signature.bytes.as_ref())
+    crate::signing::verify(&key, &bytes[..bytes.len() - 32], signature.bytes.as_ref())
         .map_err(KeyedCommitVerificationError::Signature)?;
     Ok(key.scheme())
 }
@@ -1221,6 +1251,197 @@ impl KeyedAttach {
     /// Handle of the signature blob.
     pub fn signature(&self) -> Inline<Handle<SigningSignature>> {
         self.signature
+    }
+}
+
+/// Failure to construct or sign a [`KeyedMerge`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeyedMergeSignError {
+    /// The merge did not name exactly [`MERGE_INPUTS`] distinct inputs.
+    Arity(MergeArityError),
+    /// Signing the canonical transcript failed.
+    Sign(SigningFailed),
+}
+
+impl fmt::Display for KeyedMergeSignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Arity(error) => error.fmt(f),
+            Self::Sign(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for KeyedMergeSignError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Arity(error) => Some(error),
+            Self::Sign(error) => Some(error),
+        }
+    }
+}
+
+impl From<MergeArityError> for KeyedMergeSignError {
+    fn from(error: MergeArityError) -> Self {
+        Self::Arity(error)
+    }
+}
+
+impl From<SigningFailed> for KeyedMergeSignError {
+    fn from(error: SigningFailed) -> Self {
+        Self::Sign(error)
+    }
+}
+
+/// Local-only exact-eight join inside one collection whose signer is named by
+/// the handle of a [`SigningPublicKey`] blob and whose signature is a
+/// [`SigningSignature`] blob named by handle.
+///
+/// Layout, 416 bytes (13 × 32):
+/// `kind | collection | result | input_0 .. input_7 | key handle | signature handle`.
+/// The first 384 bytes are signed; the fingerprint is BLAKE3 of all 416.
+///
+/// Like [`CollectionMerge`] and [`KeyedAttach`], a `KeyedMerge` is local to
+/// its host's pile and never replicates on the wire. A reader believes it only
+/// when opened as the host whose key handle it names and the signature
+/// verifies against that host's resident key blob.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct KeyedMerge {
+    collection: CollectionHandle,
+    result: CollectionData,
+    inputs: MergeInputs,
+    public_key: Inline<Handle<SigningPublicKey>>,
+    signature: Inline<Handle<SigningSignature>>,
+}
+
+impl KeyedMerge {
+    /// Sign a canonical keyed `MERGE(collection; inputs -> result)`.
+    ///
+    /// Inputs are sorted and deduplicated before signing; exactly
+    /// [`MERGE_INPUTS`] distinct inputs are required. Returns the record with
+    /// the key and signature blobs it names.
+    pub fn sign(
+        signer: &crate::signing::Signer,
+        collection: CollectionHandle,
+        inputs: impl IntoIterator<Item = CollectionData>,
+        result: CollectionData,
+    ) -> Result<(Self, Blob<SigningPublicKey>, Blob<SigningSignature>), KeyedMergeSignError> {
+        let inputs = MergeInputs::new(inputs)?;
+        let key = signer.public_key();
+        let mut record = Self {
+            collection,
+            result,
+            inputs,
+            public_key: key.get_handle(),
+            signature: Inline::new([0; 32]),
+        };
+        let signature = signer.sign(&record.signing_transcript())?;
+        record.signature = signature.get_handle();
+        Ok((record, key, signature))
+    }
+
+    /// Structural decoding. Verification needs the blobs; see [`Self::verify`].
+    pub fn from_bytes_trusted(
+        bytes: &[u8; KEYED_MERGE_BYTES_LEN],
+    ) -> Result<Self, RecordDecodeError> {
+        require_kind(bytes, KIND_COLLECTION_KEYED_MERGE)?;
+        let mut raw_inputs = [Inline::new([0; 32]); MERGE_INPUTS];
+        for (index, slot) in raw_inputs.iter_mut().enumerate() {
+            *slot = Inline::new(field(bytes, 3 + index));
+        }
+        let inputs = MergeInputs::from_canonical(&raw_inputs)?;
+        Ok(Self {
+            collection: Inline::new(field(bytes, 1)),
+            result: Inline::new(field(bytes, 2)),
+            inputs,
+            public_key: Inline::new(field(bytes, 3 + MERGE_INPUTS)),
+            signature: Inline::new(field(bytes, 4 + MERGE_INPUTS)),
+        })
+    }
+
+    /// Encode this record into its exact canonical 416-byte layout.
+    pub fn to_bytes(&self) -> [u8; KEYED_MERGE_BYTES_LEN] {
+        let mut out = [0u8; KEYED_MERGE_BYTES_LEN];
+        out[0..32].copy_from_slice(&KIND_COLLECTION_KEYED_MERGE);
+        out[32..64].copy_from_slice(&self.collection.raw);
+        out[64..96].copy_from_slice(&self.result.raw);
+        for (index, input) in self.inputs.as_slice().iter().enumerate() {
+            let start = (3 + index) * 32;
+            out[start..start + 32].copy_from_slice(&input.raw);
+        }
+        let key_start = (3 + MERGE_INPUTS) * 32;
+        out[key_start..key_start + 32].copy_from_slice(&self.public_key.raw);
+        out[key_start + 32..key_start + 64].copy_from_slice(&self.signature.raw);
+        out
+    }
+
+    /// Exact bytes the signature attests: the first 384 bytes,
+    /// `kind | collection | result | input_0 .. input_7 | key handle`.
+    pub fn signing_transcript(&self) -> Vec<u8> {
+        self.to_bytes()[..KEYED_MERGE_BYTES_LEN - 32].to_vec()
+    }
+
+    /// Canonical persisted record identity: BLAKE3 of all 416 bytes.
+    pub fn fingerprint(&self) -> CollectionRecordFingerprint {
+        collection_record_fingerprint(&self.to_bytes())
+    }
+
+    /// Verify by resolving the key and signature blobs by their handles.
+    pub fn verify<B: BlobStoreGet>(&self, blobs: &B) -> Result<(), KeyedCommitVerificationError> {
+        verify_keyed(&self.to_bytes(), blobs).map(drop)
+    }
+
+    /// Verify the key and signature against both signed bytes and handles.
+    pub fn verify_blobs(
+        &self,
+        key: &Blob<SigningPublicKey>,
+        signature: &Blob<SigningSignature>,
+    ) -> Result<(), KeyedCommitVerificationError> {
+        verify_keyed_blobs(&self.to_bytes(), key, signature).map(drop)
+    }
+
+    /// The collection whose members this merge joins.
+    pub fn collection(&self) -> CollectionHandle {
+        self.collection
+    }
+
+    /// The joined result payload handle.
+    pub fn result(&self) -> CollectionData {
+        self.result
+    }
+
+    /// The eight distinct input payload handles, strictly increasing.
+    pub fn inputs(&self) -> &[CollectionData] {
+        self.inputs.as_slice()
+    }
+
+    /// The canonical input set for coverage folding.
+    pub fn merge_inputs(&self) -> MergeInputs {
+        self.inputs
+    }
+
+    /// Handle of the signer's key blob. Trusted only after verification.
+    pub fn public_key(&self) -> Inline<Handle<SigningPublicKey>> {
+        self.public_key
+    }
+
+    /// Handle of the signature blob.
+    pub fn signature(&self) -> Inline<Handle<SigningSignature>> {
+        self.signature
+    }
+
+    /// Blob handles named directly by this record (descriptor, result, all
+    /// eight inputs, key, and signature).
+    pub fn blob_references(&self) -> [Inline<Handle<UnknownBlob>>; MERGE_INPUTS + 4] {
+        let mut refs = [Inline::new([0; 32]); MERGE_INPUTS + 4];
+        refs[0] = Inline::new(self.collection.raw);
+        refs[1] = Inline::new(self.result.raw);
+        for (index, input) in self.inputs.as_slice().iter().enumerate() {
+            refs[2 + index] = Inline::new(input.raw);
+        }
+        refs[2 + MERGE_INPUTS] = Inline::new(self.public_key.raw);
+        refs[3 + MERGE_INPUTS] = Inline::new(self.signature.raw);
+        refs
     }
 }
 
@@ -3712,6 +3933,46 @@ mod tests {
         assert_eq!(fresh.signing_transcript(), record.signing_transcript());
         assert_ne!(fresh_signature.bytes.as_ref(), signature.bytes.as_ref());
         assert_ne!(fresh.fingerprint(), record.fingerprint());
+    }
+
+    #[test]
+    fn keyed_merge_round_trips_verifies_and_enforces_canonical_inputs() {
+        let signer = crate::signing::Signer::ml_dsa_44_from_seed(&[42; 32]).unwrap();
+        let inputs: [CollectionData; MERGE_INPUTS] =
+            std::array::from_fn(|i| hash((10 + i) as u8));
+        // Provide inputs reversed to confirm canonical sorting before signing.
+        let reversed: Vec<CollectionData> = inputs.iter().rev().copied().collect();
+        let (record, key, sig) =
+            KeyedMerge::sign(&signer, collection(3), reversed, hash(99)).unwrap();
+        assert_eq!(record.inputs(), &inputs);
+        let bytes = record.to_bytes();
+        assert_eq!(bytes.len(), KEYED_MERGE_BYTES_LEN);
+        assert_eq!(&bytes[..32], &KIND_COLLECTION_KEYED_MERGE);
+        assert_eq!(KeyedMerge::from_bytes_trusted(&bytes).unwrap(), record);
+        assert_eq!(record.verify(&keyed_store(&[&key], &[&sig])), Ok(()));
+        assert_eq!(record.verify_blobs(&key, &sig), Ok(()));
+
+        // Non-canonical (unsorted) inputs must be rejected on decode.
+        let mut unsorted = bytes;
+        unsorted[3 * 32..4 * 32].copy_from_slice(&inputs[1].raw);
+        unsorted[4 * 32..5 * 32].copy_from_slice(&inputs[0].raw);
+        assert_eq!(
+            KeyedMerge::from_bytes_trusted(&unsorted),
+            Err(RecordDecodeError::NonCanonicalMergeInputs)
+        );
+
+        // Wrong kind marker must be rejected on decode.
+        let mut wrong_kind = bytes;
+        wrong_kind[..32].copy_from_slice(&KIND_COLLECTION_KEYED_ATTACH);
+        assert!(KeyedMerge::from_bytes_trusted(&wrong_kind).is_err());
+
+        // Wrong arity (7 distinct inputs) must be rejected on sign.
+        assert!(matches!(
+            KeyedMerge::sign(&signer, collection(3), inputs[..7].iter().copied(), hash(99)),
+            Err(KeyedMergeSignError::Arity(MergeArityError {
+                distinct_inputs: 7
+            }))
+        ));
     }
 }
 

@@ -725,6 +725,53 @@ where
     })
 }
 
+/// [`carry_root`] for a store opened as a typed key: signs local [`KeyedMerge`]
+/// records with `signer` and overlays them on `frontier` so successive rounds
+/// fold to the same 8-way LSM fixed point. Refuses an unbelieved signer before
+/// reading or writing anything.
+pub(super) fn carry_root_keyed<S, E>(
+    store: &mut S,
+    target: Collection<E>,
+    signer: &Signer,
+    frontier: &mut OperationFrontier<S::Snapshot>,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store + crate::repo::KeyedMergeStore,
+    E: CollectionEncoding,
+{
+    let lineage = load_lineage(&open(store, frontier, "open root-carry snapshot")?, target)?;
+    if lineage.foundation.handle() != target.handle() {
+        return Err(CollectionRealizationError::InvalidCover(
+            "a derived collection carries through its mapping; maintain it with that mapping"
+                .into(),
+        ));
+    }
+    let descriptor = lineage.descriptor(target.handle()).clone();
+    carry_by(
+        store,
+        target,
+        frontier,
+        |snapshot, index, collection| {
+            let _ = (snapshot, collection);
+            check_keyed_host(signer, index)
+        },
+        |store, frontier, group, result| {
+            let record = store
+                .merge_keyed(signer, target.handle(), group, result)
+                .map_err(|error| {
+                    CollectionRealizationError::storage("publish root carry keyed MERGE", error)
+                })?;
+            frontier.include_keyed_merge(
+                record.collection(),
+                record.merge_inputs(),
+                record.result(),
+            );
+            Ok(())
+        },
+        |members, reader| E::join_many(&descriptor, members, reader),
+    )
+}
+
 /// Carry every held node of one collection's own lattice to its LSM fixed
 /// point, joining with `join`.
 ///
@@ -750,11 +797,60 @@ fn carry<S, E, J>(
     target: Collection<E>,
     signing_key: &SigningKey,
     frontier: &mut OperationFrontier<S::Snapshot>,
+    join: J,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store,
+    E: CollectionEncoding,
+    J: FnMut(
+        &[Blob<E>],
+        &OperationSnapshot<S::Snapshot, S::Snapshot>,
+    ) -> Result<Blob<E>, CollectionOperationError>,
+{
+    carry_by(
+        store,
+        target,
+        frontier,
+        |snapshot, index, collection| require_host(snapshot, index, collection, signing_key),
+        |store, frontier, group, result| {
+            publish(
+                store,
+                frontier,
+                CollectionRecord::Merge(sign_merge(
+                    signing_key,
+                    target.handle(),
+                    group,
+                    result,
+                )?),
+                "publish root carry MERGE",
+            )
+        },
+        join,
+    )
+}
+
+fn carry_by<S, E, H, P, J>(
+    store: &mut S,
+    target: Collection<E>,
+    frontier: &mut OperationFrontier<S::Snapshot>,
+    mut check_host: H,
+    mut publish_merge: P,
     mut join: J,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store,
     E: CollectionEncoding,
+    H: FnMut(
+        &OperationSnapshot<S::Snapshot, S::Snapshot>,
+        &CoverageIndex,
+        CollectionHandle,
+    ) -> Result<(), CollectionRealizationError>,
+    P: FnMut(
+        &mut S,
+        &mut OperationFrontier<S::Snapshot>,
+        [CollectionData; MERGE_FAN_IN],
+        CollectionData,
+    ) -> Result<(), CollectionRealizationError>,
     J: FnMut(
         &[Blob<E>],
         &OperationSnapshot<S::Snapshot, S::Snapshot>,
@@ -796,7 +892,7 @@ where
         if round.is_empty() {
             return Ok(());
         }
-        require_host(&snapshot, &index, target.handle(), signing_key)?;
+        check_host(&snapshot, &index, target.handle())?;
         drop(snapshot);
         for group in round {
             attempted.insert(group);
@@ -816,17 +912,7 @@ where
                     store.put::<E, _>(output).map_err(|error| {
                         CollectionRealizationError::storage("store a carried root node", error)
                     })?;
-                    publish(
-                        store,
-                        frontier,
-                        CollectionRecord::Merge(sign_merge(
-                            signing_key,
-                            target.handle(),
-                            group,
-                            result,
-                        )?),
-                        "publish root carry MERGE",
-                    )?;
+                    publish_merge(store, frontier, group, result)?;
                     published.push((group, result));
                 }
                 Err(CollectionOperationError::Fatal(reason)) => {

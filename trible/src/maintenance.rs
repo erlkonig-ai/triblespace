@@ -36,8 +36,10 @@ use triblespace_core::repo::pile::{Pile, PileSnapshot};
 #[cfg(test)]
 use triblespace_core::repo::BlobStoreMeta;
 use triblespace_core::repo::{
-    BlobStoreGet, ObservedStore, SnapshotSource, Store, StoreDependencies, StoreRead, StoreSnapshot,
+    BlobStoreGet, KeyedAttachStore, KeyedCommitStore, KeyedMergeStore, KeyedProofRead,
+    ObservedStore, SnapshotSource, Store, StoreDependencies, StoreRead, StoreSnapshot,
 };
+use triblespace_core::signing::Signer;
 use triblespace_core::trible::Fragment;
 use triblespace_core::trible::TribleSet;
 
@@ -361,6 +363,43 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
         signer: &SigningKey,
         observer: &mut (impl FnMut(Event) + Send),
     ) -> Result<Option<Pass>> {
+        self.tick_with(store, &LegacySigner(signer), observer).await
+    }
+
+    /// One incremental maintenance pass under a typed ML-DSA-44 host signer.
+    ///
+    /// Carries roots with local `KeyedMerge` records, maintains attached
+    /// indexes with local `KeyedAttach` records over the merged frontier, and
+    /// backfills registered keyed `DERIVE` targets — signing nothing with
+    /// Ed25519.
+    pub async fn tick_keyed<S>(
+        &mut self,
+        store: &mut S,
+        signer: &Signer,
+        observer: &mut (impl FnMut(Event) + Send),
+    ) -> Result<Option<Pass>>
+    where
+        S: Store<Snapshot = R>
+            + KeyedCommitStore
+            + KeyedMergeStore
+            + KeyedAttachStore
+            + AsyncBlobStoreAcquire
+            + Send,
+        R: KeyedProofRead,
+    {
+        self.tick_with(store, &KeyedSigner(signer), observer).await
+    }
+
+    async fn tick_with<S, Op>(
+        &mut self,
+        store: &mut S,
+        op: &Op,
+        observer: &mut (impl FnMut(Event) + Send),
+    ) -> Result<Option<Pass>>
+    where
+        S: Store<Snapshot = R> + AsyncBlobStoreAcquire + Send,
+        Op: MaintainOp<S, M>,
+    {
         if let Some(telemetry) = self.telemetry.as_mut() {
             telemetry.emit_due(store);
         }
@@ -388,7 +427,7 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
         let pass = maintenance_pass_events(
             store,
             &self.references,
-            signer,
+            op,
             self.dependencies,
             self.backend,
             self.attachment_limit,
@@ -416,6 +455,171 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             pass,
         });
         Ok(Some(pass))
+    }
+}
+
+trait MaintainOp<S: Store + AsyncBlobStoreAcquire + Send, M: Mappings>: Sync {
+    fn author_bytes(&self) -> [u8; 32];
+
+    fn census(
+        &self,
+        snapshot: &ObservedStore<S::Snapshot>,
+        handle: CollectionHandle,
+    ) -> Result<Option<Census>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn maintain_counted<'a, 'b>(
+        &'a self,
+        observed: &'a mut ObservedStore<&'b mut S>,
+        counts: &'a mut Publications,
+        snapshot: &'a ObservedStore<S::Snapshot>,
+        handle: CollectionHandle,
+        representation: Id,
+        algorithm: Option<Id>,
+        attached: bool,
+        succinct_backend: SuccinctBackend,
+        attachment_limit: Budget,
+        registered: &'a M,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(ObservedStore<S::Snapshot>, Progress)>>
+                + Send
+                + 'a,
+        >,
+    >
+    where
+        'b: 'a;
+}
+
+struct LegacySigner<'a>(&'a SigningKey);
+
+impl<S: Store + AsyncBlobStoreAcquire + Send, M: Mappings> MaintainOp<S, M> for LegacySigner<'_> {
+    fn author_bytes(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    fn census(
+        &self,
+        snapshot: &ObservedStore<S::Snapshot>,
+        handle: CollectionHandle,
+    ) -> Result<Option<Census>> {
+        cover_census(snapshot, handle).map(|counts| Some(Census::from(counts)))
+    }
+
+    fn maintain_counted<'a, 'b>(
+        &'a self,
+        observed: &'a mut ObservedStore<&'b mut S>,
+        counts: &'a mut Publications,
+        snapshot: &'a ObservedStore<S::Snapshot>,
+        handle: CollectionHandle,
+        representation: Id,
+        algorithm: Option<Id>,
+        attached: bool,
+        succinct_backend: SuccinctBackend,
+        attachment_limit: Budget,
+        registered: &'a M,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(ObservedStore<S::Snapshot>, Progress)>>
+                + Send
+                + 'a,
+        >,
+    >
+    where
+        'b: 'a,
+    {
+        let signer = self.0;
+        Box::pin(async move {
+            let mut counted = maintenance_telemetry::CountedStore {
+                inner: observed,
+                counts,
+            };
+            maintain_by_representation(
+                &mut counted,
+                snapshot,
+                handle,
+                representation,
+                algorithm,
+                attached,
+                signer,
+                succinct_backend,
+                attachment_limit,
+                registered,
+            )
+            .await
+        })
+    }
+}
+
+struct KeyedSigner<'a>(&'a Signer);
+
+impl<S, M> MaintainOp<S, M> for KeyedSigner<'_>
+where
+    S: Store
+        + KeyedCommitStore
+        + KeyedMergeStore
+        + KeyedAttachStore
+        + AsyncBlobStoreAcquire
+        + Send,
+    S::Snapshot: KeyedProofRead,
+    M: Mappings,
+{
+    fn author_bytes(&self) -> [u8; 32] {
+        self.0.public_key().get_handle().raw
+    }
+
+    fn census(
+        &self,
+        _snapshot: &ObservedStore<S::Snapshot>,
+        _handle: CollectionHandle,
+    ) -> Result<Option<Census>> {
+        // Keyed passes report exact write-boundary publication counts through
+        // CountedStore rather than scanning/decoding every keyed frame twice.
+        Ok(None)
+    }
+
+    fn maintain_counted<'a, 'b>(
+        &'a self,
+        observed: &'a mut ObservedStore<&'b mut S>,
+        counts: &'a mut Publications,
+        snapshot: &'a ObservedStore<S::Snapshot>,
+        handle: CollectionHandle,
+        representation: Id,
+        algorithm: Option<Id>,
+        attached: bool,
+        succinct_backend: SuccinctBackend,
+        attachment_limit: Budget,
+        registered: &'a M,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(ObservedStore<S::Snapshot>, Progress)>>
+                + Send
+                + 'a,
+        >,
+    >
+    where
+        'b: 'a,
+    {
+        let signer = self.0;
+        Box::pin(async move {
+            let mut counted = maintenance_telemetry::CountedStore {
+                inner: observed,
+                counts,
+            };
+            maintain_by_representation_keyed(
+                &mut counted,
+                snapshot,
+                handle,
+                representation,
+                algorithm,
+                attached,
+                signer,
+                succinct_backend,
+                attachment_limit,
+                registered,
+            )
+            .await
+        })
     }
 }
 
@@ -588,6 +792,135 @@ async fn maintain_by_representation<S: Store + AsyncBlobStoreAcquire + Send, M: 
         Err(anyhow!(
             "representation {representation:X} is not implemented by this binary; \
              nothing here can maintain it"
+        ))
+    }
+}
+
+/// Keyed counterpart to [`maintain_by_representation`]: signs local
+/// `KeyedMerge` / `KeyedAttach` and admitted `KeyedDerive` records under the
+/// typed ML-DSA-44 host signer, never Ed25519.
+#[allow(clippy::too_many_arguments)]
+async fn maintain_by_representation_keyed<S, M>(
+    pile: &mut S,
+    snapshot: &S::Snapshot,
+    handle: CollectionHandle,
+    representation: Id,
+    algorithm: Option<Id>,
+    attached: bool,
+    signer: &Signer,
+    succinct_backend: SuccinctBackend,
+    attachment_limit: Budget,
+    registered: &M,
+) -> Result<(S::Snapshot, Progress)>
+where
+    S: Store
+        + KeyedCommitStore
+        + KeyedMergeStore
+        + KeyedAttachStore
+        + AsyncBlobStoreAcquire
+        + Send,
+    S::Snapshot: KeyedProofRead,
+    M: Mappings,
+{
+    use triblespace_core::collection::latest::LatestBlob;
+    use triblespace_core::collection::lww_register::LwwRegisterBlob;
+    use triblespace_core::collection::CollectionAttachment;
+    use triblespace_search::portable_bm25::PortableBM25Blob;
+
+    async fn attach<S, T>(
+        pile: &mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        signer: &Signer,
+        limit: Budget,
+    ) -> Result<(S::Snapshot, Progress)>
+    where
+        S: Store + KeyedMergeStore + KeyedAttachStore + AsyncBlobStoreAcquire + Send,
+        S::Snapshot: KeyedProofRead,
+        T: CollectionAttachment + MetaDescribe,
+        Handle<T>: triblespace_core::inline::InlineEncoding,
+    {
+        let collection: Collection<T> = Collection::open(snapshot, handle)
+            .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
+        pile.maintain_attached_keyed_limited_with::<CanonicalAttachment<T>>(
+            collection, signer, limit,
+        )
+        .await
+        .map_err(|error| anyhow!("maintain keyed attached collection: {error}"))
+    }
+
+    if let Some(algorithm) = algorithm.filter(|algorithm| registered.runs(*algorithm)) {
+        return registered
+            .maintain_keyed_limited(pile, snapshot, handle, algorithm, signer, attachment_limit)
+            .await
+            .map_err(|error| anyhow!("maintain keyed registered collection: {error}"));
+    }
+    if attached {
+        return if representation == <SuccinctArchiveBlob as MetaDescribe>::id() {
+            #[cfg(feature = "succinct-cuda")]
+            if matches!(succinct_backend, SuccinctBackend::Cuda) {
+                let collection = Collection::<SuccinctArchiveBlob>::open(snapshot, handle)
+                    .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
+                return pile
+                    .maintain_attached_keyed_limited_with::<triblespace_gpu::CudaSuccinctMapping>(
+                        collection,
+                        signer,
+                        attachment_limit,
+                    )
+                    .await
+                    .map_err(|error| anyhow!("maintain keyed CUDA Succinct attachments: {error}"));
+            }
+            #[cfg(not(feature = "succinct-cuda"))]
+            succinct_backend.check_available()?;
+            attach::<S, SuccinctArchiveBlob>(pile, snapshot, handle, signer, attachment_limit).await
+        } else if representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id() {
+            attach::<S, Rank9AcceleratedSuccinctArchiveBlob>(
+                pile,
+                snapshot,
+                handle,
+                signer,
+                attachment_limit,
+            )
+            .await
+        } else if representation == <EntityIdSetBlob as MetaDescribe>::id() {
+            attach::<S, EntityIdSetBlob>(pile, snapshot, handle, signer, attachment_limit).await
+        } else if representation == <LatestBlob as MetaDescribe>::id() {
+            attach::<S, LatestBlob>(pile, snapshot, handle, signer, attachment_limit).await
+        } else if representation == <LwwRegisterBlob as MetaDescribe>::id() {
+            attach::<S, LwwRegisterBlob>(pile, snapshot, handle, signer, attachment_limit).await
+        } else if representation == <triblespace_paths::PathSummaryBlob as MetaDescribe>::id() {
+            attach::<S, triblespace_paths::PathSummaryBlob>(
+                pile,
+                snapshot,
+                handle,
+                signer,
+                attachment_limit,
+            )
+            .await
+        } else if representation == <PortableBM25Blob as MetaDescribe>::id() {
+            attach::<S, PortableBM25Blob>(pile, snapshot, handle, signer, attachment_limit).await
+        } else {
+            Err(anyhow!(
+                "attached representation {representation:X} has no keyed maintenance in this binary"
+            ))
+        };
+    }
+
+    if representation == <SimpleArchive as MetaDescribe>::id() {
+        if algorithm.is_some() {
+            return Err(anyhow!(
+                "derived SimpleArchive mappings have no keyed maintenance in this binary"
+            ));
+        }
+        let collection = Collection::<SimpleArchive>::open(snapshot, handle)
+            .map_err(|error| anyhow!("open collection descriptor: {error}"))?;
+        pile.maintain_keyed(collection, signer)
+            .await
+            .map(|snapshot| (snapshot, Progress::Complete))
+            .map_err(|error| anyhow!("maintain keyed root collection: {error}"))
+    } else {
+        Err(anyhow!(
+            "representation {representation:X} has no keyed maintenance in this binary"
         ))
     }
 }
@@ -835,7 +1168,7 @@ async fn maintenance_pass_observed<S: Store + AsyncBlobStoreAcquire + Send>(
             .cloned()
             .map(Reference::Cli)
             .collect::<Vec<_>>(),
-        signer,
+        &LegacySigner(signer),
         dependencies,
         succinct_backend,
         Budget::SourceBytes(8 * 1024 * 1024),
@@ -847,14 +1180,19 @@ async fn maintenance_pass_observed<S: Store + AsyncBlobStoreAcquire + Send>(
     .await
 }
 
-async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
+#[allow(clippy::too_many_arguments)]
+async fn maintenance_pass_events<
+    S: Store + AsyncBlobStoreAcquire + Send,
+    M: Mappings,
+    Op: MaintainOp<S, M>,
+>(
     pile: &mut S,
     references: &[Reference],
-    signer: &SigningKey,
+    op: &Op,
     dependencies: bool,
     succinct_backend: SuccinctBackend,
     attachment_limit: Budget,
-    registered: &impl Mappings,
+    registered: &M,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
     observer: &mut (dyn FnMut(Event) + Send),
@@ -865,7 +1203,7 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
     let result = maintenance_pass_inner(
         pile,
         references,
-        signer,
+        op,
         dependencies,
         succinct_backend,
         attachment_limit,
@@ -885,14 +1223,19 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
     result
 }
 
-async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
+#[allow(clippy::too_many_arguments)]
+async fn maintenance_pass_inner<
+    S: Store + AsyncBlobStoreAcquire + Send,
+    M: Mappings,
+    Op: MaintainOp<S, M>,
+>(
     pile: &mut S,
     references: &[Reference],
-    signer: &SigningKey,
+    op: &Op,
     dependencies: bool,
     succinct_backend: SuccinctBackend,
     attachment_limit: Budget,
-    registered: &impl Mappings,
+    registered: &M,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
     observer: &mut (dyn FnMut(Event) + Send),
@@ -927,12 +1270,12 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
     // nodes may still choose the same first target or perform overlapping work.
     // Only the outer chain order changes; the dependency walk and canonical
     // per-collection merge/derive plans below remain untouched.
-    let author = signer.verifying_key();
+    let author = op.author_bytes();
     let mut targets: Vec<_> = selected.iter().copied().collect();
     targets.sort_by_cached_key(|target| {
         let mut hash = blake3::Hasher::new();
         hash.update(b"trible/maintenance-target-order");
-        hash.update(author.as_bytes());
+        hash.update(&author);
         hash.update(&target.raw);
         (*hash.finalize().as_bytes(), target.raw)
     });
@@ -979,15 +1322,21 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
             // A registered hop is its registration's to decide: what it
             // deferred (a failed bind, a model waiting for a pass) is no
             // change of input, so its pending work is asked, not inferred.
+            // Attached registrations also re-run when their parent's records
+            // changed (e.g., a root MERGE compacted a fully-seeded frontier
+            // whose residual is already 0).
             let changed = state.needs_work(handle, &before);
-            let registered_pending = before
-                .get::<TribleSet, SimpleArchive>(handle)
-                .ok()
-                .and_then(|facts| descriptor::mapping_algorithm(&facts).ok().flatten())
+            let descriptor_facts = before.get::<TribleSet, SimpleArchive>(handle).ok();
+            let is_attached = descriptor_facts.as_ref().is_some_and(|facts| {
+                descriptor::parents(facts).is_ok_and(|parents| !parents.is_empty())
+            });
+            let registered_pending = descriptor_facts
+                .as_ref()
+                .and_then(|facts| descriptor::mapping_algorithm(facts).ok().flatten())
                 .filter(|algorithm| registered.runs(*algorithm))
                 .map(|algorithm| registered.pending(&before, handle, algorithm));
             let needed = match registered_pending {
-                Some(Ok(pending)) => pending > 0,
+                Some(Ok(pending)) => pending > 0 || (is_attached && changed),
                 Some(Err(_)) => true,
                 None => changed,
             };
@@ -1024,33 +1373,31 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                 let representation = descriptor::representation(&facts)?;
                 let algorithm = descriptor::mapping_algorithm(&facts)?;
                 let attached = !descriptor::parents(&facts)?.is_empty();
-                let before = state
-                    .census
-                    .then(|| cover_census(&snapshot, handle))
-                    .transpose()?;
-                let started = Instant::now();
-                let mut counted = maintenance_telemetry::CountedStore {
-                    inner: &mut observed,
-                    counts: &mut *publications,
+                let before = if state.census {
+                    op.census(&snapshot, handle)?
+                } else {
+                    None
                 };
-                let (after, progress) = maintain_by_representation(
-                    &mut counted,
-                    &snapshot,
-                    handle,
-                    representation,
-                    algorithm,
-                    attached,
-                    signer,
-                    succinct_backend,
-                    attachment_limit,
-                    registered,
-                )
-                .await?;
+                let started = Instant::now();
+                let (after, progress) = op
+                    .maintain_counted(
+                        &mut observed,
+                        publications,
+                        &snapshot,
+                        handle,
+                        representation,
+                        algorithm,
+                        attached,
+                        succinct_backend,
+                        attachment_limit,
+                        registered,
+                    )
+                    .await?;
                 let census = match before {
-                    Some(before) => Some((
-                        Census::from(before),
-                        Census::from(cover_census(&after, handle)?),
-                    )),
+                    Some(before) => match op.census(&after, handle)? {
+                        Some(after) => Some((before, after)),
+                        None => None,
+                    },
                     None => None,
                 };
                 Ok::<_, anyhow::Error>(CompletedHop {

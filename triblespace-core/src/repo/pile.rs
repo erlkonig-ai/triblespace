@@ -3538,6 +3538,7 @@ impl super::StoreSnapshot for PileFileSnapshot {
             || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
             || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Derive)
             || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach)
+            || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Merge)
         {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
         }
@@ -3567,7 +3568,8 @@ impl super::StoreSnapshot for PileFileSnapshot {
                     .shares_root(&previous.collection_records)
                     || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Commit)
                     || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Derive)
-                    || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach));
+                    || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Attach)
+                    || self.keyed_kind_changed(previous, successor::KeyedFrameKind::Merge));
             // Enumeration subsumes record lookups, but a coverage read also
             // depends on late key and signature blobs and capability proofs.
             for selector in dependencies.records.iter() {

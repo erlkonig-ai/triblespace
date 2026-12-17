@@ -32,7 +32,11 @@ use crate::id::Id;
 use crate::inline::encodings::hash::Handle;
 use crate::inline::InlineEncoding;
 use crate::repo::async_store::AsyncBlobStoreAcquire;
-use crate::repo::{BlobStoreGet, SnapshotSource, Store, StoreRead};
+use crate::repo::{
+    BlobStoreGet, KeyedAttachStore, KeyedCommitStore, KeyedMergeStore, KeyedProofRead,
+    SnapshotSource, Store, StoreRead,
+};
+use crate::signing::Signer;
 use crate::trible::TribleSet;
 
 use super::{
@@ -45,6 +49,19 @@ pub type Maintenance<'a, S> = Pin<
     Box<
         dyn Future<Output = Result<<S as SnapshotSource>::Snapshot, CollectionRealizationError>>
             + Send
+            + 'a,
+    >,
+>;
+
+/// The future one registered mapping maintains a collection with under a budget.
+pub type LimitedMaintenance<'a, S> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    (<S as SnapshotSource>::Snapshot, Progress),
+                    CollectionRealizationError,
+                >,
+            > + Send
             + 'a,
     >,
 >;
@@ -108,6 +125,35 @@ pub trait Mappings: Send + Sync {
         async move { work.await.map(|snapshot| (snapshot, Progress::Complete)) }
     }
 
+    /// Maintain collection `handle` with a typed keyed signer under a budget.
+    /// Attached registrations carry the parent root with local keyed MERGEs and
+    /// attach with keyed ATTACHes; derived registrations backfill keyed DERIVE
+    /// leaves under WRITE admission.
+    fn maintain_keyed_limited<'a, S>(
+        &'a self,
+        _pile: &'a mut S,
+        _snapshot: &S::Snapshot,
+        _handle: CollectionHandle,
+        algorithm: Id,
+        _signer: &'a Signer,
+        _limit: Budget,
+    ) -> LimitedMaintenance<'a, S>
+    where
+        S: Store
+            + KeyedCommitStore
+            + KeyedMergeStore
+            + KeyedAttachStore
+            + AsyncBlobStoreAcquire
+            + Send,
+        S::Snapshot: KeyedProofRead,
+    {
+        Box::pin(async move {
+            Err(CollectionRealizationError::resolution(format!(
+                "mapping algorithm {algorithm:X} has no keyed maintenance here"
+            )))
+        })
+    }
+
     /// When work these deferred (a bind that failed, a model that waits for
     /// the next pass) is due again, if any: a maintainer passes then even if
     /// the store has not changed.
@@ -154,6 +200,27 @@ impl Mappings for () {
     ) -> Maintenance<'a, S>
     where
         S: Store + AsyncBlobStoreAcquire + Send,
+    {
+        Box::pin(async move { Err(unregistered(algorithm)) })
+    }
+
+    fn maintain_keyed_limited<'a, S>(
+        &'a self,
+        _pile: &'a mut S,
+        _snapshot: &S::Snapshot,
+        _handle: CollectionHandle,
+        algorithm: Id,
+        _signer: &'a Signer,
+        _limit: Budget,
+    ) -> LimitedMaintenance<'a, S>
+    where
+        S: Store
+            + KeyedCommitStore
+            + KeyedMergeStore
+            + KeyedAttachStore
+            + AsyncBlobStoreAcquire
+            + Send,
+        S::Snapshot: KeyedProofRead,
     {
         Box::pin(async move { Err(unregistered(algorithm)) })
     }
@@ -225,6 +292,33 @@ impl<A: Mappings, B: Mappings> Mappings for (A, B) {
                     .maintain_limited(pile, &snapshot, handle, algorithm, signer, limit)
                     .await
             }
+        }
+    }
+
+    fn maintain_keyed_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        algorithm: Id,
+        signer: &'a Signer,
+        limit: Budget,
+    ) -> LimitedMaintenance<'a, S>
+    where
+        S: Store
+            + KeyedCommitStore
+            + KeyedMergeStore
+            + KeyedAttachStore
+            + AsyncBlobStoreAcquire
+            + Send,
+        S::Snapshot: KeyedProofRead,
+    {
+        if self.0.runs(algorithm) {
+            self.0
+                .maintain_keyed_limited(pile, snapshot, handle, algorithm, signer, limit)
+        } else {
+            self.1
+                .maintain_keyed_limited(pile, snapshot, handle, algorithm, signer, limit)
         }
     }
 
@@ -333,6 +427,32 @@ where
                 .await
         })
     }
+
+    fn maintain_keyed_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        _algorithm: Id,
+        signer: &'a Signer,
+        limit: Budget,
+    ) -> LimitedMaintenance<'a, S>
+    where
+        S: Store
+            + KeyedCommitStore
+            + KeyedMergeStore
+            + KeyedAttachStore
+            + AsyncBlobStoreAcquire
+            + Send,
+        S::Snapshot: KeyedProofRead,
+    {
+        let attached = Collection::<M::Target>::open(snapshot, handle)
+            .map_err(|error| resolution("open attached collection descriptor", error));
+        Box::pin(async move {
+            pile.maintain_attached_keyed_limited_with::<M>(attached?, signer, limit)
+                .await
+        })
+    }
 }
 
 /// The derived collection `handle` and its source, typed.
@@ -400,6 +520,31 @@ where
     {
         let opened = open_derived::<M, S::Snapshot>(snapshot, handle);
         Box::pin(async move { pile.maintain_with::<M>(opened?.1, signer).await })
+    }
+
+    fn maintain_keyed_limited<'a, S>(
+        &'a self,
+        pile: &'a mut S,
+        snapshot: &S::Snapshot,
+        handle: CollectionHandle,
+        _algorithm: Id,
+        signer: &'a Signer,
+        limit: Budget,
+    ) -> LimitedMaintenance<'a, S>
+    where
+        S: Store
+            + KeyedCommitStore
+            + KeyedMergeStore
+            + KeyedAttachStore
+            + AsyncBlobStoreAcquire
+            + Send,
+        S::Snapshot: KeyedProofRead,
+    {
+        let opened = open_derived::<M, S::Snapshot>(snapshot, handle);
+        Box::pin(async move {
+            pile.backfill_derived_keyed_with::<M>(opened?.1, signer, limit)
+                .await
+        })
     }
 }
 

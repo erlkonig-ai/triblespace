@@ -434,6 +434,25 @@ pub(crate) fn open_refreshed_with(path: &Path, host: Option<VerifyingKey>) -> Re
     Ok(pile)
 }
 
+/// [`open_refreshed`] as a typed keyed host: the fold believes the keyed MERGEs
+/// and ATTACHes `host` signed, and no legacy records or other key's local records.
+pub(crate) fn open_refreshed_as_keyed(
+    path: &Path,
+    host: triblespace_core::inline::Inline<
+        triblespace_core::inline::encodings::hash::Handle<
+            triblespace_core::signing::SigningPublicKey,
+        >,
+    >,
+) -> Result<Pile> {
+    let mut pile = Pile::open_as_keyed(path, host)
+        .map_err(|e| anyhow!("open pile {}: {e:?}", path.display()))?;
+    if let Err(err) = pile.refresh() {
+        let _ = pile.close();
+        return Err(pile_read_error(path, err));
+    }
+    Ok(pile)
+}
+
 pub fn run(cmd: PileCommand) -> Result<()> {
     match cmd {
         PileCommand::Blob { cmd } => blob::run(cmd),
