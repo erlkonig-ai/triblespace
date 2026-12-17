@@ -378,6 +378,7 @@ impl Parser {
 
 fn scalar_compare_op_from_name(name: &str) -> Option<Id> {
     match name {
+        "CLOCK_ELAPSED" => Some(r::CLOCK_ELAPSED),
         "F64_LT" => Some(r::F64_LT),
         "F64_LE" => Some(r::F64_LE),
         "NS_DURATION_LT" => Some(r::NS_DURATION_LT),
@@ -389,7 +390,9 @@ fn scalar_compare_op_from_name(name: &str) -> Option<Id> {
 }
 
 fn scalar_compare_op_name(id: Id) -> Option<&'static str> {
-    if id == r::F64_LT {
+    if id == r::CLOCK_ELAPSED {
+        Some("CLOCK_ELAPSED")
+    } else if id == r::F64_LT {
         Some("F64_LT")
     } else if id == r::F64_LE {
         Some("F64_LE")

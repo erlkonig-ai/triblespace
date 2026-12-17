@@ -256,6 +256,18 @@ pub fn analyze(
         // so its dependencies carry `Construct` edges in the FKMP position graph just
         // like BLAKE3 `core` terms.
         let mut compute_deps: BTreeMap<Id, BTreeSet<Position>> = BTreeMap::new();
+        // A generated tick is derived from its interval, including through later computations.
+        for &(window, tick) in &rule.clock {
+            if !rule.bound.contains(&tick) {
+                compute_deps.entry(tick).or_default().extend(
+                    term_input_positions
+                        .get(&window)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+            }
+        }
         for compute in compute_order {
             let mut deps = BTreeSet::new();
             for operand in [compute.left, compute.right] {

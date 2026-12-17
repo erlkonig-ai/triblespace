@@ -265,6 +265,26 @@ conclusions it already holds publish nothing, and content-derived cores name
 the same entities. The driver owns no notifications and performs no effects.
 
 
+### Observing elapsed time
+
+`constraint @clause CLOCK_ELAPSED(?window, ?tick);` is a virtual relation.
+Bind the closed `NsTAIInterval` window in a match or literal. A bound tick is
+a point of that same encoding. It matches exactly when it is inside the window
+and its instant has passed, including equality. A point deadline can occupy
+both positions. An unbound tick ranges lazily over the elapsed part of the
+window, one point per nanosecond. The interval must be explicitly bound. An
+inverted interval or non-point tick has no matches.
+
+A host supplies one signed nanosecond sample relative to the TAI epoch
+(1900-01-01) with `driver.poll_at(store, tai_ns)`. It reads `next_deadline()`
+after the poll to shorten its existing wait, and polls again on data changes too.
+The evaluator reads no system clock and stores no tick stream. The time bound
+limits the answer; the firing budget still limits each advance. On a backward
+clock adjustment the driver drops pending clock cursors and rebuilds them at
+the new sample. Already published conclusions remain observations. Reopening
+recomputes pending deadlines from the durable inputs. A consumer must still
+check current data and time before acting on a historical conclusion.
+
 ## Author native rules as text
 
 `reactive::text::parse(Bytes)` returns a `Fragment` containing exactly the

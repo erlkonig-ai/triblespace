@@ -74,6 +74,14 @@ impl TryToInline<NsTAIInterval> for (Epoch, Epoch) {
     fn try_to_inline(self) -> Result<Inline<NsTAIInterval>, InvertedIntervalError> {
         let lower = self.0.to_tai_duration().total_nanoseconds();
         let upper = self.1.to_tai_duration().total_nanoseconds();
+        (lower, upper).try_to_inline()
+    }
+}
+
+impl TryToInline<NsTAIInterval> for (i128, i128) {
+    type Error = InvertedIntervalError;
+    fn try_to_inline(self) -> Result<Inline<NsTAIInterval>, InvertedIntervalError> {
+        let (lower, upper) = self;
         if lower > upper {
             return Err(InvertedIntervalError { lower, upper });
         }

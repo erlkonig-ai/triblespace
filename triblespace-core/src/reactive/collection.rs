@@ -202,6 +202,14 @@ impl CollectionEnvironment {
         }
     }
 
+    pub(super) fn observe_time(&mut self, now: i128) -> bool {
+        self.environment.observe_time(now)
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<i128> {
+        self.environment.next_deadline()
+    }
+
     pub fn facts(&self) -> &TribleSet {
         self.environment.facts()
     }

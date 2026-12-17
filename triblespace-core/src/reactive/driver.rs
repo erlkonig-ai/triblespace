@@ -122,8 +122,9 @@ pub struct CollectionDriver<T, P = SigningKey> {
     environment: CollectionEnvironment,
     signer: P,
     bounds: Bounds,
-    /// The last step's snapshot and read-set, kept only once it settled.
-    settled: Option<(T, StoreDependencies)>,
+    /// Observation dependencies at rest; a blocked/unresolved read waits for
+    /// data to change. Only a quiescent evaluation schedules a clock wake.
+    settled: Option<(T, StoreDependencies, Option<i128>)>,
 }
 
 impl<T: StoreSnapshot, P> CollectionDriver<T, P> {
@@ -148,7 +149,35 @@ impl<T: StoreSnapshot, P> CollectionDriver<T, P> {
     /// The raw read-set of the last settled step, including missing blobs.
     /// `None` until a step settles, and after a bounded step.
     pub fn read_set(&self) -> Option<&StoreDependencies> {
-        self.settled.as_ref().map(|(_, read)| read)
+        self.settled.as_ref().map(|(_, read, _)| read)
+    }
+
+    /// Earliest pending virtual clock match, in nanoseconds since the TAI epoch.
+    pub fn next_deadline(&self) -> Option<i128> {
+        self.settled.as_ref().and_then(|(_, _, deadline)| *deadline)
+    }
+
+    /// Freeze a time sample across a sequence of bounded polls.
+    pub fn observe_time(&mut self, tai_ns: i128) {
+        if self.environment.observe_time(tai_ns) {
+            self.settled = None;
+        }
+    }
+
+    /// Poll using one explicit TAI nanosecond sample for this evaluation.
+    pub fn poll_at<S>(&mut self, store: &mut S, tai_ns: i128) -> Result<Step<P::Commit>, DriverError>
+    where
+        S: SnapshotSource<Snapshot = T> + BlobStorePut + CollectionStore + StorageFlush,
+        P: Publisher<S>,
+        T: StoreRead,
+        AdvanceError<
+            <ObservedStore<T> as BlobStoreGet>::GetError<
+                <View<str> as TryFromBlob<blobencodings::UTF8String>>::Error,
+            >,
+        >: StdError + Send + Sync + 'static,
+    {
+        self.observe_time(tai_ns);
+        self.poll(store)
     }
 
     /// Settle any earlier batch, then step if the last read-set may have changed.
@@ -172,7 +201,7 @@ impl<T: StoreSnapshot, P> CollectionDriver<T, P> {
         let snapshot = store
             .snapshot()
             .map_err(|e| DriverError::Snapshot(Box::new(e)))?;
-        if let Some((previous, read)) = &self.settled {
+        if let Some((previous, read, _)) = &self.settled {
             if step.commits.is_empty() && snapshot.changes_for(previous, read).is_empty() {
                 return Ok(step);
             }
@@ -186,7 +215,12 @@ impl<T: StoreSnapshot, P> CollectionDriver<T, P> {
             Ok(other) => Outcome::Unresolved(other),
         };
         if !matches!(step.outcome, Outcome::Bounded(_)) {
-            self.settled = Some((snapshot, observed.dependencies()));
+            let deadline = if matches!(step.outcome, Outcome::Quiescent) {
+                self.environment.next_deadline()
+            } else {
+                None
+            };
+            self.settled = Some((snapshot, observed.dependencies(), deadline));
         }
         Ok(step)
     }
