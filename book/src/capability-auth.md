@@ -96,6 +96,25 @@ invocation alone cannot authorize an extension. The low-level `delegate`
 method checks the preceding signatures and issuer but leaves permissions
 to the caller.
 
+### Keyed resource admission
+
+For a non-collection resource, identify the entity that binds the requested
+object in its descriptor. Pass its ID and the descriptor handle to
+`collection::successor::decide_resource_action_if`. The ID must be the sole
+entity carrying `resource_policy`. This prevents a second entity in the same
+descriptor from supplying a policy for the requested object.
+
+The predicate sees the verified definition of each candidate binding and
+each grant along a supporting path. For example, a caller can check every
+delivery time limit against one fixed instant. A rejected ancestor rules out
+that path. A later edge cannot invalidate an earlier successful invocation.
+Other paths from the same root can still qualify, but that root contributes
+at most once per binding. Only a satisfied ML-DSA-44 quorum grants the action.
+Missing evidence can leave a decision unresolved.
+
+Use `ml_dsa_44_grant_roots` and `KeyedCapabilityProof::delegates` to discover
+candidates. Neither lookup verifies their authority.
+
 ### Successor collection WRITE admission
 
 `collection::successor::quorum_binding` creates a capability binding with

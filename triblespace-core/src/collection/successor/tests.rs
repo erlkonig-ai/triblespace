@@ -672,3 +672,156 @@ fn a_keyed_private_descriptor_binds_read_and_write_to_its_own_key_only() {
         QuorumOutcome::Unmet
     );
 }
+
+#[test]
+fn resource_limits_follow_the_verified_prefix_and_keep_alternative_paths() {
+    let (a, b, subject, middle) = (pq(1), pq(2), pq(3), pq(4));
+    let mut store = MemoryRepo::default();
+    let policy = write_definition();
+    let binding = quorum_binding(policy.clone(), [a.public_key(), b.public_key()], 2).unwrap();
+    let descriptor = entity! { resource_policy*: binding };
+    let carrier = sole_policy_carrier(descriptor.facts()).unwrap();
+    let c = store
+        .put::<SimpleArchive, _>(descriptor.facts().clone())
+        .unwrap();
+    let write = store
+        .put::<SimpleArchive, _>(policy.facts().clone())
+        .unwrap();
+    let forward = entity! {capability_delegate_action: ACTION_WRITE};
+    let limited =
+        entity! {capability_action: ACTION_WRITE, capability_delegate_action: ACTION_WRITE};
+    let pass = store
+        .put::<SimpleArchive, _>(forward.facts().clone())
+        .unwrap();
+    let restricted = store
+        .put::<SimpleArchive, _>(limited.facts().clone())
+        .unwrap();
+    let leaf = entity! {capability_action: ACTION_WRITE, metadata::name: "last"};
+    let last = store.put::<SimpleArchive, _>(leaf.facts().clone()).unwrap();
+    let s = subject.public_key().get_handle();
+    let m = store
+        .put::<SigningPublicKey, _>(middle.public_key())
+        .unwrap();
+    let first = proof(&mut store, c, &a, &subject, pass);
+    let (second, sig) = first
+        .delegate_checked(
+            &store.snapshot().unwrap(),
+            &subject,
+            restricted,
+            m,
+            SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    let (path, sig) = second
+        .delegate_checked(
+            &store.snapshot().unwrap(),
+            &middle,
+            last,
+            s,
+            SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    assert_eq!(path.delegates().collect::<Vec<_>>(), [s, m, s]);
+    let other = proof(&mut store, c, &b, &subject, write);
+    let direct = proof(&mut store, c, &a, &subject, write);
+    let middle_share = proof(&mut store, c, &b, &middle, restricted);
+    let reader = store.snapshot().unwrap();
+    let decide = |proofs: &[KeyedCapabilityProof], reject: &TribleSet| {
+        decide_resource_action_if(&reader, c, carrier, s, ACTION_WRITE, proofs, |facts| {
+            facts != reject
+        })
+    };
+    // The middle key can already invoke before the final edge. Ignore that
+    // suffix even when it would fail the application restriction.
+    assert_eq!(
+        decide_resource_action_if(
+            &reader,
+            c,
+            carrier,
+            m,
+            ACTION_WRITE,
+            &[path.clone(), middle_share],
+            |facts| facts != leaf.facts()
+        ),
+        Decision::Met
+    );
+    let forest = [path.clone(), other.clone()];
+    assert_eq!(decide(&forest, &TribleSet::new()), Decision::Met);
+    assert_eq!(decide(&forest, forward.facts()), Decision::Unmet);
+    assert_eq!(decide(&forest, limited.facts()), Decision::Unmet);
+    assert_eq!(decide(&forest, leaf.facts()), Decision::Unmet);
+    assert_eq!(
+        decide(&[path.clone(), direct.clone()], limited.facts()),
+        Decision::Unmet
+    );
+    assert_eq!(
+        decide(&[path, direct, other], limited.facts()),
+        Decision::Met
+    );
+}
+
+#[test]
+fn a_resource_self_share_needs_the_right_carrier_definition_and_key() {
+    let root = pq(7);
+    let subject = root.public_key().get_handle();
+    let mut store = MemoryRepo::default();
+    let definition = read_definition();
+    let binding = quorum_binding(definition.clone(), [root.public_key()], 1).unwrap();
+    let first = entity! {resource_policy*: binding.clone()};
+    let second = entity! {metadata::name: "other", resource_policy*: binding.clone()};
+    let carrier = sole_policy_carrier(first.facts()).unwrap();
+    let wrong = sole_policy_carrier(second.facts()).unwrap();
+    assert_ne!(carrier, wrong);
+    let c = store
+        .put::<SimpleArchive, _>(first.facts().clone())
+        .unwrap();
+    let both = store
+        .put::<SimpleArchive, _>((first + second).facts().clone())
+        .unwrap();
+    let check = |store: &mut MemoryRepo, handle, entity, current: bool| {
+        decide_resource_action_if(
+            &store.snapshot().unwrap(),
+            handle,
+            entity,
+            subject,
+            ACTION_READ,
+            &[],
+            |_| current,
+        )
+    };
+    assert_eq!(
+        check(&mut store, c, carrier, true),
+        Decision::Undefined(vec![AdmissionDependency::Key(subject)])
+    );
+    store.put::<SigningPublicKey, _>(root.public_key()).unwrap();
+    assert_eq!(
+        check(&mut store, c, carrier, true),
+        Decision::Undefined(vec![AdmissionDependency::Definition(
+            super::super::read_capability()
+        )])
+    );
+    store
+        .put::<SimpleArchive, _>(definition.facts().clone())
+        .unwrap();
+    assert_eq!(check(&mut store, c, carrier, true), Decision::Met);
+    assert_eq!(check(&mut store, c, carrier, false), Decision::Unmet);
+    assert_eq!(check(&mut store, c, wrong, true), Decision::Unmet);
+    assert_eq!(check(&mut store, both, carrier, true), Decision::Unmet);
+    let collection = register(&mut store, "collection", binding);
+    let facts = store
+        .snapshot()
+        .unwrap()
+        .get::<TribleSet, SimpleArchive>(collection)
+        .unwrap();
+    assert_eq!(
+        check(
+            &mut store,
+            collection,
+            descriptor::sole_descriptor_entity(&facts).unwrap(),
+            true
+        ),
+        Decision::Unmet
+    );
+}

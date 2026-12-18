@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Non-collection resources can use ML-DSA-44 quorum admission with a
+  caller-supplied restriction on the binding and each verified grant.
+
 - Added `KeyedCapabilityProof::delegate_checked` to verify the entire grant
   chain, proposed child permissions and recipient key before signing.
 

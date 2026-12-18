@@ -334,7 +334,7 @@ impl KeyedCapabilityProof {
         subject: Principal,
         request: CapabilityRequest,
     ) -> Result<(), KeyedProofError> {
-        self.verify_prefix(blobs, root, subject, request, None)
+        self.verify_prefix(blobs, root, subject, request, None, &|_| true)
     }
 
     /// The shortest prefix of this proof whose last step delegates to
@@ -349,10 +349,12 @@ impl KeyedCapabilityProof {
         Some(Self(self.0.slice(..HEADER + (steps + 1) * EDGE)))
     }
 
-    pub(crate) fn names_delegate(&self, subject: Principal) -> bool {
+    /// Structural candidates in path order, including repeated delegates.
+    /// No signature, permission or application restriction is checked here.
+    pub fn delegates(&self) -> impl Iterator<Item = Principal> + '_ {
         self.0[HEADER..]
             .chunks_exact(EDGE)
-            .any(|edge| field(edge, 1) == subject.raw)
+            .map(|edge| Inline::new(field(edge, 1)))
     }
 
     pub(crate) fn verify_prefix<R: BlobStoreGet>(
@@ -362,6 +364,7 @@ impl KeyedCapabilityProof {
         subject: Principal,
         request: CapabilityRequest,
         required_scheme: Option<Id>,
+        accepts: &dyn Fn(&TribleSet) -> bool,
     ) -> Result<(), KeyedProofError> {
         if self.root() != root {
             return Err(KeyedProofError::WrongRoot);
@@ -375,6 +378,12 @@ impl KeyedCapabilityProof {
             ));
         }
         if self.visit_grants(blobs, required_scheme, |_, delegate, child| {
+            // A rejected ancestor rules out all longer prefixes of this path.
+            if !accepts(child) {
+                return Err(KeyedProofError::Capability(
+                    CapabilityProofError::RequestMismatch { requested: request },
+                ));
+            }
             Ok(delegate == subject && invokes(child, request.action()))
         })? {
             Ok(())

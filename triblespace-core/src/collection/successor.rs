@@ -236,22 +236,14 @@ pub fn decide_authenticated_peer<R: BlobStoreGet>(
     action: Id,
     proofs: &[KeyedCapabilityProof],
 ) -> QuorumOutcome<AdmissionDependency> {
-    match crate::capability::keyed::key(blobs, subject) {
-        Ok(key) if key.scheme() == SCHEME_ML_DSA_44.raw() && key.validate().is_ok() => {
-            decide_action(
-                blobs,
-                collection,
-                subject,
-                action,
-                proofs,
-                AdmissionKind::AuthenticatedPeer,
-            )
-        }
-        Err(KeyedProofError::UnavailableKey(k)) => {
-            Decision::Undefined(vec![AdmissionDependency::Key(k)])
-        }
-        _ => Decision::Unmet,
-    }
+    decide_subject(
+        blobs,
+        collection,
+        subject,
+        action,
+        proofs,
+        AdmissionKind::AuthenticatedPeer,
+    )
 }
 
 /// Decide whether a known keyed signer may author keyed COMMITs on
@@ -270,16 +262,55 @@ pub fn decide_keyed_writer<R: BlobStoreGet>(
     signer: Principal,
     proofs: &[KeyedCapabilityProof],
 ) -> QuorumOutcome<AdmissionDependency> {
-    match crate::capability::keyed::key(blobs, signer) {
+    decide_subject(
+        blobs,
+        collection,
+        signer,
+        ACTION_WRITE,
+        proofs,
+        AdmissionKind::KeyedFoundation,
+    )
+}
+
+/// Decide a quorum action on a non-collection descriptor. The caller identifies
+/// the entity binding its resource (e.g. a vault) and supplies a pure restriction
+/// on each verified definition. That entity must be the sole policy carrier.
+/// Both the binding and every grant through the invoking subject must pass.
+/// A failed path leaves other paths from the same root available. OPEN policies
+/// never supply a share. Only `Met` authorizes the requested action.
+pub fn decide_resource_action_if<R: BlobStoreGet>(
+    blobs: &R,
+    descriptor: CollectionHandle,
+    carrier: Id,
+    subject: Principal,
+    action: Id,
+    proofs: &[KeyedCapabilityProof],
+    accepts: impl Fn(&TribleSet) -> bool,
+) -> QuorumOutcome<AdmissionDependency> {
+    decide_subject(
+        blobs,
+        descriptor,
+        subject,
+        action,
+        proofs,
+        AdmissionKind::Resource {
+            carrier,
+            accepts: &accepts,
+        },
+    )
+}
+
+fn decide_subject<R: BlobStoreGet>(
+    blobs: &R,
+    descriptor: CollectionHandle,
+    subject: Principal,
+    action: Id,
+    proofs: &[KeyedCapabilityProof],
+    kind: AdmissionKind<'_>,
+) -> Decision {
+    match crate::capability::keyed::key(blobs, subject) {
         Ok(key) if key.scheme() == SCHEME_ML_DSA_44.raw() && key.validate().is_ok() => {
-            decide_action(
-                blobs,
-                collection,
-                signer,
-                ACTION_WRITE,
-                proofs,
-                AdmissionKind::KeyedFoundation,
-            )
+            decide_action(blobs, descriptor, subject, action, proofs, kind)
         }
         Err(KeyedProofError::UnavailableKey(k)) => {
             Decision::Undefined(vec![AdmissionDependency::Key(k)])
@@ -289,18 +320,25 @@ pub fn decide_keyed_writer<R: BlobStoreGet>(
 }
 
 #[derive(Clone, Copy)]
-enum AdmissionKind {
+enum AdmissionKind<'a> {
     AuthenticatedPeer,
     KeyedFoundation,
+    Resource {
+        carrier: Id,
+        accepts: &'a dyn Fn(&TribleSet) -> bool,
+    },
 }
 
 fn binding_invokes<R: BlobStoreGet>(
     blobs: &R,
     definition: CapabilityHandle,
     action: Id,
+    accepts: &dyn Fn(&TribleSet) -> bool,
 ) -> Decision {
     match checked_definition(blobs, definition, 0) {
-        Ok(def) if exists!(pattern!(&def, [{ capability_action: action }])) => Decision::Met,
+        Ok(def) if accepts(&def) && exists!(pattern!(&def, [{ capability_action: action }])) => {
+            Decision::Met
+        }
         Ok(_) => Decision::Unmet,
         Err(error) => proof_decision(Err(error)),
     }
@@ -425,25 +463,29 @@ pub fn ml_dsa_44_bindings(descriptor: &TribleSet) -> Vec<KeyedBinding> {
 /// [`ml_dsa_44_quorum_roots`]: a listed root conveys no authority.
 pub fn ml_dsa_44_grant_roots(descriptor: &TribleSet) -> BTreeSet<Principal> {
     // Returned to the caller as a transient value; nothing is retained.
-    if exists!(
-        pattern!(descriptor, [{ _?entity @ metadata::tag: super::KIND_COLLECTION_DESCRIPTOR }])
-    ) {
+    if is_collection(descriptor) {
         return ml_dsa_44_quorum_roots(descriptor);
     }
-    let mut carriers = find!(
-        resource: Id,
-        pattern!(descriptor, [{ ?resource @ resource_policy: _?binding }])
-    );
-    let Some(resource) = carriers.next() else {
+    let Some(resource) = sole_policy_carrier(descriptor) else {
         return BTreeSet::new();
     };
-    if carriers.any(|other| other != resource) {
-        return BTreeSet::new();
-    }
     quorum_alternatives(descriptor, resource)
         .filter_map(|(_, _, roots)| roots)
         .flatten()
         .collect()
+}
+
+fn is_collection(descriptor: &TribleSet) -> bool {
+    exists!(pattern!(descriptor, [{ _?entity @ metadata::tag: super::KIND_COLLECTION_DESCRIPTOR }]))
+}
+
+fn sole_policy_carrier(descriptor: &TribleSet) -> Option<Id> {
+    let mut carriers = find!(
+        resource: Id,
+        pattern!(descriptor, [{ ?resource @ resource_policy: _?binding }])
+    );
+    let resource = carriers.next()?;
+    carriers.all(|other| other == resource).then_some(resource)
 }
 
 /// One proof's share for `subject` from the proof's own root, as admission
@@ -454,8 +496,9 @@ fn proof_share<R: BlobStoreGet>(
     proof: &KeyedCapabilityProof,
     subject: Principal,
     request: CapabilityRequest,
+    accepts: &dyn Fn(&TribleSet) -> bool,
 ) -> Option<Decision> {
-    if proof.resource() != request.resource() || !proof.names_delegate(subject) {
+    if proof.resource() != request.resource() || !proof.delegates().any(|key| key == subject) {
         return None;
     }
     Some(proof_decision(proof.verify_prefix(
@@ -464,6 +507,7 @@ fn proof_share<R: BlobStoreGet>(
         subject,
         request,
         Some(SCHEME_ML_DSA_44),
+        accepts,
     )))
 }
 
@@ -515,14 +559,14 @@ pub fn keyed_root_standing<R: BlobStoreGet>(
         { resource @ resource_policy: _?binding },
         { _?binding @ metadata::tag:KIND_ADMISSION_POLICY_OPEN, capability_handle:?definition },
     ]))
-    .any(|definition| binding_invokes(blobs, definition, action) == Decision::Met);
+    .any(|definition| binding_invokes(blobs, definition, action, &|_| true) == Decision::Met);
     let mut bindings = Vec::new();
     let mut missing = Vec::new();
     for (definition, threshold, roots) in quorum_alternatives(&facts, resource) {
         let Some(roots) = roots.filter(|roots| roots.contains(&root)) else {
             continue;
         };
-        match binding_invokes(blobs, definition, action) {
+        match binding_invokes(blobs, definition, action, &|_| true) {
             Decision::Met => bindings.push((threshold, roots.len())),
             Decision::Undefined(more) => missing.extend(more),
             _ => {}
@@ -568,7 +612,7 @@ pub fn direct_root_grant<'p, R: BlobStoreGet>(
             && proof.resource() == request.resource()
             && proof.direct_edge() == Some((capability, subject))
     }) {
-        match proof_share(blobs, proof, subject, request) {
+        match proof_share(blobs, proof, subject, request, &|_| true) {
             Some(Decision::Met) => return (Decision::Met, Some(proof)),
             Some(undefined @ Decision::Undefined(_)) if pending.is_none() => {
                 pending = Some((undefined, proof))
@@ -588,7 +632,7 @@ fn decide_action<R: BlobStoreGet>(
     subject: Principal,
     action: Id,
     proofs: &[KeyedCapabilityProof],
-    kind: AdmissionKind,
+    kind: AdmissionKind<'_>,
 ) -> Decision {
     let Ok(blob): Result<Blob<SimpleArchive>, _> = blobs.get(collection) else {
         return Decision::Undefined(vec![AdmissionDependency::Descriptor(collection)]);
@@ -599,21 +643,32 @@ fn decide_action<R: BlobStoreGet>(
     let Ok(facts) = TribleSet::try_from_blob(blob) else {
         return Decision::Unmet;
     };
-    let Some(resource) = descriptor::sole_descriptor_entity(&facts) else {
-        return Decision::Unmet;
+    let (resource, accepts): (Id, &dyn Fn(&TribleSet) -> bool) = match kind {
+        AdmissionKind::Resource { carrier, accepts } => {
+            if is_collection(&facts) || sole_policy_carrier(&facts) != Some(carrier) {
+                return Decision::Unmet;
+            }
+            (carrier, accepts)
+        }
+        _ => {
+            let Some(resource) = descriptor::sole_descriptor_entity(&facts) else {
+                return Decision::Unmet;
+            };
+            (resource, &|_| true)
+        }
     };
     let open = matches!(kind, AdmissionKind::AuthenticatedPeer).then(|| {
         find!(definition:CapabilityHandle, pattern!(&facts, [
             { resource @ resource_policy: _?binding },
             { _?binding @ metadata::tag:KIND_ADMISSION_POLICY_OPEN, capability_handle:?definition },
         ]))
-        .map(|definition| binding_invokes(blobs, definition, action))
+        .map(|definition| binding_invokes(blobs, definition, action, accepts))
     });
     let quorums = quorum_alternatives(&facts, resource).map(|(definition, threshold, roots)| {
         let Some(mut roots) = roots else {
             return Decision::Unmet;
         };
-        match binding_invokes(blobs, definition, action) {
+        match binding_invokes(blobs, definition, action, accepts) {
             Decision::Met => {}
             other => return other,
         }
@@ -628,7 +683,7 @@ fn decide_action<R: BlobStoreGet>(
             if !roots.contains(&root) {
                 continue;
             }
-            let Some(share) = proof_share(blobs, proof, subject, request) else {
+            let Some(share) = proof_share(blobs, proof, subject, request, accepts) else {
                 continue;
             };
             match share {
