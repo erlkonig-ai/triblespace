@@ -83,6 +83,19 @@ and ordinary pile writers continue to use their existing formats. A raw v5
 Ed25519 principal and the v6 handle of its key blob are distinct spellings.
 An older proof has to be retained and verified as signed.
 
+For a new v6 delegation, `delegate_checked` verifies every existing signature
+and checks that each parent permits all actions its child invokes or delegates.
+It checks the proposed child and recipient before signing. Supply the scheme
+required by the policy and make the recipient key and child definition
+available to the reader. The caller still selects the trusted root and applies
+resource-specific restrictions.
+
+An earlier grant to the same recipient can satisfy an invocation even if the
+final issuer cannot grant that action again. For this reason, verifying an
+invocation alone cannot authorize an extension. The low-level `delegate`
+method checks the preceding signatures and issuer but leaves permissions
+to the caller.
+
 ### Successor collection WRITE admission
 
 `collection::successor::quorum_binding` creates a capability binding with

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added `KeyedCapabilityProof::delegate_checked` to verify the entire grant
+  chain, proposed child permissions and recipient key before signing.
+
 - Worker reports and dashboard observers now expose typed health endpoints.
   Legacy public keys and signing key handles remain distinct even when their
   bytes coincide. Keyed labels carry a `keyed:` prefix.

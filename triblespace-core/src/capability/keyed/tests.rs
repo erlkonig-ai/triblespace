@@ -411,3 +411,86 @@ fn a_prefix_ends_at_its_subject_and_keeps_its_signatures() {
     assert!(path.prefix_to(r).is_none());
     assert!(path.prefix_to(Inline::new([0x55; 32])).is_none());
 }
+
+#[test]
+fn an_earlier_invocation_cannot_authorize_a_new_grant_back_to_the_same_subject() {
+    let [root, subject, middle] =
+        [1, 2, 3].map(|seed| signing::Signer::ml_dsa_44_from_seed(&[seed; 32]).unwrap());
+    let mut store = MemoryBlobStore::new();
+    let [r, s, m] = [&root, &subject, &middle]
+        .map(|k| store.put::<SigningPublicKey, _>(k.public_key()).unwrap());
+    let invoke = grant(&mut store, &[ACTION_READ], &[]);
+    let onward = grant(&mut store, &[ACTION_READ], &[ACTION_READ]);
+    let resource = CapabilityResource::new([9; 32]);
+    let request = CapabilityRequest::new(resource, ACTION_READ);
+    let (first, sig) = KeyedCapabilityProof::new(resource, &root, onward, s).unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    for permission in [invoke, onward] {
+        let (path, sig) = first
+            .delegate(&store.snapshot().unwrap(), &subject, permission, m)
+            .unwrap();
+        store.put::<SigningSignature, _>(sig).unwrap();
+        let reader = store.snapshot().unwrap();
+        path.verify(&reader, r, s, request).unwrap();
+        let issued = path.delegate_checked(&reader, &middle, invoke, s, signing::SCHEME_ML_DSA_44);
+        if permission == invoke {
+            assert!(matches!(
+                issued,
+                Err(KeyedProofError::Capability(
+                    CapabilityProofError::UndelegatedAction {
+                        step: 2,
+                        action: ACTION_READ
+                    }
+                ))
+            ));
+        } else {
+            let missing = Inline::new([0xab; 32]);
+            assert!(matches!(
+                path.delegate_checked(&reader, &middle, missing, s, signing::SCHEME_ML_DSA_44),
+                Err(KeyedProofError::Capability(
+                    CapabilityProofError::UnavailableDefinition { step: 2, .. }
+                ))
+            ));
+            let (extended, sig) = issued.unwrap();
+            store.put::<SigningSignature, _>(sig).unwrap();
+            extended
+                .verify_signatures(&store.snapshot().unwrap())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn checked_delegation_checks_ancestors_and_the_new_recipient() {
+    let [root, middle, leaf] = keys();
+    let mut store = MemoryBlobStore::new();
+    let [r, m, l] =
+        [&root, &middle, &leaf].map(|k| store.put::<SigningPublicKey, _>(k.public_key()).unwrap());
+    let read = grant(&mut store, &[ACTION_READ], &[ACTION_READ]);
+    let write = grant(&mut store, &[ACTION_WRITE], &[ACTION_WRITE]);
+    let (parent, sig) =
+        KeyedCapabilityProof::new(CapabilityResource::new([8; 32]), &root, read, l).unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    let reader = store.snapshot().unwrap();
+    assert!(
+        matches!(parent.delegate_checked(&reader, &leaf, read, m, signing::SCHEME_ED25519),
+        Err(KeyedProofError::WrongScheme(k)) if k == m)
+    );
+    let (bad, sig) = parent.delegate(&reader, &leaf, write, r).unwrap();
+    store.put::<SigningSignature, _>(sig).unwrap();
+    assert!(matches!(
+        bad.delegate_checked(
+            &store.snapshot().unwrap(),
+            &root,
+            write,
+            l,
+            signing::SCHEME_ED25519
+        ),
+        Err(KeyedProofError::Capability(
+            CapabilityProofError::UndelegatedAction {
+                step: 1,
+                action: ACTION_WRITE
+            }
+        ))
+    ));
+}

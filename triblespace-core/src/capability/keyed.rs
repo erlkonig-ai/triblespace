@@ -124,6 +124,21 @@ pub(crate) fn checked_definition<R: BlobStoreGet>(
     TribleSet::try_from_blob(blob).map_err(|_| KeyedProofError::InvalidDefinition(handle))
 }
 
+fn checked_delegate<R: BlobStoreGet>(
+    blobs: &R,
+    delegate: Principal,
+    required_scheme: Option<Id>,
+    step: usize,
+) -> Result<PublicKey, KeyedProofError> {
+    let key = key(blobs, delegate)?;
+    if required_scheme.is_some_and(|s| s.raw() != key.scheme()) {
+        return Err(KeyedProofError::WrongScheme(delegate));
+    }
+    key.validate()
+        .map_err(|cause| KeyedProofError::Signature { step, cause })?;
+    Ok(key)
+}
+
 impl KeyedCapabilityProof {
     /// Decode the canonical proof from its zero-padded pile frame body.
     pub(crate) fn from_padded_bytes(bytes: &[u8]) -> Result<Self, KeyedProofError> {
@@ -207,6 +222,8 @@ impl KeyedCapabilityProof {
         Self::append(bytes, root, capability, delegate)
     }
 
+    /// Sign an extension after checking the issuer and preceding signatures.
+    /// Use [`Self::delegate_checked`] to check delegation rights before signing.
     pub fn delegate<R: BlobStoreGet>(
         &self,
         blobs: &R,
@@ -214,14 +231,45 @@ impl KeyedCapabilityProof {
         capability: CapabilityHandle,
         delegate: Principal,
     ) -> Result<(Self, Blob<SigningSignature>), KeyedProofError> {
+        self.check_issuer(signer)?;
+        self.verify_signatures(blobs)?;
+        Self::append(self.0.to_vec(), signer, capability, delegate)
+    }
+
+    /// Sign only after checking the full path and proposed child under one
+    /// signature scheme. Even if the recipient already holds an earlier grant,
+    /// the last issuer must be able to delegate every action in this child.
+    /// The caller still selects a trusted root and enforces resource policy
+    /// and application limits (such as delivery times).
+    pub fn delegate_checked<R: BlobStoreGet>(
+        &self,
+        blobs: &R,
+        signer: &signing::Signer,
+        capability: CapabilityHandle,
+        delegate: Principal,
+        scheme: Id,
+    ) -> Result<(Self, Blob<SigningSignature>), KeyedProofError> {
+        self.check_issuer(signer)?;
+        let next = (self.0.len() - HEADER) / EDGE;
+        self.visit_grants(blobs, Some(scheme), |step, _, parent| {
+            if step + 1 == next {
+                let child = checked_definition(blobs, capability, next)?;
+                check_child(parent, &child, next).map_err(KeyedProofError::Capability)?;
+            }
+            Ok(false)
+        })?;
+        checked_delegate(blobs, delegate, Some(scheme), next)?;
+        Self::append(self.0.to_vec(), signer, capability, delegate)
+    }
+
+    fn check_issuer(&self, signer: &signing::Signer) -> Result<(), KeyedProofError> {
         if self.0.len() == HEADER + MAX_CAPABILITY_PROOF_STEPS * EDGE {
             return Err(KeyedProofError::InvalidLength);
         }
         if signer.public_key().get_handle() != self.subject() {
             return Err(KeyedProofError::WrongIssuer);
         }
-        self.verify_signatures(blobs)?;
-        Self::append(self.0.to_vec(), signer, capability, delegate)
+        Ok(())
     }
 
     fn append(
@@ -264,13 +312,7 @@ impl KeyedCapabilityProof {
             let end = HEADER + step * EDGE + 2 * FIELD;
             signing::verify(&issuer, &self.0[..end], &blob.bytes)
                 .map_err(|cause| KeyedProofError::Signature { step, cause })?;
-            issuer = key(blobs, delegate)?;
-            if required_scheme.is_some_and(|s| s.raw() != issuer.scheme()) {
-                return Err(KeyedProofError::WrongScheme(delegate));
-            }
-            issuer
-                .validate()
-                .map_err(|cause| KeyedProofError::Signature { step, cause })?;
+            issuer = checked_delegate(blobs, delegate, required_scheme, step)?;
             if stop(step, Inline::new(field(edge, 0)), delegate)? {
                 return Ok(true);
             }
@@ -332,9 +374,26 @@ impl KeyedCapabilityProof {
                 },
             ));
         }
+        if self.visit_grants(blobs, required_scheme, |_, delegate, child| {
+            Ok(delegate == subject && invokes(child, request.action()))
+        })? {
+            Ok(())
+        } else {
+            Err(KeyedProofError::Capability(
+                CapabilityProofError::RequestMismatch { requested: request },
+            ))
+        }
+    }
+
+    fn visit_grants<R: BlobStoreGet>(
+        &self,
+        blobs: &R,
+        required_scheme: Option<Id>,
+        mut stop: impl FnMut(usize, Principal, &TribleSet) -> Result<bool, KeyedProofError>,
+    ) -> Result<bool, KeyedProofError> {
         let mut parent = None;
         let mut definitions = BTreeMap::new(); // Only this prefix traversal.
-        if self.visit(blobs, required_scheme, |step, handle, delegate| {
+        self.visit(blobs, required_scheme, |step, handle, delegate| {
             let child = match definitions.entry(handle) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -344,16 +403,10 @@ impl KeyedCapabilityProof {
             if let Some(parent) = &parent {
                 check_child(parent, child, step).map_err(KeyedProofError::Capability)?;
             }
-            let granted = delegate == subject && invokes(child, request.action());
+            let done = stop(step, delegate, child)?;
             parent = Some(child.clone());
-            Ok(granted)
-        })? {
-            Ok(())
-        } else {
-            Err(KeyedProofError::Capability(
-                CapabilityProofError::RequestMismatch { requested: request },
-            ))
-        }
+            Ok(done)
+        })
     }
 
     /// Verify the actual COMMIT and check its author's WRITE share for its
