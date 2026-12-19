@@ -357,6 +357,15 @@ impl KeyedCapabilityProof {
             .map(|edge| Inline::new(field(edge, 1)))
     }
 
+    /// Every non-empty prefix of this proof in path order, zero-copy.
+    /// Every signature covers only the bytes up to its own edge, so each
+    /// prefix is itself a structurally valid proof with the same signatures.
+    /// Purely structural: nothing is verified.
+    pub fn prefixes(&self) -> impl ExactSizeIterator<Item = Self> + '_ {
+        let count = (self.0.len() - HEADER) / EDGE;
+        (0..count).map(|step| Self(self.0.slice(..HEADER + (step + 1) * EDGE)))
+    }
+
     pub(crate) fn verify_prefix<R: BlobStoreGet>(
         &self,
         blobs: &R,

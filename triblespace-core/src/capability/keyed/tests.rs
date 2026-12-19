@@ -494,3 +494,67 @@ fn checked_delegation_checks_ancestors_and_the_new_recipient() {
         ))
     ));
 }
+
+#[test]
+fn prefixes_yields_every_step_including_later_occurrence_of_a_repeated_delegate() {
+    let root = signing::Signer::ml_dsa_44_from_seed(&[41; 32]).unwrap();
+    let s = signing::Signer::ml_dsa_44_from_seed(&[42; 32]).unwrap();
+    let m = signing::Signer::ml_dsa_44_from_seed(&[43; 32]).unwrap();
+    let target = signing::Signer::ml_dsa_44_from_seed(&[44; 32]).unwrap();
+    let mut store = MemoryBlobStore::default();
+    for key in [&root, &s, &m, &target] {
+        store.put::<SigningPublicKey, _>(key.public_key()).unwrap();
+    }
+    let sh = s.public_key().get_handle();
+    let mh = m.public_key().get_handle();
+    let th = target.public_key().get_handle();
+    let invoke_and_delegate = grant(&mut store, &[ACTION_READ], &[ACTION_READ]);
+    let delegate_only = grant(&mut store, &[], &[ACTION_READ]);
+    let invoke_only = grant(&mut store, &[ACTION_READ], &[]);
+    let res = CapabilityResource::new([9; 32]);
+    // Step 0: root -> (delegate_only) s; Step 1: s -> (delegate_only) m; Step 2: m -> (invoke_and_delegate) s.
+    let (p1, sig1) = KeyedCapabilityProof::new(res, &root, delegate_only, sh).unwrap();
+    store.put::<SigningSignature, _>(sig1).unwrap();
+    let (p2, sig2) = p1
+        .delegate_checked(
+            &store.snapshot().unwrap(),
+            &s,
+            delegate_only,
+            mh,
+            signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+    store.put::<SigningSignature, _>(sig2).unwrap();
+    let (p3, sig3) = p2
+        .delegate_checked(
+            &store.snapshot().unwrap(),
+            &m,
+            invoke_and_delegate,
+            sh,
+            signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+    store.put::<SigningSignature, _>(sig3).unwrap();
+
+    let prefixes: Vec<_> = p3.prefixes().collect();
+    assert_eq!(prefixes.len(), 3);
+    assert_eq!(prefixes[0].as_bytes(), p1.as_bytes());
+    assert_eq!(prefixes[1].as_bytes(), p2.as_bytes());
+    assert_eq!(prefixes[2].as_bytes(), p3.as_bytes());
+    let s_prefixes: Vec<_> = p3.prefixes().filter(|p| p.subject() == sh).collect();
+    assert_eq!(s_prefixes.len(), 2);
+    // prefix_to only finds step 0; prefixes() reaches step 2 as well.
+    assert_eq!(p3.prefix_to(sh).unwrap().as_bytes(), p1.as_bytes());
+    let reader = store.snapshot().unwrap();
+    let (p4, sig4) = s_prefixes[1]
+        .delegate_checked(&reader, &s, invoke_only, th, signing::SCHEME_ML_DSA_44)
+        .unwrap();
+    store.put::<SigningSignature, _>(sig4).unwrap();
+    p4.verify(
+        &store.snapshot().unwrap(),
+        root.public_key().get_handle(),
+        th,
+        CapabilityRequest::new(res, ACTION_READ),
+    )
+    .unwrap();
+}

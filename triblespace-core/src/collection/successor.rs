@@ -451,6 +451,23 @@ pub fn ml_dsa_44_bindings(descriptor: &TribleSet) -> Vec<KeyedBinding> {
         .collect()
 }
 
+/// Every ML-DSA-44 quorum binding on a non-collection descriptor whose sole
+/// policy carrier is `carrier`, read with the same interpretation
+/// [`decide_resource_action_if`] uses. Empty if the descriptor is a collection
+/// descriptor, has multiple policy carriers, or names a different carrier.
+pub fn ml_dsa_44_resource_bindings(descriptor: &TribleSet, carrier: Id) -> Vec<KeyedBinding> {
+    if is_collection(descriptor) || sole_policy_carrier(descriptor) != Some(carrier) {
+        return Vec::new();
+    }
+    quorum_alternatives(descriptor, carrier)
+        .map(|(definition, threshold, roots)| KeyedBinding {
+            definition,
+            threshold,
+            roots,
+        })
+        .collect()
+}
+
 /// The root key handles a keyed grant over the resource `descriptor`
 /// describes may start at, for any resource kind.
 ///

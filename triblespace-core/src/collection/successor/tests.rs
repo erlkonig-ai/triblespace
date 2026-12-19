@@ -824,4 +824,19 @@ fn a_resource_self_share_needs_the_right_carrier_definition_and_key() {
         ),
         Decision::Unmet
     );
+    assert!(ml_dsa_44_resource_bindings(
+        &facts,
+        descriptor::sole_descriptor_entity(&facts).unwrap()
+    )
+    .is_empty());
+    let first_facts = store
+        .snapshot()
+        .unwrap()
+        .get::<TribleSet, SimpleArchive>(c)
+        .unwrap();
+    let bindings = ml_dsa_44_resource_bindings(&first_facts, carrier);
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].threshold, 1);
+    assert_eq!(bindings[0].roots, Some(BTreeSet::from([subject])));
+    assert!(ml_dsa_44_resource_bindings(&first_facts, wrong).is_empty());
 }
