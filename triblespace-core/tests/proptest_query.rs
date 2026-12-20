@@ -869,6 +869,12 @@ impl<'a> Constraint<'a> for WidthObserver {
             cands.retain(|v| self.values.binary_search(v).is_ok());
         }
     }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding
+            .get(self.variable)
+            .is_none_or(|v| self.values.binary_search(v).is_ok())
+    }
 }
 
 /// A two-variable query over `values`, run at the given frontier width.
@@ -1152,6 +1158,16 @@ impl<'a> Constraint<'a> for Chain {
             run.retain(|v| Some(*v) == successor);
         });
     }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding.get(self.variable).is_none_or(|v| {
+            if self.variable > 0 && binding.get(self.variable - 1).is_none() {
+                true
+            } else {
+                Some(*v) == self.successor(binding)
+            }
+        })
+    }
 }
 
 #[test]
@@ -1339,6 +1355,12 @@ impl<'a> Constraint<'a> for Skewed {
         if variable == self.variable {
             cands.retain(|v| self.values.binary_search(v).is_ok());
         }
+    }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding
+            .get(self.variable)
+            .is_none_or(|v| self.values.binary_search(v).is_ok())
     }
 }
 

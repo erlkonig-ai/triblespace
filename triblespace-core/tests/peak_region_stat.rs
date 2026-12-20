@@ -61,6 +61,13 @@ impl<'a> Constraint<'a> for FanOut {
             });
         }
     }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding.get(self.variable).is_none_or(|candidate| {
+            let suffix: [u8; 4] = candidate[28..].try_into().expect("four-byte suffix");
+            u32::from_be_bytes(suffix) < self.count
+        })
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@
 pub mod query {
     use crate::query::Binding;
     use crate::query::Candidates;
+    use crate::query::Cardinality;
     use crate::query::Constraint;
     use crate::query::Frontier;
     use crate::query::ProposalBuffer;
@@ -34,6 +35,10 @@ pub mod query {
             self.constraint.estimate(variable, binding)
         }
 
+        fn cardinality(&self, variable: VariableId, binding: &Binding) -> Option<Cardinality> {
+            self.constraint.cardinality(variable, binding)
+        }
+
         fn propose(
             &self,
             variable: VariableId,
@@ -51,6 +56,10 @@ pub mod query {
             cands: &mut Candidates<'_>,
         ) {
             self.constraint.confirm(variable, frontier, cands);
+        }
+
+        fn satisfied(&self, binding: &Binding) -> bool {
+            self.constraint.satisfied(binding)
         }
 
         fn influence(&self, variable: VariableId) -> VariableSet {
@@ -114,6 +123,10 @@ pub mod query {
             cands: &mut Candidates<'_>,
         ) {
             self.constraint.confirm(variable, frontier, cands);
+        }
+
+        fn satisfied(&self, binding: &Binding) -> bool {
+            self.constraint.satisfied(binding)
         }
 
         fn influence(&self, variable: VariableId) -> VariableSet {

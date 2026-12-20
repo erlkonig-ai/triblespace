@@ -70,6 +70,12 @@ impl<'a, S: InlineEncoding> Constraint<'a> for PatchValueConstraint<'a, S> {
             }
         }
     }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding
+            .get(self.variable.index)
+            .is_none_or(|v| self.patch.has_prefix(v))
+    }
 }
 
 impl<'a, S: InlineEncoding> ContainsConstraint<'a, S>
@@ -161,6 +167,12 @@ where
                 cands.kill(i);
             }
         }
+    }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding
+            .get(self.variable.index)
+            .is_none_or(|v| id_from_value(v).is_some_and(|id| self.patch.has_prefix(&id)))
     }
 }
 

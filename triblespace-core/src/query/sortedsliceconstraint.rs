@@ -126,6 +126,13 @@ where
             }
         }
     }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding.get(self.variable.index).is_none_or(|v| {
+            TryFromInline::try_from_inline(Inline::<S>::as_transmute_raw(v))
+                .is_ok_and(|t: T| self.slice.0.binary_search(&t).is_ok())
+        })
+    }
 }
 
 impl<'a, S: InlineEncoding, T> ContainsConstraint<'a, S> for SortedSlice<'a, T>
