@@ -68,6 +68,7 @@ use triblespace_core::trible::TribleSet;
 use super::{open_refreshed, open_refreshed_as};
 
 mod adopt;
+mod checkpoint;
 mod grant;
 use crate::maintenance::{telemetry as maintenance_telemetry, SuccinctBackend};
 pub(crate) mod v3_mappings;
@@ -174,6 +175,29 @@ pub enum Command {
         /// Print the content handles that are missing, not just how many.
         #[arg(long)]
         list: bool,
+    },
+    /// Digest what this pile holds of each collection, to compare across hosts.
+    ///
+    /// Prints one tab-separated line per collection, ordered by handle. Two
+    /// hosts hold the same content when `admitted_digest` agrees. When it does
+    /// not and `all_digest` does, they hold the same records and differ in which
+    /// authors they can show to be admitted. `resident` and `missing` count the
+    /// blobs that content names, by whether this pile has them.
+    ///
+    /// Opens the pile read-only and takes no key. Exits non-zero while any
+    /// collection asked about has a policy or a committed archive that cannot
+    /// be read here. Missing named blobs are reported and do not fail the run:
+    /// whether one matters depends on whether another holder has it.
+    Checkpoint {
+        /// Path to the pile file to read.
+        pile: PathBuf,
+        /// Collections to checkpoint, by descriptor handle.
+        #[arg(required = true)]
+        collections: Vec<String>,
+        /// Write each collection's sorted pairs, resident and missing blobs
+        /// into this directory. Existing files are never overwritten.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Fully decode one collection descriptor.
     ///
@@ -533,6 +557,11 @@ pub fn run(cmd: Command) -> Result<()> {
             from,
             list,
         } => run_adopted(pile, collection, from, list),
+        Command::Checkpoint {
+            pile,
+            collections,
+            out,
+        } => checkpoint::run_checkpoint(pile, collections, out),
         Command::Show { pile, collection } => run_show(pile, collection),
         Command::Log {
             pile,
