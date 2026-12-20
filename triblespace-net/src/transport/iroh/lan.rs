@@ -11,7 +11,7 @@
 //! announcement on the default network.
 
 use std::borrow::Cow;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use futures::stream::{BoxStream, StreamExt as _, select_all};
@@ -19,6 +19,7 @@ use iroh::Watcher as _;
 use iroh::address_lookup::{AddrFilter, AddressLookup, EndpointData, Error, Item};
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
+use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, warn};
 
 /// A network to speak mDNS on.
@@ -67,13 +68,25 @@ fn networks(
     }
 }
 
-/// Whether mDNS can speak on this address. The mDNS crate uses the default
-/// route for one it cannot open, which is another network.
-fn opens(network: &Network) -> bool {
-    UdpSocket::bind((network.on, 0))
-        .and_then(|socket| socket.join_multicast_v4(&Ipv4Addr::new(224, 0, 0, 251), &network.on))
-        .inspect_err(|error| debug!(on = %network.on, %error, "no mDNS on this network"))
-        .is_ok()
+/// Whether mDNS can speak on this network, asked by opening its socket.
+///
+/// The mDNS crate (swarm-discovery 0.6.6) sends on the default route when it
+/// cannot open the socket of a named interface, and so would tell that network
+/// the addresses meant for this one. The steps here are its own, in its order.
+fn opens(network: &Network, port: u16) -> std::io::Result<()> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(all(
+        unix,
+        not(any(target_os = "illumos", target_os = "solaris", target_os = "cygwin"))
+    ))]
+    let _ = socket.set_reuse_port(true);
+    socket.bind(&SocketAddr::from((network.on, port)).into())?;
+    socket.set_multicast_loop_v4(true)?;
+    socket.join_multicast_v4(&Ipv4Addr::new(224, 0, 0, 251), &network.on)?;
+    socket.set_multicast_if_v4(&network.on)?;
+    socket.set_multicast_ttl_v4(16)?;
+    socket.set_nonblocking(true)
 }
 
 fn usable(state: &netwatch::interfaces::State, bound: Option<SocketAddr>) -> Vec<Network> {
@@ -85,7 +98,11 @@ fn usable(state: &netwatch::interfaces::State, bound: Option<SocketAddr>) -> Vec
         up.map(|interface| interface.addrs().map(|net| net.addr()).collect()),
         bound,
     );
-    networks.retain(opens);
+    networks.retain(|network| {
+        opens(network, 5353)
+            .inspect_err(|error| debug!(on = %network.on, %error, "no mDNS on this network"))
+            .is_ok()
+    });
     networks
 }
 
@@ -253,15 +270,19 @@ mod tests {
         assert!(bound("[2001:db8::7]:0").is_empty());
     }
 
-    /// 192.0.2.1 is a documentation address: this host does not have it.
+    /// 192.0.2.1 is a documentation address: this host does not have it. A port
+    /// somebody holds alone is the other way an address that is here fails.
     #[test]
-    fn a_network_whose_address_is_gone_is_not_spoken_on() {
+    fn a_network_whose_socket_does_not_open_is_not_spoken_on() {
         let net = |on: Ipv4Addr| Network {
             on,
             addrs: vec![on.into()],
         };
-        assert!(opens(&net(Ipv4Addr::LOCALHOST)));
-        assert!(!opens(&net(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(opens(&net(Ipv4Addr::LOCALHOST), 5353).is_ok());
+        assert!(opens(&net(Ipv4Addr::new(192, 0, 2, 1)), 5353).is_err());
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(opens(&net(Ipv4Addr::LOCALHOST), port).is_err());
     }
 
     async fn finds(finder: &LanDiscovery, id: EndpointId) -> Option<EndpointData> {
