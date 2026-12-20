@@ -911,6 +911,10 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                 let now = self.now;
                 let unpeered = matches!(frame, Frame::Unpeer { .. });
                 let peering = self.peering(collection, link.id());
+                let invitation_accepted = matches!(frame, Frame::PeerAccept { .. })
+                    && peering.owed
+                    && peering.inbound()
+                    && !peering.solicits;
                 let owed = peering.owed;
                 if let Frame::PeerAccept { .. } | Frame::PeerRefuse { .. } = frame {
                     peering.owed = false;
@@ -953,6 +957,20 @@ impl<R: BlobStoreGet + Clone> Peerings<R> {
                 // on it any more.
                 if unpeered && matches!(peering.side, Side::Idle) {
                     peering.solicits = false;
+                }
+                // The selector may have passed over this candidate while
+                // the invitation was outstanding. Return only that skipped
+                // candidate to the front of the remaining order. The normal
+                // selector still decides whether to solicit it.
+                if invitation_accepted {
+                    let order = &mut self.meshes.get_mut(&collection.raw).unwrap().order;
+                    if let Some(i) = order.peers[..order.next]
+                        .iter()
+                        .position(|candidate| *candidate == link.peer())
+                    {
+                        order.next -= 1;
+                        order.peers.swap(i, order.next);
+                    }
                 }
             }
         }
@@ -2311,6 +2329,10 @@ mod tests {
         assert!(carry(&mut owner, &mut reader, &mut wire).is_empty());
 
         reader.select(collection, true);
+        // Drain the reader's candidate order while its invitation is in
+        // flight. The owner is a candidate but cannot be asked yet.
+        let now = crate::clock::mono_now();
+        assert!(reader.peerings.fill(now).is_empty());
         let carried = carry(&mut owner, &mut reader, &mut wire);
         assert_eq!(
             kinds(&carried),
@@ -2342,6 +2364,14 @@ mod tests {
             !at_reader.solicited && at_reader.sends && !at_reader.receives,
             "{at_reader:?}"
         );
+
+        // Once the answer arrives, the selector can choose the owner on
+        // this connection without waiting for a one-minute reshuffle.
+        assert!(reader.peerings.fill(now).is_empty());
+        let carried = carry(&mut owner, &mut reader, &mut wire);
+        assert_eq!(kinds(&carried), [("right", FRAME_PEER_FLAGS)]);
+        assert!(peering(&reader, owner.id()).unwrap().receives);
+        assert!(peering(&owner, reader.id()).unwrap().sends);
     }
 
     /// A peer this side did not ask is received from only while WRITE
