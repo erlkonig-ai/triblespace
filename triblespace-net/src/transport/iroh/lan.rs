@@ -16,14 +16,16 @@ use iroh_base::EndpointId;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tracing::{debug, warn};
 
-/// The IPv4 addresses to speak mDNS on, in a fixed order.
+/// The IPv4 addresses to speak mDNS on, in a fixed order: those of the networks
+/// the endpoint can be reached on.
 ///
-/// An endpoint bound to one address can be reached on that one only, so it
-/// speaks there and nowhere else. Empty means mDNS's own default.
+/// This is where peers are looked for, not a boundary. With no address at all,
+/// or none whose socket opens, the mDNS crate falls back to the default route.
 fn speaks_on(up: impl IntoIterator<Item = IpAddr>, bound: Option<SocketAddr>) -> Vec<Ipv4Addr> {
     let mut addrs: Vec<Ipv4Addr> = match bound.map(|addr| addr.ip()) {
+        Some(addr) if addr.is_loopback() => vec![Ipv4Addr::LOCALHOST],
         Some(IpAddr::V4(addr)) if !addr.is_unspecified() => vec![addr],
-        Some(IpAddr::V6(addr)) if !addr.is_unspecified() => Vec::new(),
+        // Every network; an IPv6 address is announced over IPv4 multicast too.
         _ => up
             .into_iter()
             .filter_map(|addr| match addr {
@@ -186,13 +188,16 @@ mod tests {
         assert_eq!(speaks_on(up, Some("0.0.0.0:7001".parse().unwrap())), all);
     }
 
+    /// Never empty: to the mDNS crate an empty list means its default, which is
+    /// the LAN, also for an endpoint bound to loopback.
     #[test]
-    fn a_bound_endpoint_speaks_only_where_it_is_bound() {
+    fn a_bound_endpoint_speaks_where_it_can_be_reached() {
         let up = ips(&["192.168.1.5", "10.242.0.7"]);
         let bound = |addr: &str| speaks_on(up.clone(), Some(addr.parse().unwrap()));
         assert_eq!(bound("127.0.0.1:7001"), [Ipv4Addr::LOCALHOST]);
+        assert_eq!(bound("[::1]:7001"), [Ipv4Addr::LOCALHOST]);
         assert_eq!(bound("10.242.0.7:0"), [Ipv4Addr::new(10, 242, 0, 7)]);
-        assert!(bound("[::1]:7001").is_empty());
+        assert_eq!(bound("[2001:db8::7]:0"), speaks_on(up.clone(), None));
     }
 
     async fn finds(finder: &LanDiscovery, id: EndpointId) -> Option<EndpointData> {

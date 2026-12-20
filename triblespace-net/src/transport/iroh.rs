@@ -325,7 +325,7 @@ impl iroh::protocol::ProtocolHandler for ForwardHandler {
 /// tasks after this function returns.
 ///
 /// `bound` is the one address `builder` was told to bind, if any: peers on the
-/// same networks find this endpoint by mDNS ([`lan`]), and only there.
+/// networks it can be reached on find this endpoint by mDNS ([`lan`]).
 async fn bind_n0_endpoint(
     builder: iroh::endpoint::Builder,
     bound: Option<std::net::SocketAddr>,
