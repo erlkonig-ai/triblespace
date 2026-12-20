@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use futures::stream::{BoxStream, StreamExt as _, select_all};
 use iroh::Watcher as _;
@@ -20,7 +21,11 @@ use iroh::address_lookup::{AddrFilter, AddressLookup, EndpointData, Error, Item}
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use socket2::{Domain, Protocol, Socket, Type};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
+
+/// Retry cadence while one or more candidate networks failed `opens()` or
+/// `MdnsAddressLookup::build()`. Stops once every candidate has a live listener.
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A network to speak mDNS on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,6 +68,7 @@ fn networks(
                 })
                 .collect();
             networks.sort_unstable();
+            networks.dedup();
             networks
         }
     }
@@ -89,43 +95,107 @@ fn opens(network: &Network, port: u16) -> std::io::Result<()> {
     socket.set_nonblocking(true)
 }
 
-fn usable(state: &netwatch::interfaces::State, bound: Option<SocketAddr>) -> Vec<Network> {
+fn candidates(state: &netwatch::interfaces::State, bound: Option<SocketAddr>) -> Vec<Network> {
     let up = state
         .interfaces
         .values()
         .filter(|interface| interface.is_up());
-    let mut networks = networks(
+    networks(
         up.map(|interface| interface.addrs().map(|net| net.addr()).collect()),
         bound,
-    );
-    networks.retain(|network| {
-        opens(network, 5353)
-            .inspect_err(|error| debug!(on = %network.on, %error, "no mDNS on this network"))
-            .is_ok()
-    });
-    networks
+    )
+}
+
+/// Reconcile `active` (actually-built listeners) against `candidates`.
+///
+/// Listeners whose `Network` left `candidates` are dropped. Listeners already
+/// present in `active` are kept untouched. Missing candidates are built via
+/// `build`; each newly built listener receives `on_built`. Returns whether
+/// every candidate in `candidates` now has a live listener.
+fn reconcile_entries<L>(
+    active: &mut Vec<(Network, L)>,
+    candidates: &[Network],
+    warned: &mut Vec<(Ipv4Addr, String)>,
+    mut build: impl FnMut(&Network) -> Result<L, String>,
+    mut on_built: impl FnMut(&L),
+) -> bool {
+    active.retain(|(net, _)| candidates.contains(net));
+    warned.retain(|(on, _)| candidates.iter().any(|net| net.on == *on));
+    for net in candidates {
+        if active.iter().any(|(existing, _)| existing == net) {
+            continue;
+        }
+        match build(net) {
+            Ok(listener) => {
+                if let Some(pos) = warned.iter().position(|(on, _)| *on == net.on) {
+                    warned.remove(pos);
+                    info!(on = %net.on, "mDNS listener recovered on network");
+                }
+                on_built(&listener);
+                active.push((net.clone(), listener));
+            }
+            Err(reason) => {
+                match warned.iter_mut().find(|(on, _)| *on == net.on) {
+                    Some((_, prev)) if *prev == reason => {
+                        debug!(on = %net.on, error = %reason, "mDNS still unavailable on network");
+                    }
+                    Some((_, prev)) => {
+                        *prev = reason.clone();
+                        warn!(on = %net.on, error = %reason, "mDNS unavailable on network; will retry");
+                    }
+                    None => {
+                        warn!(on = %net.on, error = %reason, "mDNS unavailable on network; will retry");
+                        warned.push((net.on, reason));
+                    }
+                }
+            }
+        }
+    }
+    active.sort_by(|(a, _), (b, _)| a.cmp(b));
+    active.len() == candidates.len()
+}
+
+#[derive(Debug, Default)]
+struct LogState {
+    /// Last warning logged per network IPv4 address to avoid retry log spam.
+    warned: Vec<(Ipv4Addr, String)>,
+    /// Last `(candidates, active)` IPv4 summary logged at `info`, so startup
+    /// (including `[]`) and any change are visible without retry log spam.
+    last_summary: Option<(Vec<Ipv4Addr>, Vec<Ipv4Addr>)>,
 }
 
 #[derive(Debug)]
 struct Shared {
     id: EndpointId,
     service: Option<String>,
-    mdns: RwLock<Vec<MdnsAddressLookup>>,
+    /// Listeners that actually built, paired with the exact `Network` they serve.
+    active: RwLock<Vec<(Network, MdnsAddressLookup)>>,
+    /// Deduplication state for `info`/`warn` logs emitted by `reconcile`.
+    log_state: RwLock<LogState>,
     /// What the endpoint last published, for an mDNS that starts after it.
     published: RwLock<Option<EndpointData>>,
 }
 
 impl Shared {
-    /// Replace the running mDNS by one per network.
-    fn speak_on(&self, networks: &[Network]) {
-        debug!(?networks, "mDNS networks");
+    /// Reconcile live mDNS listeners against `candidates`, keeping already-built
+    /// listeners intact and retrying any missing candidate. Returns `true` when
+    /// every candidate network has an active listener.
+    fn reconcile(&self, candidates: &[Network]) -> bool {
+        debug!(?candidates, "mDNS candidate networks");
         let published = self.published.read().expect("published lock");
-        let mdns = networks
-            .iter()
-            .filter_map(|Network { on, addrs }| {
-                let here = addrs.clone();
+        let mut active = self.active.write().expect("mdns lock");
+        let mut log_state = self.log_state.write().expect("log_state lock");
+        let id = self.id;
+        let service = self.service.as_deref();
+        let all_active = reconcile_entries(
+            &mut active,
+            candidates,
+            &mut log_state.warned,
+            |net| {
+                opens(net, 5353).map_err(|error| format!("mDNS socket did not open: {error}"))?;
+                let here = net.addrs.clone();
                 let mut builder = MdnsAddressLookup::builder()
-                    .multicast_interfaces_v4(vec![*on])
+                    .multicast_interfaces_v4(vec![net.on])
                     .addr_filter(AddrFilter::new(move |addrs| {
                         let on_it = |addr: &&TransportAddr| match addr {
                             TransportAddr::Ip(addr) => here.contains(&addr.ip()),
@@ -133,21 +203,28 @@ impl Shared {
                         };
                         Cow::Owned(addrs.iter().filter(on_it).cloned().collect())
                     }));
-                if let Some(service) = &self.service {
-                    builder = builder.service_name(service.clone());
+                if let Some(service) = service {
+                    builder = builder.service_name(service.to_owned());
                 }
-                // Best effort: without it the endpoint keeps its other routes.
-                let mdns = builder
-                    .build(self.id)
-                    .inspect_err(|error| warn!(%on, %error, "mDNS failed to start"))
-                    .ok()?;
+                builder
+                    .build(id)
+                    .map_err(|error| format!("mDNS failed to start: {error}"))
+            },
+            |mdns| {
                 if let Some(data) = &*published {
                     mdns.publish(data);
                 }
-                Some(mdns)
-            })
-            .collect();
-        *self.mdns.write().expect("mdns lock") = mdns;
+            },
+        );
+        let summary = (
+            candidates.iter().map(|net| net.on).collect::<Vec<_>>(),
+            active.iter().map(|(net, _)| net.on).collect::<Vec<_>>(),
+        );
+        if log_state.last_summary.as_ref() != Some(&summary) {
+            info!(active = ?summary.1, candidates = ?summary.0, "mDNS listeners");
+            log_state.last_summary = Some(summary);
+        }
+        all_active
     }
 }
 
@@ -168,35 +245,60 @@ impl LanDiscovery {
         let shared = Arc::new(Shared {
             id,
             service,
-            mdns: RwLock::default(),
+            active: RwLock::default(),
+            log_state: RwLock::default(),
             published: RwLock::default(),
         });
         let monitor = netwatch::netmon::Monitor::new()
             .await
             .inspect_err(
-                |error| warn!(%error, "cannot watch interfaces; mDNS will not follow them"),
+                |error| warn!(%error, "cannot watch interfaces; mDNS will not follow changes"),
             )
             .ok();
         let Some(monitor) = monitor else {
             let state = netwatch::interfaces::State::new().await;
-            shared.speak_on(&usable(&state, bound));
-            return Self {
-                shared,
-                follow: None,
-            };
+            let mut all_active = shared.reconcile(&candidates(&state, bound));
+            let follow = (!all_active).then(|| {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    while !all_active {
+                        tokio::time::sleep(RETRY_INTERVAL).await;
+                        let state = netwatch::interfaces::State::new().await;
+                        all_active = shared.reconcile(&candidates(&state, bound));
+                    }
+                })
+            });
+            return Self { shared, follow };
         };
         let mut states = monitor.interface_state();
-        let mut current = usable(&states.get(), bound);
-        shared.speak_on(&current);
+        let mut last_state = states.get();
+        let mut all_active = shared.reconcile(&candidates(&last_state, bound));
         let follow = tokio::spawn({
             let shared = shared.clone();
             async move {
                 let _monitor = monitor;
-                while let Ok(state) = states.updated().await {
-                    let next = usable(&state, bound);
-                    if next != current {
-                        shared.speak_on(&next);
-                        current = next;
+                loop {
+                    if all_active {
+                        match states.updated().await {
+                            Ok(state) => {
+                                last_state = state;
+                                all_active = shared.reconcile(&candidates(&last_state, bound));
+                            }
+                            Err(_) => break,
+                        }
+                    } else {
+                        tokio::select! {
+                            updated = states.updated() => match updated {
+                                Ok(state) => {
+                                    last_state = state;
+                                    all_active = shared.reconcile(&candidates(&last_state, bound));
+                                }
+                                Err(_) => break,
+                            },
+                            _ = tokio::time::sleep(RETRY_INTERVAL) => {
+                                all_active = shared.reconcile(&candidates(&last_state, bound));
+                            }
+                        }
                     }
                 }
             }
@@ -219,14 +321,17 @@ impl Drop for LanDiscovery {
 impl AddressLookup for LanDiscovery {
     fn publish(&self, data: &EndpointData) {
         *self.shared.published.write().expect("published lock") = Some(data.clone());
-        for mdns in &*self.shared.mdns.read().expect("mdns lock") {
+        for (_, mdns) in &*self.shared.active.read().expect("mdns lock") {
             mdns.publish(data);
         }
     }
 
     fn resolve(&self, id: EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
-        let mdns = self.shared.mdns.read().expect("mdns lock");
-        let found: Vec<_> = mdns.iter().filter_map(|mdns| mdns.resolve(id)).collect();
+        let active = self.shared.active.read().expect("mdns lock");
+        let found: Vec<_> = active
+            .iter()
+            .filter_map(|(_, mdns)| mdns.resolve(id))
+            .collect();
         (!found.is_empty()).then(|| select_all(found).boxed())
     }
 }
@@ -264,6 +369,9 @@ mod tests {
         ];
         assert_eq!(networks(up(), None), all);
         assert_eq!(networks(up(), Some("0.0.0.0:7001".parse().unwrap())), all);
+        let mut dup = up();
+        dup.push(ips(&["10.242.0.7"]));
+        assert_eq!(networks(dup, None), all);
         let bound = |addr: &str| networks(up(), Some(addr.parse().unwrap()));
         assert_eq!(bound("10.242.0.7:0"), [net("10.242.0.7", &["10.242.0.7"])]);
         assert_eq!(bound("[::1]:7001"), [net("127.0.0.1", &["::1"])]);
@@ -312,8 +420,127 @@ mod tests {
         assert_eq!(finds(&here, id(2)).await, local);
 
         let again = networks([], loopback);
-        there.shared.speak_on(&again);
-        here.shared.speak_on(&again);
+        // Drop and rebuild listeners to verify prior published EndpointData
+        // is republished onto newly constructed listeners.
+        assert!(there.shared.reconcile(&[]));
+        assert!(here.shared.reconcile(&[]));
+        assert!(there.shared.reconcile(&again));
+        assert!(here.shared.reconcile(&again));
         assert_eq!(finds(&here, id(2)).await, local);
+    }
+
+    /// Two interfaces, one fails build once after opens succeeds, same snapshot
+    /// twice: the healthy listener stays intact without rebuilding, and the
+    /// failed one is retried on the next pass and receives the published data.
+    #[test]
+    fn two_interfaces_one_fails_build_once_retains_healthy_and_retries_missing_on_same_snapshot() {
+        let net = |on: &str| Network {
+            on: on.parse().unwrap(),
+            addrs: ips(&[on]),
+        };
+        let a = net("10.242.0.7");
+        let b = net("192.168.1.5");
+        let snapshot = vec![a.clone(), b.clone()];
+        let mut active: Vec<(Network, usize)> = Vec::new();
+        let mut warned = Vec::new();
+        let mut a_calls = 0usize;
+        let mut b_calls = 0usize;
+        let mut next_id = 1usize;
+        let mut published_to = Vec::new();
+
+        let first = reconcile_entries(
+            &mut active,
+            &snapshot,
+            &mut warned,
+            |n| {
+                if *n == a {
+                    a_calls += 1;
+                    let id = next_id;
+                    next_id += 1;
+                    Ok(id)
+                } else {
+                    b_calls += 1;
+                    Err("transient build failure".to_owned())
+                }
+            },
+            |id| published_to.push(*id),
+        );
+        assert!(!first, "missing candidate B must keep retry active");
+        assert_eq!(active, vec![(a.clone(), 1)]);
+        assert_eq!((a_calls, b_calls), (1, 1));
+        assert_eq!(published_to, vec![1]);
+        assert_eq!(warned.len(), 1);
+
+        // Same snapshot again: A is NOT rebuilt, B is retried and succeeds.
+        let second = reconcile_entries(
+            &mut active,
+            &snapshot,
+            &mut warned,
+            |n| {
+                if *n == a {
+                    a_calls += 1;
+                    Ok(999)
+                } else {
+                    b_calls += 1;
+                    let id = next_id;
+                    next_id += 1;
+                    Ok(id)
+                }
+            },
+            |id| published_to.push(*id),
+        );
+        assert!(second, "all candidates now have live listeners");
+        assert_eq!(active, vec![(a.clone(), 1), (b.clone(), 2)]);
+        assert_eq!((a_calls, b_calls), (1, 2));
+        assert_eq!(published_to, vec![1, 2]);
+        assert!(warned.is_empty());
+
+        // Dropping B removes only B and keeps A intact.
+        let third = reconcile_entries(
+            &mut active,
+            std::slice::from_ref(&a),
+            &mut warned,
+            |_| unreachable!("surviving listener A must not be rebuilt"),
+            |_| unreachable!("no new listener built"),
+        );
+        assert!(third);
+        assert_eq!(active, vec![(a, 1)]);
+    }
+
+    /// A transient `opens()` failure (port held exclusively) retries and
+    /// recovers cleanly on the same snapshot once the port is released.
+    #[test]
+    fn retry_recovers_after_transient_opens_failure_on_held_port() {
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let net = Network {
+            on: Ipv4Addr::LOCALHOST,
+            addrs: vec![Ipv4Addr::LOCALHOST.into()],
+        };
+        let mut active: Vec<(Network, u8)> = Vec::new();
+        let mut warned = Vec::new();
+
+        let first = reconcile_entries(
+            &mut active,
+            std::slice::from_ref(&net),
+            &mut warned,
+            |n| opens(n, port).map(|()| 1).map_err(|e| e.to_string()),
+            |_| {},
+        );
+        assert!(!first);
+        assert!(active.is_empty());
+        assert_eq!(warned.len(), 1);
+
+        drop(held);
+        let second = reconcile_entries(
+            &mut active,
+            std::slice::from_ref(&net),
+            &mut warned,
+            |n| opens(n, port).map(|()| 2).map_err(|e| e.to_string()),
+            |_| {},
+        );
+        assert!(second);
+        assert_eq!(active, vec![(net, 2)]);
+        assert!(warned.is_empty());
     }
 }
