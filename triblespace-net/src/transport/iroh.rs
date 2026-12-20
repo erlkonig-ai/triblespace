@@ -13,6 +13,8 @@ use iroh_base::{EndpointAddr, EndpointId, IdentityScheme};
 use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug, warn};
 
+mod lan;
+
 use super::{Alpn, Conn, Harness, Incoming, PeerId, Transport};
 use crate::host::PeerConfig;
 
@@ -331,24 +333,20 @@ impl iroh::protocol::ProtocolHandler for ForwardHandler {
 /// outage must not prevent a node with a usable direct route from starting;
 /// relay selection and address publication continue in iroh's background
 /// tasks after this function returns.
-async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<iroh::Endpoint> {
+///
+/// `bound` is the one address `builder` was told to bind, if any: peers on the
+/// networks it can be reached on find this endpoint by mDNS ([`lan`]).
+async fn bind_n0_endpoint(
+    builder: iroh::endpoint::Builder,
+    bound: Option<std::net::SocketAddr>,
+) -> anyhow::Result<iroh::Endpoint> {
     let ep = builder
         .bind()
         .await
         .map_err(|error| anyhow::anyhow!("iroh endpoint bind: {error}"))?;
 
-    // mDNS is best-effort — add it post-bind so a failure (e.g. no multicast
-    // on the interface) degrades to relay-only reachability rather than
-    // failing the endpoint.
-    match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(ep.id()) {
-        Ok(mdns) => {
-            if let Ok(lookups) = ep.address_lookup() {
-                lookups.add(mdns);
-            }
-        }
-        Err(error) => {
-            warn!(%error, "mDNS discovery init failed; continuing without LAN discovery")
-        }
+    if let Ok(lookups) = ep.address_lookup() {
+        lookups.add(lan::LanDiscovery::start(ep.id(), bound, None).await);
     }
     Ok(ep)
 }
@@ -427,7 +425,7 @@ pub async fn bind(
             .bind_addr(addr)
             .map_err(|error| anyhow::anyhow!("iroh bind address {addr}: {error}"))?;
     }
-    let ep = bind_n0_endpoint(builder).await?;
+    let ep = bind_n0_endpoint(builder, config.bind).await?;
     Ok(bind_with_endpoint(ep).await)
 }
 

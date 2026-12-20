@@ -589,6 +589,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_env = "gnu")]
     #[repr(C)]
     #[derive(Debug)]
     struct Mallinfo2 {
@@ -604,10 +605,12 @@ mod tests {
         keepcost: usize,
     }
 
+    #[cfg(target_env = "gnu")]
     unsafe extern "C" {
         fn mallinfo2() -> Mallinfo2;
     }
 
+    #[cfg(target_env = "gnu")]
     /// glibc's in-use heap bytes across every arena, mmapped chunks included.
     fn in_use_bytes() -> usize {
         // SAFETY: mallinfo2 takes no arguments and only reads allocator state.
@@ -615,6 +618,7 @@ mod tests {
         info.uordblks + info.hblkhd
     }
 
+    #[cfg(target_env = "gnu")]
     /// Allocator bytes in use per retained membership, for one representation
     /// per process: `cargo test -p triblespace-net --features sim --lib
     /// directory_bytes_per_membership_probe -- --ignored --nocapture

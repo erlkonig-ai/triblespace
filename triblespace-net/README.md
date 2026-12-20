@@ -37,12 +37,14 @@ use triblespace_net::peer::{Peer, PeerConfig};
 let pile = triblespace::core::repo::pile::Pile::open(path)?;
 let mut peer = Peer::new(
     pile,
-    signing_key,
+    endpoint_identity,
+    sync_authority,
     PeerConfig {
         // The sync daemon of this pile, when this process is not it.
         daemon: None,
         provider_publication_budget: None,
         bind: None,
+        relays: Vec::new(),
     },
 )?;
 // The pile's sync selection decides whether the collection is peered.
@@ -56,6 +58,18 @@ loop {
 
 Activation is ephemeral process state. It writes no OFFER/GOSSIP marker and
 does not create an ambient collection registry.
+
+## Local discovery
+
+The peer uses one mDNS announcer per available IPv4 interface. This includes
+virtual LANs. Each filters the endpoint’s advertised IP addresses to those on
+its own interface. An explicit bind limits the networks considered. A routed
+IPv6-only bind relies on other discovery mechanisms or a known address.
+
+Treat multicast as public. If the interface disappears between the local
+probe and socket creation, the discovery library can send that interface’s
+announcement on the default route. A discovered address is only a way to
+reach a peer. Sync still checks the authenticated key and collection grants.
 
 ## Authority and disclosure
 

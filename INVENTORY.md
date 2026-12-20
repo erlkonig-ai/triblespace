@@ -402,3 +402,12 @@ prioritized for efficient zero-copy access.
 - Held sets: a report of a held blob retries only its direct cached children
   that wait in `unknown`. An unreadable grandchild below a held intermediate
   waits for a report of the intermediate or of itself.
+
+## Strict multicast interface selection
+
+The /39 LAN announcer checks each interface before starting discovery.
+If the chosen socket subsequently fails to open, swarm-discovery 0.6.6
+can still send its filtered address list over the default route. Make
+explicit interface selection fail closed at the socket owner. Verify with
+an interface disappearing between probe and bind and observe actual egress
+on a second interface. A successful QUIC connection alone cannot prove this.
