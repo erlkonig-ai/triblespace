@@ -562,3 +562,156 @@ fn a_same_root_chain_ending_at_the_recipient_is_not_the_roots_direct_grant() {
         "a direct grant from this root is stored: {output_text}"
     );
 }
+
+impl Fixture {
+    /// Write `lines` as a plan file and run it with the first root's key.
+    fn plan(&self, lines: &[String]) -> Output {
+        let plan = self.dir.path().join("grants.plan");
+        std::fs::write(&plan, lines.join("\n")).unwrap();
+        trible()
+            .args(["pile", "collection", "grant-plan"])
+            .arg(&self.path)
+            .arg(&plan)
+            .arg("--key")
+            .arg(&self.root_keys[0])
+            .output()
+            .unwrap()
+    }
+
+    fn line(&self, action: &str) -> String {
+        format!(
+            "{action} blake3:{} blake3:{}",
+            hex::encode(self.target.raw),
+            hex_handle(&self.recipient)
+        )
+    }
+
+    fn proof_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut pile = Pile::open(&self.path).unwrap();
+        let snapshot = pile.snapshot().unwrap();
+        let ids = snapshot
+            .keyed_proofs(CapabilityResource::from(self.target))
+            .unwrap()
+            .iter()
+            .map(proof_hex)
+            .collect();
+        drop(snapshot);
+        pile.close().unwrap();
+        ids
+    }
+}
+
+fn read_write(roots: &[Signer]) -> Fragment {
+    read_binding(&roots[..1], 1) + write_binding(&roots[..1], 1)
+}
+
+/// The snapshot the decisions read cannot show a proof signed after it, so a
+/// line written twice, here in two spellings, would be signed twice if the plan
+/// did not count it once.
+#[test]
+fn a_plan_signs_a_repeated_grant_once_and_a_rerun_signs_nothing() {
+    let fixture = Fixture::new(read_write, true);
+    let bare = fixture.line("write").replace("blake3:", "");
+    let lines = [
+        "# the successor's grants".to_owned(),
+        fixture.line("write"),
+        String::new(),
+        fixture.line("read"),
+        format!("{bare}  # again"),
+    ];
+    let output = fixture.plan(&lines);
+    let output_text = text(&output);
+    assert!(output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("plan total: 2 grant(s), 2 recipient(s) admitted, 0 not"),
+        "{output_text}"
+    );
+    let issued = fixture.proof_ids();
+    assert_eq!(issued.len(), 2, "one WRITE and one READ proof");
+    assert_eq!(fixture.decisions(), (true, true));
+
+    let before = fixture.len();
+    let again = fixture.plan(&lines);
+    let again_text = text(&again);
+    assert!(again.status.success(), "{again_text}");
+    assert_eq!(
+        again_text.matches("nothing signed").count(),
+        2,
+        "{again_text}"
+    );
+    assert_eq!(fixture.proof_ids(), issued);
+    assert_eq!(fixture.len(), before, "the rerun appended nothing");
+}
+
+/// What an interrupted plan leaves is its first grants, each as the
+/// single-grant command would have stored it.
+#[test]
+fn a_plan_finishes_what_an_earlier_run_began() {
+    let fixture = Fixture::new(read_write, true);
+    let first = fixture.grant("grant-write", &fixture.root_keys[0]);
+    assert!(first.status.success(), "{}", text(&first));
+    let begun = fixture.proof_ids();
+    assert_eq!(begun.len(), 1);
+
+    let output = fixture.plan(&[fixture.line("write"), fixture.line("read")]);
+    let output_text = text(&output);
+    assert!(output.status.success(), "{output_text}");
+    assert_eq!(output_text.matches("(stored)").count(), 1, "{output_text}");
+    assert_eq!(output_text.matches("(reused:").count(), 1, "{output_text}");
+    let finished = fixture.proof_ids();
+    assert_eq!(finished.len(), 2);
+    assert!(
+        begun.is_subset(&finished),
+        "the first proof is the same one"
+    );
+}
+
+/// Every line is decided before any is signed.
+#[test]
+fn a_plan_with_one_refused_line_signs_none_of_them() {
+    // root1 is a READ root only.
+    let fixture = Fixture::new(
+        |roots| read_binding(&roots[..1], 1) + write_binding(&roots[1..2], 1),
+        true,
+    );
+    let before = fixture.len();
+    let output = fixture.plan(&[fixture.line("read"), fixture.line("write")]);
+    assert_refused(&fixture, &output, "not a root");
+    assert_eq!(fixture.len(), before);
+}
+
+/// A share that does not admit its recipient is a stored grant and a failed
+/// plan: the single command reports NO and exits 0.
+#[test]
+fn a_plan_fails_when_a_recipient_is_not_admitted_afterwards() {
+    let fixture = Fixture::new(|roots| write_binding(roots, 2), true);
+    let output = fixture.plan(&[fixture.line("write")]);
+    let output_text = text(&output);
+    assert!(!output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("recipient admitted for WRITE: NO"),
+        "{output_text}"
+    );
+    assert!(
+        output_text.contains("plan total: 1 grant(s), 0 recipient(s) admitted, 1 not"),
+        "{output_text}"
+    );
+    assert_eq!(fixture.proofs(), 1);
+}
+
+#[test]
+fn a_plan_line_that_is_not_a_grant_of_exact_handles_is_refused_by_number() {
+    let fixture = Fixture::new(read_write, true);
+    let recipient = hex_handle(&fixture.recipient);
+    for bad in [
+        format!("write wiki {recipient}"),
+        format!(
+            "admin blake3:{} {recipient}",
+            hex::encode(fixture.target.raw)
+        ),
+        fixture.line("write") + " extra",
+    ] {
+        let output = fixture.plan(&[fixture.line("read"), bad]);
+        assert_refused(&fixture, &output, "grant plan line 2");
+    }
+}

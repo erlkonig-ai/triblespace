@@ -212,58 +212,63 @@ fn label(snapshot: &PileSnapshot, handle: CollectionHandle) -> String {
     }
 }
 
+/// Add one edge to the group of its target, each source once.
+fn add_edge(groups: &mut Vec<Group>, target: CollectionHandle, source: CollectionHandle) {
+    match groups.iter_mut().find(|group| group.target == target) {
+        Some(group) => {
+            if !group.sources.contains(&source) {
+                group.sources.push(source);
+            }
+        }
+        None => groups.push(Group {
+            target,
+            sources: vec![source],
+        }),
+    }
+}
+
+/// The groups a plan file names.
+fn groups_of_plan(snapshot: &PileSnapshot, rows: &[Enumerated], path: &Path) -> Result<Vec<Group>> {
+    let mut by_target: Vec<Group> = Vec::new();
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| anyhow!("read plan {}: {error}", path.display()))?;
+    for (source, target) in parse_plan(&text)? {
+        let target = resolve(rows, &target)?;
+        let source = resolve(rows, &source)?;
+        if source == target {
+            bail!("plan carries {} into itself", label(snapshot, target));
+        }
+        add_edge(&mut by_target, target, source);
+    }
+    // A chain has to be run as separate migrations: within one plan the
+    // order is not expressed, and carrying A into B and B into C in the
+    // wrong order silently under-delivers.
+    let targets: BTreeSet<CollectionHandle> = by_target.iter().map(|group| group.target).collect();
+    for group in &by_target {
+        for source in &group.sources {
+            if targets.contains(source) {
+                bail!(
+                    "plan uses {} as both a source and a target; run the chain as separate \
+                     migrations so each one's completeness can be proved",
+                    label(snapshot, *source)
+                );
+            }
+        }
+    }
+    Ok(by_target)
+}
+
 /// Resolve the groups this invocation means, from either spelling.
 fn plan_groups(
     snapshot: &PileSnapshot,
     rows: &[Enumerated],
     args: &AdoptArgs,
 ) -> Result<Vec<Group>> {
-    let mut by_target: Vec<Group> = Vec::new();
-    let mut push = |target: CollectionHandle, source: CollectionHandle| match by_target
-        .iter_mut()
-        .find(|group| group.target == target)
-    {
-        Some(group) => {
-            if !group.sources.contains(&source) {
-                group.sources.push(source);
-            }
-        }
-        None => by_target.push(Group {
-            target,
-            sources: vec![source],
-        }),
-    };
-
     if let Some(path) = &args.plan {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| anyhow!("read plan {}: {error}", path.display()))?;
-        for (source, target) in parse_plan(&text)? {
-            let target = resolve(rows, &target)?;
-            let source = resolve(rows, &source)?;
-            if source == target {
-                bail!("plan carries {} into itself", label(snapshot, target));
-            }
-            push(target, source);
-        }
-        // A chain has to be run as separate migrations: within one plan the
-        // order is not expressed, and carrying A into B and B into C in the
-        // wrong order silently under-delivers.
-        let targets: BTreeSet<CollectionHandle> =
-            by_target.iter().map(|group| group.target).collect();
-        for group in &by_target {
-            for source in &group.sources {
-                if targets.contains(source) {
-                    bail!(
-                        "plan uses {} as both a source and a target; run the chain as separate \
-                         migrations so each one's completeness can be proved",
-                        label(snapshot, *source)
-                    );
-                }
-            }
-        }
-        return Ok(by_target);
+        return groups_of_plan(snapshot, rows, path);
     }
 
+    let mut by_target: Vec<Group> = Vec::new();
     let Some(into) = args.into.as_deref() else {
         bail!("no target: pass --into, or --plan");
     };
@@ -273,7 +278,7 @@ fn plan_groups(
         if source == target {
             bail!("source and target are the same collection");
         }
-        push(target, source);
+        add_edge(&mut by_target, target, source);
     }
     if args.siblings {
         let Some(name) = named(snapshot, target) else {
@@ -284,7 +289,7 @@ fn plan_groups(
             );
         };
         for sibling in siblings_of(rows, target, &name) {
-            push(target, sibling);
+            add_edge(&mut by_target, target, sibling);
         }
     }
     if args.from.is_empty() && !args.siblings {
@@ -888,9 +893,68 @@ pub fn run_adopted_exact(
         );
         return Ok(());
     }
+    let missing = report_adopted(&snapshot, &sources, target, list)?;
+    if missing > 0 {
+        bail!(
+            "{missing} content pair(s) are held by a source and absent from the target. The \
+             carry is incomplete; `trible pile collection adopt --into {} --siblings` carries \
+             them forward",
+            handle_hex(target)
+        );
+    }
+    Ok(())
+}
 
+/// Prove every target of a plan holds everything its sources do, in one open.
+///
+/// Unlike the single question, which an operator reads, this fails on a source
+/// whose policy cannot be read: nothing such a source holds can be shown to be
+/// admitted, so its target would pass for holding all of nothing.
+pub fn run_adopted_plan(pile: &mut Pile, plan: &Path, list: bool) -> Result<()> {
+    let snapshot = pile
+        .snapshot()
+        .map_err(|error| anyhow!("pile snapshot: {error:?}"))?;
+    let rows = enumerate(&snapshot)?;
+    let groups = groups_of_plan(&snapshot, &rows, plan)?;
+    let mut incomplete = 0usize;
+    let mut total_missing = 0usize;
+    let mut unreadable = 0usize;
+    for (index, group) in groups.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        println!("target: {}", label(&snapshot, group.target));
+        let missing = report_adopted(&snapshot, &group.sources, group.target, list)?;
+        incomplete += usize::from(missing > 0);
+        total_missing += missing;
+        unreadable += group
+            .sources
+            .iter()
+            .filter(|source| Collection::<SimpleArchive>::open(&snapshot, **source).is_err())
+            .count();
+    }
+    println!();
+    println!(
+        "plan total: {} target(s), {incomplete} incomplete, {total_missing} content pair(s) \
+         missing, {unreadable} source(s) with an unreadable policy",
+        groups.len()
+    );
+    if incomplete > 0 || unreadable > 0 {
+        bail!("the plan is not shown to be complete; see the targets above");
+    }
+    Ok(())
+}
+
+/// Report one target against its sources, and return how many admitted content
+/// pairs it does not hold.
+fn report_adopted(
+    snapshot: &PileSnapshot,
+    sources: &[CollectionHandle],
+    target: CollectionHandle,
+    list: bool,
+) -> Result<usize> {
     // Keyed claims are held content too: a keyed successor holds nothing else.
-    let survey = migration::survey_keyed(&snapshot, &sources, target, None)
+    let survey = migration::survey_keyed(snapshot, sources, target, None)
         .map_err(|error| anyhow!("survey collection records: {error}"))?;
     println!("        holds {} content pair(s)", survey.target_pairs());
     println!();
@@ -922,7 +986,7 @@ pub fn run_adopted_exact(
         }
         table.push(vec![
             handle_hex(source.handle()),
-            named(&snapshot, source.handle()).unwrap_or_else(|| "-".to_owned()),
+            named(snapshot, source.handle()).unwrap_or_else(|| "-".to_owned()),
             source.pairs().to_string(),
             source.admitted().len().to_string(),
             source.unadmitted().len().to_string(),
@@ -999,15 +1063,8 @@ pub fn run_adopted_exact(
             survey.carried(Scope::Admitted).len(),
             survey.sources().len()
         );
-        return Ok(());
     }
-    bail!(
-        "{} content pair(s) are held by a source and absent from the target. The \
-         carry is incomplete; `trible pile collection adopt --into {} --siblings` carries \
-         them forward",
-        missing_admitted.len(),
-        handle_hex(target)
-    );
+    Ok(missing_admitted.len())
 }
 
 /// How many collections hold commits under a name this build cannot read.

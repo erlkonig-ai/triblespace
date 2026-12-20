@@ -70,7 +70,8 @@ use crate::signing::{Signer, SigningPublicKey};
 use super::discovery::CollectionDiscoveryError;
 use super::records::{CollectionCommit, CollectionRecordFingerprint, KeyedCommitVerificationError};
 use super::{
-    Collection, CollectionData, CollectionHandle, CollectionRead, CollectionRecord, CollectionStore,
+    Collection, CollectionData, CollectionHandle, CollectionRead, CollectionRecord,
+    CollectionRecordSelector, CollectionStore,
 };
 
 /// The content one COMMIT asserts: its data archive and its metadata archive.
@@ -452,7 +453,7 @@ where
         .collect())
 }
 
-/// Failure of [`survey`]: only the record walk can fail.
+/// Failure of [`survey`]: only reading the records can fail.
 ///
 /// Everything else this module reads — a descriptor, a policy, a proof — is
 /// open world. Unreadable means "nothing can be shown about it", never "stop".
@@ -460,9 +461,10 @@ pub type SurveyError<E> = CollectionDiscoveryError<E>;
 
 /// Survey what carrying `sources` into `target` would move and append.
 ///
-/// One walk of the record stream, then one WRITE admission decision per
-/// distinct `(source, author)` pair. `signer` prices the re-signing; pass
-/// `None` to ask the content question alone, as a completeness check does.
+/// One selection of the records these collections own, then one WRITE
+/// admission decision per distinct `(source, author)` pair. `signer` prices the
+/// re-signing; pass `None` to ask the content question alone, as a completeness
+/// check does.
 ///
 /// A source equal to the target contributes nothing and is skipped: carrying a
 /// collection into itself is a no-op, not an error.
@@ -494,17 +496,21 @@ where
 
     let signer_bytes = signer.map(|key| key.to_bytes());
 
+    // Only the records of these collections, by their index. A plan surveys
+    // each of its targets, so reading every record in the pile for each would
+    // make a migration of n collections cost n times the pile.
+    let selectors: BTreeSet<CollectionRecordSelector> = wanted
+        .iter()
+        .copied()
+        .chain([target])
+        .map(CollectionRecordSelector::Collection)
+        .collect();
     let records = snapshot
-        .records()
+        .select_records(&selectors)
         .map_err(CollectionDiscoveryError::Records)?;
     for record in records {
-        let record = record.map_err(CollectionDiscoveryError::Records)?;
         let collection = record.collection();
         let is_target = collection == target;
-        let is_source = wanted.contains(&collection);
-        if !is_target && !is_source {
-            continue;
-        }
         let CollectionRecord::Commit(commit) = &record else {
             // A record kind this carry does not model is passed over and
             // counted. It is never fatal: refusing the whole migration because

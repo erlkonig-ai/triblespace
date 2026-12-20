@@ -172,6 +172,11 @@ pub enum Command {
         /// same-named siblings. Repeat for several.
         #[arg(long)]
         from: Vec<String>,
+        /// Check every `<source> -> <target>` edge of a file, the one `adopt
+        /// --plan` reads, in one open of the pile. Exits non-zero unless every
+        /// target holds everything its sources admit.
+        #[arg(long, conflicts_with_all = ["collection", "from"])]
+        plan: Option<PathBuf>,
         /// Print the content handles that are missing, not just how many.
         #[arg(long)]
         list: bool,
@@ -505,6 +510,24 @@ pub enum Command {
         #[arg(long)]
         key: Option<PathBuf>,
     },
+    /// Issue every keyed grant of a plan file in one open of the pile.
+    ///
+    /// One `read|write <collection handle> <recipient key handle>` a line, `#`
+    /// for comments. Each is the grant `grant-read` or `grant-write` makes with
+    /// a typed ML-DSA-44 root key. All of them are checked before any is signed,
+    /// a repeated line is one grant, and a grant this root already issued is
+    /// reused, so an interrupted plan is run again as it is. Exits non-zero
+    /// unless every recipient is admitted afterwards.
+    GrantPlan {
+        /// Path to the pile file to update.
+        pile: PathBuf,
+        /// File of grants.
+        plan: PathBuf,
+        /// Typed ML-DSA-44 root key file. Defaults to TRIBLESPACE_KEY or
+        /// self.key beside the pile.
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
 }
 
 /// The derivations this binary can register from the command line.
@@ -556,8 +579,9 @@ pub fn run(cmd: Command) -> Result<()> {
             pile,
             collection,
             from,
+            plan,
             list,
-        } => run_adopted(pile, collection, from, list),
+        } => run_adopted(pile, collection, from, plan, list),
         Command::Checkpoint {
             pile,
             collections,
@@ -666,6 +690,7 @@ pub fn run(cmd: Command) -> Result<()> {
             recipient,
             key,
         } => run_grant_write(pile, collection, recipient, key),
+        Command::GrantPlan { pile, plan, key } => grant::run_plan(pile, plan, key),
     }
 }
 
@@ -1868,7 +1893,7 @@ fn run_grant_write(
     run_grant(path, reference, recipient, key, GrantAction::Write)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum GrantAction {
     Read,
     Write,
@@ -1948,10 +1973,14 @@ fn run_adopted(
     path: PathBuf,
     reference: Option<String>,
     from: Vec<String>,
+    plan: Option<PathBuf>,
     list: bool,
 ) -> Result<()> {
     let mut pile = open_refreshed(&path)?;
     let res = (|| -> Result<()> {
+        if let Some(plan) = plan {
+            return adopt::run_adopted_plan(&mut pile, &plan, list);
+        }
         if let Some(reference) = reference {
             return adopt::run_adopted_exact(&mut pile, &reference, &from, list);
         }

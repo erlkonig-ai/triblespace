@@ -519,3 +519,139 @@ fn a_typed_ed25519_key_is_refused_up_front() {
     assert!(output_text.contains("ML-DSA-44"), "{output_text}");
     assert_eq!(fixture.raw_claims(), before, "nothing signed");
 }
+
+impl Fixture {
+    /// A second keyed successor of the same source, with the adopter as its
+    /// only root, holding nothing yet.
+    fn second_target(&self) -> CollectionHandle {
+        let adopter = triblespace_core::signing_key_file::load_typed(&self.adopter_key).unwrap();
+        let binding = quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [adopter.public_key()],
+            1,
+        )
+        .unwrap();
+        let mut pile = Pile::open(&self.path).unwrap();
+        let target = pile
+            .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+                "wiki", binding,
+            ))
+            .unwrap()
+            .handle();
+        pile.close().unwrap();
+        target
+    }
+
+    fn with_plan(&self, verb: &str, edges: &[(CollectionHandle, CollectionHandle)]) -> Command {
+        let plan = self._dir.path().join("edges.plan");
+        let lines: Vec<String> = edges
+            .iter()
+            .map(|(source, target)| format!("{} -> {}", handle_text(*source), handle_text(*target)))
+            .collect();
+        std::fs::write(&plan, lines.join("\n")).unwrap();
+        let mut command = trible();
+        command
+            .args(["pile", "collection", verb])
+            .arg(&self.path)
+            .arg("--plan")
+            .arg(&plan);
+        command
+    }
+
+    fn adopted_plan(&self, edges: &[(CollectionHandle, CollectionHandle)]) -> Output {
+        self.with_plan("adopted", edges).output().unwrap()
+    }
+}
+
+/// One source into two targets that hold different parts of it: each target is
+/// asked about the whole source, and one plan file drives the carry and the
+/// check. The figures are counted by hand from the fixture.
+#[test]
+fn a_plan_checks_and_carries_one_source_into_two_targets() {
+    let fixture = Fixture::new(true);
+    let p = &fixture.pairs;
+    // The first target holds A under the other signer and B under the adopter.
+    fixture.interrupted(&[p[1]]);
+    let second = fixture.second_target();
+    let edges = [
+        (fixture.source, fixture.target),
+        (fixture.source, second),
+        (fixture.source, second),
+    ];
+
+    let before = file_len(&fixture.path);
+    let open = fixture.adopted_plan(&edges);
+    let open_text = text(&open);
+    assert!(!open.status.success(), "{open_text}");
+    // The first lacks C, D, E1 and E2, the second all six.
+    assert!(
+        open_text.contains("plan total: 2 target(s), 2 incomplete, 10 content pair(s) missing"),
+        "{open_text}"
+    );
+    assert_eq!(file_len(&fixture.path), before, "the check writes nothing");
+
+    let apply = || {
+        fixture
+            .with_plan("adopt", &edges)
+            .arg("--key")
+            .arg(&fixture.adopter_key)
+            .arg("--apply")
+            .output()
+            .unwrap()
+    };
+    let carried = apply();
+    let carried_text = text(&carried);
+    assert!(carried.status.success(), "{carried_text}");
+    // A, C, D, E1 and E2 into the first; all six into the second.
+    assert!(
+        carried_text.contains("appended 11 record(s)"),
+        "{carried_text}"
+    );
+
+    let closed = fixture.adopted_plan(&edges);
+    let closed_text = text(&closed);
+    assert!(closed.status.success(), "{closed_text}");
+    assert!(
+        closed_text.contains("plan total: 2 target(s), 0 incomplete, 0 content pair(s) missing"),
+        "{closed_text}"
+    );
+    assert_eq!(closed_text.matches("complete: all 6").count(), 2);
+
+    let settled = file_len(&fixture.path);
+    let again = apply();
+    assert!(again.status.success(), "{}", text(&again));
+    assert_eq!(
+        file_len(&fixture.path),
+        settled,
+        "a second run signs nothing"
+    );
+}
+
+/// A source this pile cannot read admits nothing here, so its target would
+/// pass for holding all of nothing.
+#[test]
+fn a_checked_plan_fails_on_a_source_whose_policy_cannot_be_read() {
+    let fixture = Fixture::new(true);
+    let absent: CollectionHandle = Inline::new([0x5A; 32]);
+    let output = fixture.adopted_plan(&[(absent, fixture.target)]);
+    let output_text = text(&output);
+    assert!(!output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("1 source(s) with an unreadable policy"),
+        "{output_text}"
+    );
+}
+
+#[test]
+fn a_checked_plan_refuses_a_chain() {
+    let fixture = Fixture::new(true);
+    let second = fixture.second_target();
+    let output =
+        fixture.adopted_plan(&[(fixture.source, fixture.target), (fixture.target, second)]);
+    let output_text = text(&output);
+    assert!(!output.status.success(), "{output_text}");
+    assert!(
+        output_text.contains("both a source and a target"),
+        "{output_text}"
+    );
+}
