@@ -12,6 +12,7 @@ use ed25519_dalek::SigningKey;
 use tempfile::TempDir;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::blob::encodings::utf8string::UTF8String;
+use triblespace_core::blob::encodings::UnknownBlob;
 use triblespace_core::blob::{Blob, IntoBlob};
 use triblespace_core::collection::migration::CommitPair;
 use triblespace_core::collection::records::{CollectionCommit, CollectionRecord};
@@ -250,7 +251,12 @@ fn a_missing_named_blob_is_listed_even_without_another_holder() {
 
     // The first page is what shows that the attribute carries handles.
     let second = hex::encode(page("second page").0.get_handle().raw);
-    assert_eq!(read_list(out.path(), collection, "missing"), [second]);
+    let witness = format!(
+        "{second}\t{}\t{}",
+        hex::encode(<[u8; 16]>::from(checkpoint_test_page.id())),
+        hex::encode(pair_of(&page("second page").1).0.raw)
+    );
+    assert_eq!(read_list(out.path(), collection, "missing"), [witness]);
 }
 
 /// The limit of the rule above, on purpose: where an attribute never resolves,
@@ -259,9 +265,53 @@ fn a_missing_named_blob_is_listed_even_without_another_holder() {
 fn an_attribute_that_never_resolves_shows_only_against_another_holder() {
     let (_, collection) = notes_with(&[]);
     let whole = pages(&["first page", "second page"]).line(collection);
-    let none = pages(&[]).line(collection);
+    let bare = pages(&[]);
+    let none = bare.line(collection);
     assert_eq!(none[MISSING], "0");
     assert_ne!(whole[RESIDENT], none[RESIDENT]);
+
+    // Undecided, and shown as such: two values, neither of them resident.
+    let out = tempfile::tempdir().unwrap();
+    bare.checkpoint(&[collection], &["--out", out.path().to_str().unwrap()]);
+    let attribute = hex::encode(<[u8; 16]>::from(checkpoint_test_page.id()));
+    let columns = read_list(out.path(), collection, "attributes");
+    assert!(
+        columns.contains(&format!("{attribute}\t0\t2")),
+        "{columns:?}"
+    );
+}
+
+/// Whole tribles are not enough. A repeated row has the right length and the
+/// right hash, and the carry's reader still refuses it.
+#[test]
+fn an_archive_that_is_not_canonical_is_unreadable() {
+    let (_, collection) = notes_with(&[]);
+    let host = Host::new(|pile| {
+        let notes = notes(pile);
+        let (_, metadata) = pair_of(&row(1));
+        let once: Blob<SimpleArchive> = row(1).facts().clone().to_blob();
+        let twice = [&once.bytes[..], &once.bytes[..]].concat();
+        let twice: Blob<UnknownBlob> = Blob::new(twice.into());
+        let data = Inline::new(pile.put::<UnknownBlob, _>(twice).unwrap().raw);
+        pile.commit(notes, &owner(), row(1)).unwrap();
+        pile.insert(CollectionRecord::Commit(CollectionCommit::sign(
+            &owner(),
+            notes.handle(),
+            data,
+            metadata,
+        )))
+        .unwrap();
+    });
+    assert_eq!(host.line(collection)[UNREADABLE], "1");
+    assert!(!host.checkpoint(&[collection], &[]).status.success());
+}
+
+#[test]
+fn the_all_zero_handle_is_refused_rather_than_skipped() {
+    let (host, collection) = notes_with(&[1]);
+    let zero: CollectionHandle = Inline::new([0; 32]);
+    let output = host.checkpoint(&[collection, zero], &[]);
+    assert!(!output.status.success());
 }
 
 /// A collection this pile has never heard of has no readable policy. It is

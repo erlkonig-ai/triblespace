@@ -180,22 +180,23 @@ pub enum Command {
     ///
     /// Prints one tab-separated line per collection, ordered by handle. Two
     /// hosts hold the same content when `admitted_digest` agrees. When it does
-    /// not and `all_digest` does, they hold the same records and differ in which
-    /// authors they can show to be admitted. `resident` and `missing` count the
+    /// not and `all_digest` does, they hold the same verified content pairs and
+    /// differ in which of them they can show to be admitted. `resident` and `missing` count the
     /// blobs that content names, by whether this pile has them.
     ///
     /// Opens the pile read-only and takes no key. Exits non-zero while any
     /// collection asked about has a policy or a committed archive that cannot
-    /// be read here. Missing named blobs are reported and do not fail the run:
-    /// whether one matters depends on whether another holder has it.
+    /// be read here. Missing named blobs are candidates, reported without failing
+    /// the run, so exit 0 alone does not clear this host to carry anything.
     Checkpoint {
         /// Path to the pile file to read.
         pile: PathBuf,
         /// Collections to checkpoint, by descriptor handle.
         #[arg(required = true)]
         collections: Vec<String>,
-        /// Write each collection's sorted pairs, resident and missing blobs
-        /// into this directory. Existing files are never overwritten.
+        /// Write each collection's sorted pairs, its resident, missing and
+        /// unreadable blobs, and a count per attribute into this directory.
+        /// Existing files are never overwritten.
         #[arg(long)]
         out: Option<PathBuf>,
     },
