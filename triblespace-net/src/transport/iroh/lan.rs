@@ -52,7 +52,17 @@ fn networks(
     };
     match bound.map(|addr| addr.ip()) {
         Some(addr) if addr.is_loopback() => one(Ipv4Addr::LOCALHOST, addr),
-        Some(IpAddr::V4(on)) if !on.is_unspecified() => one(on, on.into()),
+        Some(IpAddr::V4(on)) if !on.is_unspecified() => {
+            if interfaces
+                .into_iter()
+                .flatten()
+                .any(|addr| addr == IpAddr::V4(on))
+            {
+                one(on, on.into())
+            } else {
+                Vec::new()
+            }
+        }
         Some(IpAddr::V6(addr)) if !addr.is_unspecified() => Vec::new(),
         _ => {
             let mut networks: Vec<Network> = interfaces
@@ -79,20 +89,35 @@ fn networks(
 /// The mDNS crate (swarm-discovery 0.6.6) sends on the default route when it
 /// cannot open the socket of a named interface, and so would tell that network
 /// the addresses meant for this one. The steps here are its own, in its order.
-fn opens(network: &Network, port: u16) -> std::io::Result<()> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
+fn opens(network: &Network, port: u16) -> Result<(), (&'static str, std::io::Error)> {
+    let socket =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| ("socket", e))?;
+    socket
+        .set_reuse_address(true)
+        .map_err(|e| ("set_reuse_address", e))?;
     #[cfg(all(
         unix,
         not(any(target_os = "illumos", target_os = "solaris", target_os = "cygwin"))
     ))]
     let _ = socket.set_reuse_port(true);
-    socket.bind(&SocketAddr::from((network.on, port)).into())?;
-    socket.set_multicast_loop_v4(true)?;
-    socket.join_multicast_v4(&Ipv4Addr::new(224, 0, 0, 251), &network.on)?;
-    socket.set_multicast_if_v4(&network.on)?;
-    socket.set_multicast_ttl_v4(16)?;
-    socket.set_nonblocking(true)
+    socket
+        .bind(&SocketAddr::from((network.on, port)).into())
+        .map_err(|e| ("bind", e))?;
+    socket
+        .set_multicast_loop_v4(true)
+        .map_err(|e| ("set_multicast_loop_v4", e))?;
+    socket
+        .join_multicast_v4(&Ipv4Addr::new(224, 0, 0, 251), &network.on)
+        .map_err(|e| ("join_multicast_v4", e))?;
+    socket
+        .set_multicast_if_v4(&network.on)
+        .map_err(|e| ("set_multicast_if_v4", e))?;
+    socket
+        .set_multicast_ttl_v4(16)
+        .map_err(|e| ("set_multicast_ttl_v4", e))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| ("set_nonblocking", e))
 }
 
 fn candidates(state: &netwatch::interfaces::State, bound: Option<SocketAddr>) -> Vec<Network> {
@@ -192,7 +217,7 @@ impl Shared {
             candidates,
             &mut log_state.warned,
             |net| {
-                opens(net, 5353).map_err(|error| format!("mDNS socket did not open: {error}"))?;
+                opens(net, 5353).map_err(|(op, error)| format!("mDNS socket {op} failed: {error}"))?;
                 let here = net.addrs.clone();
                 let mut builder = MdnsAddressLookup::builder()
                     .multicast_interfaces_v4(vec![net.on])
@@ -208,7 +233,7 @@ impl Shared {
                 }
                 builder
                     .build(id)
-                    .map_err(|error| format!("mDNS failed to start: {error}"))
+                    .map_err(|error| format!("mDNS failed to start: {error:#}"))
             },
             |mdns| {
                 if let Some(data) = &*published {
@@ -524,23 +549,63 @@ mod tests {
             &mut active,
             std::slice::from_ref(&net),
             &mut warned,
-            |n| opens(n, port).map(|()| 1).map_err(|e| e.to_string()),
+            |n| {
+                opens(n, port)
+                    .map(|()| 1)
+                    .map_err(|(op, e)| format!("{op}: {e}"))
+            },
             |_| {},
         );
         assert!(!first);
         assert!(active.is_empty());
         assert_eq!(warned.len(), 1);
+        assert!(warned[0].1.starts_with("bind:"), "got {}", warned[0].1);
 
         drop(held);
         let second = reconcile_entries(
             &mut active,
             std::slice::from_ref(&net),
             &mut warned,
-            |n| opens(n, port).map(|()| 2).map_err(|e| e.to_string()),
+            |n| {
+                opens(n, port)
+                    .map(|()| 2)
+                    .map_err(|(op, e)| format!("{op}: {e}"))
+            },
             |_| {},
         );
         assert!(second);
         assert_eq!(active, vec![(net, 2)]);
         assert!(warned.is_empty());
+    }
+
+    /// Explicit non-loopback bind follows interface presence: present -> absent
+    /// -> present drops the dead listener and builds a fresh one on return,
+    /// while explicit loopback keeps its synthetic candidate even on `[]`.
+    #[test]
+    fn explicit_non_loopback_bind_drops_when_absent_and_rebuilds_on_return() {
+        let bound = Some("10.242.0.7:0".parse().unwrap());
+        let present = networks(vec![ips(&["10.242.0.7"])], bound);
+        let absent = networks(Vec::<Vec<IpAddr>>::new(), bound);
+        assert_eq!(present.len(), 1);
+        assert!(absent.is_empty());
+        assert_eq!(
+            networks(Vec::<Vec<IpAddr>>::new(), Some("127.0.0.1:0".parse().unwrap())).len(),
+            1
+        );
+
+        let mut active: Vec<(Network, usize)> = Vec::new();
+        let mut warned = Vec::new();
+        let mut next_id = 1usize;
+        let mut build = |_: &Network| {
+            let id = next_id;
+            next_id += 1;
+            Ok(id)
+        };
+        assert!(reconcile_entries(&mut active, &present, &mut warned, &mut build, |_| {}));
+        assert_eq!(active, vec![(present[0].clone(), 1)]);
+        assert!(reconcile_entries(&mut active, &absent, &mut warned, &mut build, |_| {}));
+        assert!(active.is_empty());
+        assert!(reconcile_entries(&mut active, &present, &mut warned, &mut build, |_| {}));
+        assert_eq!(active, vec![(present[0].clone(), 2)]);
     }
 }
