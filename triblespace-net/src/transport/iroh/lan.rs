@@ -1,79 +1,134 @@
-//! mDNS on every network this host is on.
+//! mDNS on every network this host is on, each told only its own addresses.
 //!
 //! mDNS on its own speaks on one interface, that of the default route. A host
 //! that also sits on a virtual LAN, such as ZeroTier, is then not found there,
 //! and a laptop away from home has no other route to the machines it left. So
-//! this announces and listens on every interface that is up, and starts over
-//! when they change.
+//! one mDNS runs per network, and they start over when the networks change.
+//!
+//! Each announces only the addresses this host has on its network: neighbours
+//! on a public Wi-Fi do not learn of the others, and an address whose network
+//! is gone is announced nowhere.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::borrow::Cow;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, RwLock};
 
-use futures::stream::BoxStream;
+use futures::stream::{BoxStream, StreamExt as _, select_all};
 use iroh::Watcher as _;
-use iroh::address_lookup::{AddressLookup, EndpointData, Error, Item};
-use iroh_base::EndpointId;
+use iroh::address_lookup::{AddrFilter, AddressLookup, EndpointData, Error, Item};
+use iroh_base::{EndpointId, TransportAddr};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tracing::{debug, warn};
 
-/// The IPv4 addresses to speak mDNS on, in a fixed order: those of the networks
-/// the endpoint can be reached on.
-///
-/// This is where peers are looked for, not a boundary. With no address at all,
-/// or none whose socket opens, the mDNS crate falls back to the default route.
-fn speaks_on(up: impl IntoIterator<Item = IpAddr>, bound: Option<SocketAddr>) -> Vec<Ipv4Addr> {
-    let mut addrs: Vec<Ipv4Addr> = match bound.map(|addr| addr.ip()) {
-        Some(addr) if addr.is_loopback() => vec![Ipv4Addr::LOCALHOST],
-        Some(IpAddr::V4(addr)) if !addr.is_unspecified() => vec![addr],
-        // Every network; an IPv6 address is announced over IPv4 multicast too.
-        _ => up
-            .into_iter()
-            .filter_map(|addr| match addr {
-                IpAddr::V4(addr) if !addr.is_loopback() => Some(addr),
-                _ => None,
-            })
-            .collect(),
-    };
-    addrs.sort_unstable();
-    addrs.dedup();
-    addrs
+/// A network to speak mDNS on.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Network {
+    /// The address whose interface carries it.
+    on: Ipv4Addr,
+    /// This host's addresses there, the only ones announced.
+    addrs: Vec<IpAddr>,
 }
 
-fn up(state: &netwatch::interfaces::State) -> Vec<IpAddr> {
-    state
+/// The networks an endpoint can be reached on, from each interface's addresses.
+///
+/// One bound to a single address has that one or, while the address cannot be
+/// used, none. mDNS here is IPv4, so one bound to a routed IPv6 address has none.
+fn networks(
+    interfaces: impl IntoIterator<Item = Vec<IpAddr>>,
+    bound: Option<SocketAddr>,
+) -> Vec<Network> {
+    let one = |on: Ipv4Addr, addr: IpAddr| {
+        vec![Network {
+            on,
+            addrs: vec![addr],
+        }]
+    };
+    match bound.map(|addr| addr.ip()) {
+        Some(addr) if addr.is_loopback() => one(Ipv4Addr::LOCALHOST, addr),
+        Some(IpAddr::V4(on)) if !on.is_unspecified() => one(on, on.into()),
+        Some(IpAddr::V6(addr)) if !addr.is_unspecified() => Vec::new(),
+        _ => {
+            let mut networks: Vec<Network> = interfaces
+                .into_iter()
+                .filter_map(|mut addrs| {
+                    addrs.retain(|addr| !addr.is_loopback());
+                    addrs.sort_unstable();
+                    let on = addrs.iter().find_map(|addr| match addr {
+                        IpAddr::V4(addr) => Some(*addr),
+                        IpAddr::V6(_) => None,
+                    })?;
+                    Some(Network { on, addrs })
+                })
+                .collect();
+            networks.sort_unstable();
+            networks
+        }
+    }
+}
+
+/// Whether mDNS can speak on this address. The mDNS crate uses the default
+/// route for one it cannot open, which is another network.
+fn opens(network: &Network) -> bool {
+    UdpSocket::bind((network.on, 0))
+        .and_then(|socket| socket.join_multicast_v4(&Ipv4Addr::new(224, 0, 0, 251), &network.on))
+        .inspect_err(|error| debug!(on = %network.on, %error, "no mDNS on this network"))
+        .is_ok()
+}
+
+fn usable(state: &netwatch::interfaces::State, bound: Option<SocketAddr>) -> Vec<Network> {
+    let up = state
         .interfaces
         .values()
-        .filter(|interface| interface.is_up())
-        .flat_map(|interface| interface.addrs().map(|net| net.addr()).collect::<Vec<_>>())
-        .collect()
+        .filter(|interface| interface.is_up());
+    let mut networks = networks(
+        up.map(|interface| interface.addrs().map(|net| net.addr()).collect()),
+        bound,
+    );
+    networks.retain(opens);
+    networks
 }
 
 #[derive(Debug)]
 struct Shared {
     id: EndpointId,
     service: Option<String>,
-    mdns: RwLock<Option<MdnsAddressLookup>>,
+    mdns: RwLock<Vec<MdnsAddressLookup>>,
     /// What the endpoint last published, for an mDNS that starts after it.
     published: RwLock<Option<EndpointData>>,
 }
 
 impl Shared {
-    /// Replace the running mDNS by one on these addresses.
-    fn speak_on(&self, addrs: Vec<Ipv4Addr>) {
-        debug!(?addrs, "mDNS interfaces");
-        let mut builder = MdnsAddressLookup::builder().multicast_interfaces_v4(addrs);
-        if let Some(service) = &self.service {
-            builder = builder.service_name(service.clone());
-        }
-        // Best effort: without it the endpoint keeps its other routes.
-        let mdns = builder
-            .build(self.id)
-            .inspect_err(|error| warn!(%error, "mDNS failed to start; no LAN discovery"))
-            .ok();
+    /// Replace the running mDNS by one per network.
+    fn speak_on(&self, networks: &[Network]) {
+        debug!(?networks, "mDNS networks");
         let published = self.published.read().expect("published lock");
-        if let (Some(mdns), Some(data)) = (&mdns, &*published) {
-            mdns.publish(data);
-        }
+        let mdns = networks
+            .iter()
+            .filter_map(|Network { on, addrs }| {
+                let here = addrs.clone();
+                let mut builder = MdnsAddressLookup::builder()
+                    .multicast_interfaces_v4(vec![*on])
+                    .addr_filter(AddrFilter::new(move |addrs| {
+                        let on_it = |addr: &&TransportAddr| match addr {
+                            TransportAddr::Ip(addr) => here.contains(&addr.ip()),
+                            _ => true,
+                        };
+                        Cow::Owned(addrs.iter().filter(on_it).cloned().collect())
+                    }));
+                if let Some(service) = &self.service {
+                    builder = builder.service_name(service.clone());
+                }
+                // Best effort: without it the endpoint keeps its other routes.
+                let mdns = builder
+                    .build(self.id)
+                    .inspect_err(|error| warn!(%on, %error, "mDNS failed to start"))
+                    .ok()?;
+                if let Some(data) = &*published {
+                    mdns.publish(data);
+                }
+                Some(mdns)
+            })
+            .collect();
         *self.mdns.write().expect("mdns lock") = mdns;
     }
 }
@@ -106,23 +161,23 @@ impl LanDiscovery {
             .ok();
         let Some(monitor) = monitor else {
             let state = netwatch::interfaces::State::new().await;
-            shared.speak_on(speaks_on(up(&state), bound));
+            shared.speak_on(&usable(&state, bound));
             return Self {
                 shared,
                 follow: None,
             };
         };
         let mut states = monitor.interface_state();
-        let mut current = speaks_on(up(&states.get()), bound);
-        shared.speak_on(current.clone());
+        let mut current = usable(&states.get(), bound);
+        shared.speak_on(&current);
         let follow = tokio::spawn({
             let shared = shared.clone();
             async move {
                 let _monitor = monitor;
                 while let Ok(state) = states.updated().await {
-                    let next = speaks_on(up(&state), bound);
+                    let next = usable(&state, bound);
                     if next != current {
-                        shared.speak_on(next.clone());
+                        shared.speak_on(&next);
                         current = next;
                     }
                 }
@@ -146,18 +201,15 @@ impl Drop for LanDiscovery {
 impl AddressLookup for LanDiscovery {
     fn publish(&self, data: &EndpointData) {
         *self.shared.published.write().expect("published lock") = Some(data.clone());
-        if let Some(mdns) = &*self.shared.mdns.read().expect("mdns lock") {
+        for mdns in &*self.shared.mdns.read().expect("mdns lock") {
             mdns.publish(data);
         }
     }
 
     fn resolve(&self, id: EndpointId) -> Option<BoxStream<'static, Result<Item, Error>>> {
-        self.shared
-            .mdns
-            .read()
-            .expect("mdns lock")
-            .as_ref()?
-            .resolve(id)
+        let mdns = self.shared.mdns.read().expect("mdns lock");
+        let found: Vec<_> = mdns.iter().filter_map(|mdns| mdns.resolve(id)).collect();
+        (!found.is_empty()).then(|| select_all(found).boxed())
     }
 }
 
@@ -165,8 +217,7 @@ impl AddressLookup for LanDiscovery {
 mod tests {
     use std::time::Duration;
 
-    use futures::StreamExt as _;
-    use iroh_base::{SecretKey, TransportAddr};
+    use iroh_base::SecretKey;
 
     use super::*;
 
@@ -174,30 +225,42 @@ mod tests {
         addrs.iter().map(|addr| addr.parse().unwrap()).collect()
     }
 
+    /// Each interface is a network of its own, told of no other's addresses.
     #[test]
-    fn speaks_on_every_ipv4_network_and_not_on_loopback() {
-        let up = ips(&[
-            "127.0.0.1",
-            "192.168.1.5",
-            "fe80::1",
-            "10.242.0.7",
-            "192.168.1.5",
-        ]);
-        let all = [Ipv4Addr::new(10, 242, 0, 7), Ipv4Addr::new(192, 168, 1, 5)];
-        assert_eq!(speaks_on(up.clone(), None), all);
-        assert_eq!(speaks_on(up, Some("0.0.0.0:7001".parse().unwrap())), all);
+    fn every_ipv4_network_is_told_only_its_own_addresses() {
+        let up = || {
+            vec![
+                ips(&["127.0.0.1", "::1"]),
+                ips(&["fe80::1", "192.168.1.5"]),
+                ips(&["10.242.0.7"]),
+                ips(&["fe80::2"]),
+            ]
+        };
+        let net = |on: &str, addrs: &[&str]| Network {
+            on: on.parse().unwrap(),
+            addrs: ips(addrs),
+        };
+        let all = [
+            net("10.242.0.7", &["10.242.0.7"]),
+            net("192.168.1.5", &["192.168.1.5", "fe80::1"]),
+        ];
+        assert_eq!(networks(up(), None), all);
+        assert_eq!(networks(up(), Some("0.0.0.0:7001".parse().unwrap())), all);
+        let bound = |addr: &str| networks(up(), Some(addr.parse().unwrap()));
+        assert_eq!(bound("10.242.0.7:0"), [net("10.242.0.7", &["10.242.0.7"])]);
+        assert_eq!(bound("[::1]:7001"), [net("127.0.0.1", &["::1"])]);
+        assert!(bound("[2001:db8::7]:0").is_empty());
     }
 
-    /// Never empty: to the mDNS crate an empty list means its default, which is
-    /// the LAN, also for an endpoint bound to loopback.
+    /// 192.0.2.1 is a documentation address: this host does not have it.
     #[test]
-    fn a_bound_endpoint_speaks_where_it_can_be_reached() {
-        let up = ips(&["192.168.1.5", "10.242.0.7"]);
-        let bound = |addr: &str| speaks_on(up.clone(), Some(addr.parse().unwrap()));
-        assert_eq!(bound("127.0.0.1:7001"), [Ipv4Addr::LOCALHOST]);
-        assert_eq!(bound("[::1]:7001"), [Ipv4Addr::LOCALHOST]);
-        assert_eq!(bound("10.242.0.7:0"), [Ipv4Addr::new(10, 242, 0, 7)]);
-        assert_eq!(bound("[2001:db8::7]:0"), speaks_on(up.clone(), None));
+    fn a_network_whose_address_is_gone_is_not_spoken_on() {
+        let net = |on: Ipv4Addr| Network {
+            on,
+            addrs: vec![on.into()],
+        };
+        assert!(opens(&net(Ipv4Addr::LOCALHOST)));
+        assert!(!opens(&net(Ipv4Addr::new(192, 0, 2, 1))));
     }
 
     async fn finds(finder: &LanDiscovery, id: EndpointId) -> Option<EndpointData> {
@@ -206,21 +269,29 @@ mod tests {
         Some(item.await.ok()??.ok()?.endpoint_info().data.clone())
     }
 
-    /// What was published before mDNS moved to other interfaces is still
-    /// announced on the new ones.
+    /// What was published before the networks changed is announced on the new
+    /// ones, without the addresses of any other.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_peer_is_found_again_after_the_interfaces_change() {
+    async fn a_peer_is_found_again_by_its_address_on_this_network_only() {
         let loopback = Some("127.0.0.1:0".parse().unwrap());
         let id = |seed: u8| SecretKey::from_bytes(&[seed; 32]).endpoint_id();
         let service = Some(format!("tribles-lan-{}", std::process::id()));
         let here = LanDiscovery::start(id(1), loopback, service.clone()).await;
         let there = LanDiscovery::start(id(2), loopback, service).await;
-        let data = EndpointData::from_iter([TransportAddr::Ip("127.0.0.1:4711".parse().unwrap())]);
-        there.publish(&data);
-        assert_eq!(finds(&here, id(2)).await, Some(data.clone()));
+        let data = |addrs: &[&str]| {
+            EndpointData::from_iter(
+                addrs
+                    .iter()
+                    .map(|addr| TransportAddr::Ip(addr.parse().unwrap())),
+            )
+        };
+        there.publish(&data(&["127.0.0.1:4711", "10.242.0.7:4711"]));
+        let local = Some(data(&["127.0.0.1:4711"]));
+        assert_eq!(finds(&here, id(2)).await, local);
 
-        there.shared.speak_on(vec![Ipv4Addr::LOCALHOST]);
-        here.shared.speak_on(vec![Ipv4Addr::LOCALHOST]);
-        assert_eq!(finds(&here, id(2)).await, Some(data));
+        let again = networks([], loopback);
+        there.shared.speak_on(&again);
+        here.shared.speak_on(&again);
+        assert_eq!(finds(&here, id(2)).await, local);
     }
 }
