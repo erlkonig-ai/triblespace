@@ -50,8 +50,8 @@ impl NodeSigner {
                 Ok((Self::Keyed(Arc::new(signer)), authority))
             }
             LoadedKey::Typed(signer) => Err(anyhow!(
-                "signing-key file {}: scheme {} is not ML-DSA-44; sync requires an ML-DSA-44 \
-                 typed key or an untyped legacy Ed25519 key",
+                "signing-key file {}: unsupported scheme {}. Sync requires ML-DSA-44 \
+                 or Ed25519",
                 path.display(),
                 hex::encode_upper(signer.scheme().raw()),
             )),
@@ -603,6 +603,7 @@ fn describe_node_key(path: &Path, key: &LoadedKey) -> String {
                 path.display()
             )
         }
+        LoadedKey::Typed(Signer::Ed25519(_)) => format!("typed Ed25519 {}", path.display()),
         LoadedKey::Typed(signer) => format!(
             "typed scheme {} {}",
             hex::encode_upper(signer.scheme().raw()),

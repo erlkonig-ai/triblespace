@@ -59,10 +59,13 @@ does not create an ambient collection registry.
 
 ## Authority and disclosure
 
-The QUIC/TLS connection authenticates endpoint identities but grants no team
-or collection authority. Every collection repair request names exactly one
-collection. The repair client may present bounded native READ(C) proofs for
-cold bootstrap. Same-session admission uses only self-contained
+Generation 39 authenticates Ed25519 and ML-DSA-44 endpoints by the handle
+of their typed public key. The QUIC/TLS connection grants no team or
+collection authority. The descriptor decides each action independently.
+Ed25519 grants still name the original key. A keyed ML-DSA-44 quorum counts
+only its own eligible signatures. Every collection repair request names exactly one
+collection. The client may present bounded keyed proofs for cold bootstrap.
+Ed25519 grants travel through the separate grant exchange. Same-session admission uses only self-contained
 collection-scoped READ proofs and capability definitions already pinned in the
 server's local overlay. An unknown proof is ingested inertly and may authorize
 a later retry, but it never changes admission for the immutable current session.
@@ -105,7 +108,7 @@ exact C that start at one of C's roots, which admission reads. It is never
 walked. This is a validated membership projection, not validation during Pile
 replay and not a shared global host index. The record trees and, between Full
 neighbours, the held set are pushed on `walk/1` streams under
-`/triblespace/pile-sync/36`; the old repair opcodes `0x0E` and `0x0D` are reset
+`/triblespace/pile-sync/39`; the old repair opcodes `0x0E` and `0x0D` are reset
 as unknown stream tags, and the grant digest kinds `0x02` to `0x05` of
 `recon/1` are skipped as unknown. Generation 27
 changed the blob locator, directory token and exact-GET proofs to one-block

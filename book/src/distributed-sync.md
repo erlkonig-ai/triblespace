@@ -49,9 +49,11 @@ secret for one exact immutable value. The provider directory sees only
 blob-locator KDF images and endpoint-bound tokens, never raw handles or a
 collection-participant namespace.
 
-READ and WRITE are independent `AdmissionPolicy` values embedded in the
-descriptor. Each is either `Open` or a canonical quorum over Ed25519 roots with
-one semantic threshold. A derived collection chooses its own policies. Source
+The collection descriptor sets READ and WRITE independently. Ed25519 peers
+use the original Ed25519 roots and grants. ML-DSA-44 peers use keyed quorum
+bindings and keyed proofs. Each quorum has its own threshold. Votes from the
+two schemes never combine. An explicit open action permits either kind of
+peer. A derived collection chooses its own policies. Source
 ancestry, routing knowledge, and possession of a blob do not silently supply
 collection authority. Downstream delegation is a restriction signed into each
 proof path, not a second descriptor threshold.
@@ -261,8 +263,14 @@ The endpoint's TLS uses the aws-lc-rs provider with two key-exchange groups,
 the hybrid post-quantum X25519MLKEM768 first and plain X25519 second
 (`transport_crypto_provider`). Two current peers agree on the hybrid group, so
 recorded traffic stays confidential even if X25519 is later broken; a peer that
-offers only X25519 still connects, on X25519. Endpoint keys, and so peer
-authentication, remain Ed25519.
+offers only X25519 still connects, on X25519.
+
+Peer authentication uses Ed25519 or ML-DSA-44 independently of key exchange.
+The transport authenticates a typed public key. The endpoint id is the
+BLAKE3 handle of that blob, including its scheme identifier. A peer with an
+Ed25519 key can keep its existing grants because the verifier reads the
+original public key from the authenticated blob. Never interpret a 32-byte
+endpoint id as an Ed25519 public key.
 
 A `ConnectionTable` holds the connections of both directions, keyed by the
 remote's TLS-authenticated endpoint key. Every connection, dialled or
@@ -394,9 +402,10 @@ and carries the asker's flags and credentials:
 - the send flag says the asker admits the peer, which passes READ for C under
   the asker's evidence;
 - the full flag says the asker replicates C in full; and
-- the credentials are the asker's own proofs for C naming itself, truncated at
+- the credentials are the asker's own keyed proofs for C naming itself, truncated at
   its prefix, READ and WRITE alike, at most 1,024 of them. Those that do not
-  fit the request travel first in CREDENTIAL frames.
+  fit the request travel first in CREDENTIAL frames. Ed25519 grants travel
+  through grant gossip and are checked against the holder's local evidence.
 
 Apart from the grant exchange, which shows each node that takes part in a
 resource every grant over it and a node that takes no part nothing about it,
@@ -1856,8 +1865,15 @@ guarantee.
 
 ## Wire surface
 
-The ALPN is `/triblespace/pile-sync/36`, an unreleased generation: generation
-35 plus resumable cached RIBLT (a resume flag on RIBLT_ROOT and the new
+The ALPN is `/triblespace/pile-sync/39`. Peers offer only this version.
+Generation 39 keeps generation 38's typed endpoint handles and adds Ed25519
+authentication alongside ML-DSA-44. Generation 36 used raw Ed25519 keys
+as peer ids. Neither earlier protocol can join a generation 39 connection.
+A coordinated network upgrade can leave the collection descriptors, signing
+keys and signed records unchanged. Moving a collection to new policy roots
+is a separate operation.
+
+Generation 36 added resumable cached RIBLT to generation 35 (a resume flag on RIBLT_ROOT and the new
 RIBLT_RESUME frame, *Resuming a cut-off exchange*), which a generation-35 peer
 would reject as malformed; 35 is refused at the handshake. Generation 35 is
 the accepted semantics of generation 33 minus the two-way Prefix walk of data,
@@ -1930,10 +1946,10 @@ process that opens the pile and names the daemon's key reaches it with nothing
 copied by hand. `trible pile net identity --key KEY` prints `node: <endpoint
 id>` and a `key:` line naming the file and its format; there is no ticket to
 print, since nothing takes one. It loads an existing key file and never creates
-one. For a typed ML-DSA-44 file the endpoint id is the file's handle; an untyped
-legacy Ed25519 file still gets the placeholder endpoint derived from it, which
-is what `net sync` runs on until its configuration is keyed. `net sync` refuses
-a typed key for now and says why. After each pass the
+one. Both encodings of the same Ed25519 key produce the same endpoint id
+and use the original Ed25519 configuration. An ML-DSA-44 key uses its keyed
+configuration. In either case `net sync` runs with the identity shown by
+`net identity`. After each pass the
 daemon prints one plain line on stderr per peer with which at least one
 collection's last push was confirmed or last receive landed whole since the
 previous pass: `reconciled with peer <endpoint id hex>: <n> collections`.

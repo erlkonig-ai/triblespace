@@ -394,10 +394,19 @@ async fn legacy_peer(
     (Peer::with_wiring(store, sender, receiver), endpoint)
 }
 
-/// One connection carries a positive control beside two independent
-/// denials. Only the server starts with the READ grant.
+/// A holder with the existing grant can admit the reader immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_existing_legacy_grant_still_admits_only_its_reader_and_collection() {
+    check_legacy_read(false).await;
+}
+
+/// A recipient may be the only one with a copy of the signed grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_read_grant_initially_held_by_the_reader_only() {
+    check_legacy_read(true).await;
+}
+
+async fn check_legacy_read(reader_only: bool) {
     use triblespace_core::collection::grant_collection_read;
     let owner = SigningKey::from_bytes(&[0x31; 32]);
     let reader = SigningKey::from_bytes(&[0x32; 32]);
@@ -429,9 +438,16 @@ async fn an_existing_legacy_grant_still_admits_only_its_reader_and_collection() 
         }
         all.push([granted, other, restricted]);
     }
-    let [mut left, right] = stores;
+    let [mut left, mut right] = stores;
     let [granted, other, restricted] = all[0];
-    grant_collection_read(&mut left, granted.handle(), &owner, reader.verifying_key()).unwrap();
+    let initial = if reader_only { &mut right } else { &mut left };
+    grant_collection_read(initial, granted.handle(), &owner, reader.verifying_key()).unwrap();
+    assert_eq!(
+        granted
+            .reader_is_admitted(&left.snapshot().unwrap(), reader.verifying_key())
+            .unwrap(),
+        !reader_only
+    );
     let (mut a, ep) = legacy_peer(&owner, left, None).await;
     let (mut b, _) = legacy_peer(&reader, right, Some(&ep)).await;
     for c in [granted, other, restricted] {
@@ -445,7 +461,11 @@ async fn an_existing_legacy_grant_still_admits_only_its_reader_and_collection() 
     tokio::time::sleep(QUIET).await;
     assert!(!holds(&mut b, other.handle()));
     assert!(!holds(&mut b, restricted.handle()));
-    let snapshot = a.store().snapshot().unwrap();
+    let snapshot = if reader_only {
+        b.store().snapshot().unwrap()
+    } else {
+        a.store().snapshot().unwrap()
+    };
     assert!(
         granted
             .reader_is_admitted(&snapshot, reader.verifying_key())
@@ -669,10 +689,28 @@ async fn an_open_read_collection_syncs_fork_to_fork_and_a_restricted_one_does_no
     server.refresh();
     reader.refresh();
 
-    assert!(
-        arrives(&mut reader, &mut [&mut server], open, DEADLINE).await,
-        "the Open-READ collection reaches the ungranted reader"
-    );
+    // The reader already holds its own unadmitted record. Wait for the
+    // server's exact admitted data, not for any record on the collection.
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            server.refresh();
+            reader.refresh();
+            let received = {
+                let snapshot = reader.snapshot().unwrap();
+                Collection::<SimpleArchive>::open(&snapshot, open)
+                    .unwrap()
+                    .admitted(&snapshot)
+                    .unwrap()
+                    .contains(Inline::new([0xA1; 32]))
+            };
+            if received {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the reader did not receive the server's signed record");
     tokio::time::sleep(QUIET).await;
     assert!(
         !holds(&mut reader, closed),
@@ -767,7 +805,16 @@ async fn a_protected_collection_reaches_the_allowed_peer_and_not_the_denied_one(
     }
     assert!(handles.iter().all(|h| *h == handles[0]));
     let protected = handles[0];
-    let [server_store, allowed_store, denied_store] = stores;
+    let [mut server_store, allowed_store, denied_store] = stores;
+    // The denied endpoint's configuration key has a real v5 grant. Its
+    // ML-DSA-44 transport principal cannot use that separate key's vote.
+    triblespace_core::collection::grant_collection_read(
+        &mut server_store,
+        protected,
+        &server_ed,
+        configs[1].verifying_key(),
+    )
+    .unwrap();
 
     let (mut server, server_ep) = peer(server_id, &server_ed, server_store, None).await;
     let (mut allowed, _a) = peer(allowed_id, &configs[0], allowed_store, Some(&server_ep)).await;

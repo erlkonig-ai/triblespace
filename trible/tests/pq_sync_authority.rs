@@ -440,76 +440,110 @@ fn two_typed_ml_dsa_44_cli_sync_daemons_reconcile_over_localhost() {
 }
 
 #[test]
-fn typed_ed25519_stays_refused_by_select_selection_health_and_sync() {
+fn typed_ed25519_uses_the_original_selection_register() {
+    use triblespace_core::collection::selection::config_facts;
     let dir = tempfile::tempdir().unwrap();
-    let pile_path = dir.path().join("scratch.pile");
-    let key_path = dir.path().join("typed-ed25519.key");
-    std::fs::File::create(&pile_path).unwrap();
-    signing_key_file::init_typed(&key_path, SCHEME_ED25519).unwrap();
-    let before = std::fs::read(&pile_path).unwrap();
-    let dummy = hex::encode([0x11u8; 32]);
-
-    for args in [
-        vec!["pile", "net", "select", "--key"],
-        vec!["pile", "net", "selection", "--key"],
-        vec!["pile", "net", "health", "--key"],
-        vec!["pile", "net", "sync", "--duration", "1", "--key"],
+    let pile = dir.path().join("scratch.pile");
+    let key = dir.path().join("typed-ed25519.key");
+    std::fs::File::create(&pile).unwrap();
+    let Signer::Ed25519(signer) = signing_key_file::init_typed(&key, SCHEME_ED25519).unwrap()
+    else {
+        panic!("expected Ed25519");
+    };
+    let before = std::fs::read(&key).unwrap();
+    let c = CollectionHandle::new([0x11; 32]);
+    let hex = hex::encode(c.raw);
+    for (command, selection) in [
+        ("select", Selection::Selected),
+        ("unselect", Selection::Unselected),
     ] {
-        let mut cmd = trible_cmd(&args);
-        cmd.arg(&key_path).arg(&pile_path);
-        if args[2] == "select" {
-            cmd.arg(&dummy);
-        }
-        let out = cmd.output().unwrap();
-        assert!(
-            !out.status.success(),
-            "expected typed Ed25519 to be refused by {:?}",
-            args
-        );
+        trible_cmd(&["pile", "net", command, "--key"])
+            .arg(&key)
+            .arg(&pile)
+            .arg(&hex)
+            .assert()
+            .success();
+        let out = trible_cmd(&["pile", "net", "selection", "--key"])
+            .arg(&key)
+            .arg(&pile)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).contains(&format!("{hex} {command}ed")));
+        let mut p = Pile::open(&pile).unwrap();
+        let facts = config_facts(&p.snapshot().unwrap(), signer.verifying_key()).unwrap();
+        assert_eq!(sync_selection(&facts, c), selection);
+        p.close().unwrap();
     }
-    assert_eq!(
-        std::fs::read(&pile_path).unwrap(),
-        before,
-        "refused typed Ed25519 commands must not touch the pile"
-    );
+    assert_eq!(std::fs::read(&key).unwrap(), before);
 }
 
 #[test]
-fn legacy_ed25519_sync_is_refused_before_binding_or_writing() {
-    // A /38 endpoint runs only as the node's typed ML-DSA-44 key. An untyped
-    // legacy key is refused before anything binds or the pile is opened, and
-    // nothing is derived from it; reading legacy health keeps working (below).
-    let dir = tempfile::tempdir().unwrap();
-    let pile_path = dir.path().join("legacy.pile");
-    let key_path = dir.path().join("legacy.key");
-    std::fs::File::create(&pile_path).unwrap();
-    signing_key_file::init(&key_path).unwrap();
-    let pile_before = std::fs::read(&pile_path).unwrap();
-    let key_before = std::fs::read(&key_path).unwrap();
-
-    let sync = trible_cmd(&[
-        "pile",
-        "net",
-        "sync",
-        "--health",
-        "--bind",
-        "127.0.0.1:0",
-        "--provider-publication-budget",
-        "0",
-        "--duration",
-        "1",
-        "--key",
-    ])
-    .arg(&key_path)
-    .arg(&pile_path)
-    .output()
-    .unwrap();
-    let stderr = text(&sync.stderr);
-    assert!(!sync.status.success(), "legacy sync is refused:\n{stderr}");
-    assert!(stderr.contains("untyped legacy Ed25519"), "{stderr}");
-    assert!(!stderr.contains("node: "), "no endpoint started:\n{stderr}");
-    assert_eq!(std::fs::read(&pile_path).unwrap(), pile_before);
-    assert_eq!(std::fs::read(&key_path).unwrap(), key_before);
+fn ed25519_sync_publishes_the_bound_address_and_health_under_the_same_key() {
+    use triblespace_core::collection::selection::{config_facts, sync_addresses};
+    for typed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("ed.pile");
+        let key = dir.path().join("ed.key");
+        std::fs::File::create(&pile).unwrap();
+        let signer = if typed {
+            signing_key_file::init_typed(&key, SCHEME_ED25519).unwrap()
+        } else {
+            Signer::Ed25519(signing_key_file::init(&key).unwrap())
+        };
+        let handle = hex::encode(signing_key_file::signer_handle(&signer));
+        let Signer::Ed25519(signer) = signer else {
+            panic!("expected Ed25519")
+        };
+        let authority = signer.verifying_key();
+        let before = std::fs::read(&key).unwrap();
+        let sync = trible_cmd(&[
+            "pile",
+            "net",
+            "sync",
+            "--health",
+            "--bind",
+            "127.0.0.1:0",
+            "--provider-publication-budget",
+            "0",
+            "--duration",
+            "1",
+            "--key",
+        ])
+        .arg(&key)
+        .arg(&pile)
+        .output()
+        .unwrap();
+        let stderr = text(&sync.stderr);
+        assert!(sync.status.success(), "{stderr}");
+        assert!(stderr.contains(&format!("node: {handle}")), "{stderr}");
+        let bound: SocketAddr = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("bound: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut p = Pile::open(&pile).unwrap();
+        let facts = config_facts(&p.snapshot().unwrap(), authority).unwrap();
+        assert_eq!(sync_addresses(&facts, authority), BTreeSet::from([bound]));
+        p.close().unwrap();
+        let out = trible_cmd(&["pile", "net", "health", "--key"])
+            .arg(&key)
+            .arg(&pile)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let stdout = text(&out.stdout);
+        assert!(
+            stdout.contains(&format!(
+                "node {}: fresh observation",
+                hex::encode(authority.as_bytes())
+            )),
+            "{stdout}"
+        );
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+    }
 }
 
 #[test]
