@@ -193,6 +193,9 @@ struct LogState {
 struct Shared {
     id: EndpointId,
     service: Option<String>,
+    /// UDP port probed by `opens()`; always `5353` in production, configurable
+    /// in tests to exercise real retry timers on an isolated ephemeral port.
+    probe_port: u16,
     /// Listeners that actually built, paired with the exact `Network` they serve.
     active: RwLock<Vec<(Network, MdnsAddressLookup)>>,
     /// Deduplication state for `info`/`warn` logs emitted by `reconcile`.
@@ -212,12 +215,14 @@ impl Shared {
         let mut log_state = self.log_state.write().expect("log_state lock");
         let id = self.id;
         let service = self.service.as_deref();
+        let probe_port = self.probe_port;
         let all_active = reconcile_entries(
             &mut active,
             candidates,
             &mut log_state.warned,
             |net| {
-                opens(net, 5353).map_err(|(op, error)| format!("mDNS socket {op} failed: {error}"))?;
+                opens(net, probe_port)
+                    .map_err(|(op, error)| format!("mDNS socket {op} failed: {error}"))?;
                 let here = net.addrs.clone();
                 let mut builder = MdnsAddressLookup::builder()
                     .multicast_interfaces_v4(vec![net.on])
@@ -267,9 +272,20 @@ impl LanDiscovery {
         bound: Option<SocketAddr>,
         service: Option<String>,
     ) -> Self {
+        Self::start_with(id, bound, service, RETRY_INTERVAL, 5353).await
+    }
+
+    async fn start_with(
+        id: EndpointId,
+        bound: Option<SocketAddr>,
+        service: Option<String>,
+        retry_interval: Duration,
+        probe_port: u16,
+    ) -> Self {
         let shared = Arc::new(Shared {
             id,
             service,
+            probe_port,
             active: RwLock::default(),
             log_state: RwLock::default(),
             published: RwLock::default(),
@@ -287,7 +303,7 @@ impl LanDiscovery {
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     while !all_active {
-                        tokio::time::sleep(RETRY_INTERVAL).await;
+                        tokio::time::sleep(retry_interval).await;
                         let state = netwatch::interfaces::State::new().await;
                         all_active = shared.reconcile(&candidates(&state, bound));
                     }
@@ -320,7 +336,7 @@ impl LanDiscovery {
                                 }
                                 Err(_) => break,
                             },
-                            _ = tokio::time::sleep(RETRY_INTERVAL) => {
+                            _ = tokio::time::sleep(retry_interval) => {
                                 all_active = shared.reconcile(&candidates(&last_state, bound));
                             }
                         }
@@ -607,5 +623,44 @@ mod tests {
         assert!(active.is_empty());
         assert!(reconcile_entries(&mut active, &present, &mut warned, &mut build, |_| {}));
         assert_eq!(active, vec![(present[0].clone(), 2)]);
+    }
+
+    /// Live async timer recovery on `LanDiscovery`: when startup `opens()` fails
+    /// on an exclusively held port, `follow`'s retry timer recovers automatically
+    /// after the port is released without calling `reconcile` or changing interfaces,
+    /// republishing the previously published `EndpointData` over real loopback mDNS.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follow_timer_recovers_and_republishes_without_interface_change() {
+        let loopback = Some("127.0.0.1:0".parse().unwrap());
+        let id = |seed: u8| SecretKey::from_bytes(&[seed; 32]).endpoint_id();
+        let service = Some(format!("tribles-lan-retry-{}", std::process::id()));
+        let here = LanDiscovery::start(id(11), loopback, service.clone()).await;
+
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blocked_port = held.local_addr().unwrap().port();
+        let there = LanDiscovery::start_with(
+            id(12),
+            loopback,
+            service,
+            Duration::from_millis(50),
+            blocked_port,
+        )
+        .await;
+        assert!(
+            there.shared.active.read().unwrap().is_empty(),
+            "startup must fail opens() while ephemeral probe port is exclusively held"
+        );
+
+        let local = EndpointData::from_iter([TransportAddr::Ip("127.0.0.1:4722".parse().unwrap())]);
+        there.publish(&local);
+        assert!(
+            there.shared.active.read().unwrap().is_empty(),
+            "publish before recovery must retain data without building listeners"
+        );
+
+        // Release the blocked port without touching interfaces or calling reconcile.
+        drop(held);
+        assert_eq!(finds(&here, id(12)).await, Some(local));
+        assert_eq!(there.shared.active.read().unwrap().len(), 1);
     }
 }
