@@ -40,7 +40,7 @@ pub(super) enum NodeSigner {
 impl NodeSigner {
     fn from_loaded(path: &Path, key: LoadedKey) -> Result<(Self, SyncAuthority)> {
         match key {
-            LoadedKey::Legacy(key) => {
+            LoadedKey::Legacy(key) | LoadedKey::Typed(Signer::Ed25519(key)) => {
                 let authority = SyncAuthority::legacy(key.verifying_key());
                 Ok((Self::Legacy(key), authority))
             }
@@ -123,12 +123,9 @@ impl From<ReplicationArg> for ReplicationMode {
 pub enum Command {
     /// Show this node's network identity and which key file it comes from.
     ///
-    /// Loads the existing key file once and never creates one. A typed
-    /// ML-DSA-44 file is the endpoint's own key, so `node:` is the file's
-    /// handle as `trible pile signing-key show` prints it. An untyped legacy
-    /// Ed25519 file, or a typed Ed25519 one, names no endpoint: the command
-    /// refuses it, names the command that provisions an ML-DSA-44 key and the
-    /// explicit migration, and leaves the file as it was.
+    /// Loads the existing key file once and never creates one. The endpoint
+    /// is the handle of its typed public key. An untyped legacy Ed25519
+    /// file and its typed encoding name the same /39 endpoint.
     Identity {
         /// Path to the node's signing key.
         #[arg(long)]
@@ -592,14 +589,9 @@ fn load_node_key(path: &Path, missing: MissingKey) -> Result<LoadedKey> {
     })
 }
 
-/// The endpoint identity of the node whose key file at `path` loaded as
-/// `key`: a typed ML-DSA-44 key is the endpoint's own key pair, so the
-/// endpoint id is the handle core computes for the file. Any other key, an
-/// untyped legacy Ed25519 file included, is no endpoint and is refused with
-/// the migration diagnostic of
-/// [`triblespace_net::identity::refuse_non_endpoint_key`].
-fn node_endpoint(path: &Path, key: LoadedKey) -> Result<iroh_base::MlDsa44SecretKey> {
-    triblespace_net::identity::endpoint_identity_of_loaded(path, key)
+/// Use the writer’s existing key and its authenticated typed handle.
+fn node_endpoint(path: &Path, key: LoadedKey) -> Result<iroh_base::Identity> {
+    triblespace_net::identity::sync_identity_of_loaded(path, key)
 }
 
 /// One line naming what the node key file is and how its endpoint follows.
@@ -840,9 +832,6 @@ fn run_sync(
     let provider_publication_budget = config.provider_publication_budget;
     let key_path = signing_key_file::resolve_path(key_path.as_deref(), &pile_path);
     let loaded = load_node_key(&key_path, MissingKey::ReportOnly)?;
-    // A /38 endpoint runs only as the node's typed ML-DSA-44 key: any other
-    // key is refused here, before anything binds or the pile is opened.
-    triblespace_net::identity::refuse_non_endpoint_key(&key_path, &loaded)?;
     let (signer, authority) = NodeSigner::from_loaded(&key_path, loaded)?;
     let endpoint = match &signer {
         NodeSigner::Legacy(key) => node_endpoint(&key_path, LoadedKey::Legacy(key.clone()))?,

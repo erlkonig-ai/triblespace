@@ -612,7 +612,7 @@ impl<R> StoreSnapshot<R> {
         &self.grants
     }
 
-    /// This node's transport id: the `/38` handle of the key its endpoint
+    /// This node's transport id: the `/39` handle of the key its endpoint
     /// authenticates, which peers dial and admit it by. Never used for grant
     /// participation.
     pub(crate) fn local(&self) -> PeerId {
@@ -626,10 +626,9 @@ impl<R> StoreSnapshot<R> {
     /// identity whose participation in a grant is this node's own: a grant
     /// that names it names this node.
     ///
-    /// It is not the transport id ([`local`](Self::local)), and no `/38`
-    /// peer is ever aliased to it. It never admits a peer, is never dialled
-    /// (it is excluded from the candidates as this node itself), and an
-    /// ML-DSA-44 transport key never takes part in a v5 grant through it.
+    /// For an Ed25519 endpoint using its own legacy configuration this is
+    /// also its transport handle. A different endpoint never inherits the
+    /// configuration key’s access through this field.
     pub(crate) fn authority_handle(&self) -> PeerId {
         self.authority_handle
     }
@@ -1154,7 +1153,7 @@ pub async fn run_host<T: Transport, R>(
 /// whose pile is configured under `authority`. `daemon_addresses` are the
 /// addresses [`PeerConfig::daemon`] recorded in the pile's configuration.
 pub fn spawn<R>(
-    identity: iroh::MlDsa44SecretKey,
+    identity: impl Into<iroh::Identity>,
     authority: impl Into<SyncAuthority>,
     config: PeerConfig,
     daemon_addresses: Vec<SocketAddr>,
@@ -1162,6 +1161,7 @@ pub fn spawn<R>(
 where
     R: BlobStoreGet + Clone + Send + Sync + 'static,
 {
+    let identity = identity.into();
     let (sender, receiver, wiring) = wire(identity.endpoint_id(), authority);
     let started = start(identity, config, daemon_addresses, wiring)?;
     Ok((sender, receiver, started))
@@ -1172,7 +1172,7 @@ where
 /// Separating this boundary from [`wire`] lets a local store defer the thread,
 /// runtime, endpoint, and discovery services until a live acquisition needs them.
 pub(crate) fn start<R>(
-    identity: iroh::MlDsa44SecretKey,
+    identity: iroh::Identity,
     config: PeerConfig,
     daemon_addresses: Vec<SocketAddr>,
     wiring: HostWiring<R>,

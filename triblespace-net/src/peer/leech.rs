@@ -68,11 +68,11 @@ where
     }
 
     /// Attach lazy exact acquisition without starting a host or serving the
-    /// pile. The endpoint authenticates with the ML-DSA-44 `identity`; the
+    /// pile. The endpoint authenticates with the typed `identity`; the
     /// pile is configured under `authority`.
     pub fn lazy(
         store: S,
-        identity: iroh::MlDsa44SecretKey,
+        identity: impl Into<iroh::Identity>,
         authority: impl Into<host::SyncAuthority>,
         config: PeerConfig,
     ) -> Self {

@@ -1,17 +1,4 @@
-//! The CLI's sync identity on the private `/38` line: what `trible pile net
-//! identity` and `trible pile net sync` make of the key file they are given.
-//!
-//! A typed ML-DSA-44 key file names one endpoint: the handle core's loader
-//! computes for it, which is the id Net's `endpoint_identity_of` gives the
-//! same loaded key. An untyped legacy file is recognised by its exact shape
-//! and keeps the line's labelled placeholder derivation, the only path
-//! `net sync` can run on while its configuration, health and telemetry are
-//! still Ed25519. `net sync` refuses a typed key rather than start a daemon
-//! that cannot read its own selection.
-//!
-//! Scratch key files and scratch piles only, and every command runs with an
-//! empty environment, so no `TRIBLESPACE_KEY`, `PILE` or `PERSONA` of the
-//! caller reaches it.
+//! /39 sync identity comes from the existing key file.
 
 use std::path::Path;
 
@@ -110,48 +97,15 @@ fn identity_never_creates_a_key() {
 }
 
 #[test]
-fn a_typed_key_of_another_scheme_is_no_endpoint() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("typed-ed25519.key");
-    signing_key_file::init_typed(&path, SCHEME_ED25519).unwrap();
-
-    let output = identity(&path);
-    assert!(
-        !output.status.success(),
-        "stdout:\n{}",
-        text(&output.stdout)
-    );
-    let stderr = text(&output.stderr);
-    assert!(stderr.contains(&path.display().to_string()), "{stderr}");
-    assert!(stderr.contains("ML-DSA-44"), "{stderr}");
-}
-
-#[test]
-fn sync_refuses_a_typed_key_of_an_unsupported_scheme() {
-    let directory = tempfile::tempdir().unwrap();
-    let pile = directory.path().join("scratch.pile");
-    std::fs::File::create(&pile).unwrap();
-    let path = directory.path().join("typed-ed25519.key");
-    signing_key_file::init_typed(&path, SCHEME_ED25519).unwrap();
-    let pile_before = std::fs::read(&pile).unwrap();
-
-    let output = trible(
-        &["pile", "net", "sync", "--duration", "1", "--key"],
-        &[&path, &pile],
-    );
-    assert!(
-        !output.status.success(),
-        "stdout:\n{}",
-        text(&output.stdout)
-    );
-    let stderr = text(&output.stderr);
-    assert!(stderr.contains(&path.display().to_string()), "{stderr}");
-    assert!(stderr.contains("ML-DSA-44"), "{stderr}");
-    assert!(!stderr.contains("node: "), "no endpoint started; {stderr}");
+fn typed_ed25519_uses_the_existing_key_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("typed-ed25519.key");
+    let key = signing_key_file::init_typed(&path, SCHEME_ED25519).unwrap();
+    let out = identity(&path);
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(
-        std::fs::read(&pile).unwrap(),
-        pile_before,
-        "the pile is untouched"
+        node_line(&out),
+        hex::encode(signing_key_file::signer_handle(&key))
     );
 }
 

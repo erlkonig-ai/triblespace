@@ -1,4 +1,4 @@
-//! One ML-DSA-44 key file is one host on `/triblespace/pile-sync/38`: the key
+//! One ML-DSA-44 key file is one host on `/triblespace/pile-sync/39`: the key
 //! its pile writer signs keyed records with is the key its endpoint
 //! authenticates with, so a reader sees one handle three times -- in the key
 //! file, as the claim's author, and as the authenticated remote id of the
@@ -106,7 +106,7 @@ fn ip_addr(ep: &Endpoint) -> EndpointAddr {
     EndpointAddr::from_parts(ep.id(), ep.bound_sockets().into_iter().map(TransportAddr::Ip))
 }
 
-/// A host on loopback over the `/38` adapter, its pile configured under
+/// A host on loopback over the `/39` adapter, its pile configured under
 /// `config`, first dialling `daemon`, whose address it is told. It publishes
 /// no DHT provider records.
 fn bring_up(
@@ -267,9 +267,9 @@ fn a_key_file_loaded_by_core_and_by_the_fork_names_one_endpoint() {
     assert_eq!(net.endpoint_id().as_bytes(), &created);
 }
 
-/// Net refuses an endpoint identity from a typed key of another scheme.
+/// The ML-only loader still refuses an Ed25519 key.
 #[test]
-fn an_endpoint_identity_needs_an_ml_dsa_44_key() {
+fn the_ml_only_loader_needs_an_ml_dsa_44_key() {
     let ed = Signer::Ed25519(SigningKey::from_bytes(&[0x3E; 32]));
     assert!(endpoint_identity_of(ed).is_err());
 }

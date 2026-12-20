@@ -1323,7 +1323,7 @@ fn a_previous_generation_peer_is_refused() {
         let server_id = triblespace_net::transport::sim::peer_id(&server_key);
         assert_eq!(
             triblespace_net::protocol::PILE_SYNC_ALPN,
-            b"/triblespace/pile-sync/38"
+            b"/triblespace/pile-sync/39"
         );
         let current = client
             .transport
@@ -1338,6 +1338,9 @@ fn a_previous_generation_peer_is_refused() {
         .expect("the current generation answers");
         assert!(answer.is_ok(), "{answer:?}");
         for previous in [
+            b"/triblespace/pile-sync/38",
+            b"/triblespace/pile-sync/37",
+            b"/triblespace/pile-sync/36",
             b"/triblespace/pile-sync/35",
             b"/triblespace/pile-sync/34",
             b"/triblespace/pile-sync/33",

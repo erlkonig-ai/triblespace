@@ -74,7 +74,10 @@ use crate::transport::PeerId;
 /// key, so the two refuse each other at the handshake: no alias, no fallback.
 /// Generation 37 was the superseded application-proof experiment. The ALPN
 /// grants nothing; each collection action is still decided by its policy.
-pub const PILE_SYNC_ALPN: &[u8] = b"/triblespace/pile-sync/38";
+/// Generation 39 authenticates both Ed25519 and ML-DSA-44 by typed key
+/// handle. The key scheme selects its own collection evidence. Generation
+/// 38 stays separate, with no protocol fallback.
+pub const PILE_SYNC_ALPN: &[u8] = b"/triblespace/pile-sync/39";
 
 // Stream type tags — first byte on each stream, read before any admission
 // permit is taken. An unknown tag resets only its own stream.

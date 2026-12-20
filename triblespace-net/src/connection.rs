@@ -1709,8 +1709,10 @@ mod tests {
             .handle();
         store.put::<SimpleArchive, _>(definition).unwrap();
         let admitted = |store: &mut MemoryRepo| {
+            let snapshot = store.snapshot().unwrap();
+            let evidence = crate::collection_activation::collection_authorization_evidence(&snapshot, collection).unwrap();
             matches!(
-                admits(&store.snapshot().unwrap(), collection, right.id, false, &[]),
+                admits(&snapshot, &evidence, right.id, false, &[]),
                 QuorumOutcome::Met
             )
         };

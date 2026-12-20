@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Sync generation 39 authenticates Ed25519 and ML-DSA-44 endpoints by typed key
+  handle. Existing Ed25519 collections keep their records and permissions.
+  Every peer must speak generation 39 before it can join this network.
+
 - Non-collection resources can use ML-DSA-44 quorum admission with a
   caller-supplied restriction on the binding and each verified grant.
 

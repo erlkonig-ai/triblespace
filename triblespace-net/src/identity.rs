@@ -1,17 +1,32 @@
 //! Node identity management.
 //!
-//! A /38 node runs as one provisioned key: its typed ML-DSA-44 key file. The
-//! endpoint authenticates with that very key pair, so the node is named on the
-//! network by that key's handle ([`load_endpoint_identity`]). An untyped
-//! legacy Ed25519 file or a typed Ed25519 file is no endpoint identity: it is
-//! refused with a diagnostic that names the supported key and explicit
-//! migration. Nothing here derives a key from another, replaces a key or
-//! generates one.
+//! Generation 39 uses the node’s provisioned identity for both supported
+//! schemes. Use `sync_identity_of_loaded` for dual-scheme sync. The ML-only
+//! loaders below remain strict for callers requiring a switched key layout.
 
 use anyhow::{Result, anyhow};
 #[cfg(any(test, feature = "sim"))]
 use ed25519_dalek::SigningKey;
 use std::path::Path;
+
+/// Use the same credential for sync as for the local record writer.
+/// Both file encodings of Ed25519 yield the same typed endpoint handle.
+/// This never provisions or converts a key. Callers must first settle the
+/// node's key layout, including any interrupted rotation.
+pub fn sync_identity_of_loaded(
+    path: &Path,
+    key: triblespace_core::signing_key_file::LoadedKey,
+) -> Result<iroh::Identity> {
+    use triblespace_core::{signing::Signer, signing_key_file::LoadedKey};
+    match key {
+        LoadedKey::Legacy(key) | LoadedKey::Typed(Signer::Ed25519(key)) => {
+            Ok(iroh::SecretKey::from_bytes(&key.to_bytes()).into())
+        }
+        LoadedKey::Typed(signer) => endpoint_identity_of(signer)
+            .map(Into::into)
+            .map_err(|error| anyhow!("signing-key file {}: {error}", path.display())),
+    }
+}
 
 /// The ML-DSA-44 endpoint identity of the node whose typed key file holds
 /// `signer`, as triblespace-core loaded it (`signing_key_file::load_any` or

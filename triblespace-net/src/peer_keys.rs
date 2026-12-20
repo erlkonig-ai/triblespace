@@ -13,7 +13,7 @@
 //! keys arrive; the bound applies to the keys no connection pins.
 //! Holding a public key confers nothing. What binds a connection to a handle
 //! is the transport's authentication of `remote_id`, and what admits it is
-//! triblespace-core's [`decide_authenticated_peer`] on the exact collection
+//! the collection policy for the authenticated scheme, exact collection
 //! and action.
 
 use std::collections::HashMap;
@@ -26,7 +26,7 @@ use triblespace_core::blob::{Blob, BlobEncoding, TryFromBlob};
 use triblespace_core::capability::QuorumOutcome;
 use triblespace_core::capability::keyed::KeyedCapabilityProof;
 use triblespace_core::collection::successor::{AdmissionDependency, decide_authenticated_peer};
-use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionHandle};
+use triblespace_core::collection::{ACTION_READ, ACTION_WRITE};
 use triblespace_core::inline::encodings::hash::Handle;
 use triblespace_core::inline::{Inline, InlineEncoding};
 use triblespace_core::repo::BlobStoreGet;
@@ -116,29 +116,57 @@ pub(crate) fn ed25519_handle(key: &ed25519_dalek::VerifyingKey) -> PeerId {
         .raw
 }
 
-/// Whether `peer` may READ (or WRITE) `collection`: triblespace-core's
-/// [`decide_authenticated_peer`] on that exact collection and action, with the
+/// Whether the authenticated peer may READ or WRITE this collection.
+/// Core evaluates only the policy for the requested action, with the
 /// peer's authenticated key read beside `reader`. Only `Met` admits.
 ///
 /// `keyed` is every keyed proof the caller counts: the ones its observation
 /// pinned, and on a peering the ones the peer presented for C
 /// ([`crate::peering::admits`]). Core filters them by exact resource and
-/// subject; this adds no decision of its own. v5 Ed25519 proofs name keys,
-/// not handles, and add nothing. An undecided outcome names the blobs whose
+/// subject. Ed25519 peers use the v5 proofs held in the collection’s
+/// own authorization evidence. The two policy paths never share votes.
+/// An undecided outcome names the blobs whose
 /// arrival could change it, as raw handles: the descriptor, capability
 /// definitions, keys and signatures a proof needs.
 pub(crate) fn admits<R: BlobStoreGet>(
     reader: &R,
-    collection: CollectionHandle,
+    evidence: &crate::collection_activation::CollectionAuthorizationEvidencePatch,
     peer: PeerId,
     write: bool,
     keyed: &[KeyedCapabilityProof],
 ) -> QuorumOutcome<RawHash> {
+    // A v5 grant names a public key. Only the authenticated typed blob can
+    // supply that key. No handle is ever parsed as an Ed25519 public key.
+    let key = key(&peer);
+    if let Some(blob) = &key {
+        let Ok(parsed) = triblespace_core::signing::PublicKey::try_from_blob(blob.clone()) else {
+            return QuorumOutcome::Unmet;
+        };
+        if parsed.scheme() == SCHEME_ED25519.raw() {
+            if parsed.validate().is_err() {
+                return QuorumOutcome::Unmet;
+            }
+            let Ok(subject) = ed25519_dalek::VerifyingKey::try_from(parsed.key_bytes()) else {
+                return QuorumOutcome::Unmet;
+            };
+            let proofs = evidence.proofs().cloned().collect::<Vec<_>>();
+            let decision = if write {
+                evidence.writer_is_admitted_by(reader, subject, &proofs)
+            } else {
+                evidence.reader_is_admitted_by(reader, subject, &proofs)
+            };
+            return match decision {
+                QuorumOutcome::Met => QuorumOutcome::Met,
+                QuorumOutcome::Unmet => QuorumOutcome::Unmet,
+                QuorumOutcome::Undefined(missing) => QuorumOutcome::Undefined(
+                    missing.into_iter().map(|definition| definition.raw).collect(),
+                ),
+            };
+        }
+    }
+    let collection = evidence.collection();
     let action = if write { ACTION_WRITE } else { ACTION_READ };
-    let reader = WithKey {
-        reader,
-        key: key(&peer),
-    };
+    let reader = WithKey { reader, key };
     match decide_authenticated_peer(&reader, collection, Inline::new(peer), action, keyed) {
         QuorumOutcome::Met => QuorumOutcome::Met,
         QuorumOutcome::Unmet => QuorumOutcome::Unmet,

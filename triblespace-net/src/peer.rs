@@ -565,11 +565,11 @@ where
     S::Snapshot: StoreRead + BlobChildren + HeldRead + KeyedProofRead + KeyedCommitRead,
 {
     /// Spawn a production host whose endpoint authenticates with the
-    /// ML-DSA-44 `identity` and whose pile is configured under `authority`.
+    /// typed `identity` and whose pile is configured under `authority`.
     /// No team scope or connection proof exists.
     pub fn new(
         mut store: S,
-        identity: iroh::MlDsa44SecretKey,
+        identity: impl Into<iroh::Identity>,
         authority: impl Into<host::SyncAuthority>,
         config: PeerConfig,
     ) -> Result<Self, PeerOpenError> {
@@ -595,10 +595,11 @@ where
     /// implicitly creates a durable WANT.
     pub fn lazy(
         store: S,
-        identity: iroh::MlDsa44SecretKey,
+        identity: impl Into<iroh::Identity>,
         authority: impl Into<host::SyncAuthority>,
         config: PeerConfig,
     ) -> Self {
+        let identity = identity.into();
         let (sender, receiver, wiring) = host::wire(identity.endpoint_id(), authority);
         let store = Arc::new(Mutex::new(Some(store)));
         let pile = Arc::downgrade(&store);

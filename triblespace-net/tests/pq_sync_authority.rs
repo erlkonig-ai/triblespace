@@ -7,7 +7,7 @@
 //! 2. `health_record::Recorder::new_keyed`, `health_record::keyed_collection_descriptor`,
 //!    `telemetry::sync::Publisher::open_keyed` (admission + refusal + keyed COMMIT),
 //!    and `telemetry::observe` reading both keyed `endpoint_key` and legacy `endpoint`.
-//! 3. End-to-end two-node loopback sync over `/38` with `SyncAuthority::keyed`
+//! 3. End-to-end two-node loopback sync over `/39` with `SyncAuthority::keyed`
 //!    and ZERO Ed25519 keys anywhere on the path.
 
 use std::collections::BTreeSet;
@@ -447,7 +447,7 @@ async fn two_keyed_authority_peers_sync_with_zero_ed25519_keys() {
     peer_a.into_store().close().unwrap();
 }
 
-/// End-to-end `/38` keyed DERIVE qualification (ORDER.md §4.4 / C0):
+/// End-to-end `/39` keyed DERIVE qualification (ORDER.md §4.4 / C0):
 /// - Pure ML-DSA-44 successor source and derived target (ZERO Ed25519 keys).
 /// - Delegated ML-DSA-44 WRITE grant on `target` (root -> author); unadmitted
 ///   producer holds READ on both and WRITE on `source` ONLY (never `target`).
@@ -461,7 +461,7 @@ async fn two_keyed_authority_peers_sync_with_zero_ed25519_keys() {
 ///       or `collection().view()`, leaves `underived == 2`, and is still
 ///       excluded after cold reopen on the second holder.
 /// - Authorized derivation via real `backfill_derived_keyed_with` derives both
-///   source facts (own + cross-author), replicates over `/38` sync to cold
+///   source facts (own + cross-author), replicates over `/39` sync to cold
 ///   second holder `reader`, and after closing and reopening cold on `reader`
 ///   achieves 2/2 derived coverage (`underived == 0`) and exact query hits
 ///   with zero legacy records.
@@ -777,7 +777,7 @@ async fn keyed_derive_from_successor_source_replicates_to_cold_holder_and_reject
         p.close().unwrap();
     }
 
-    // Pure `/38` loopback sync (ZERO Ed25519 keys) replicating `source` and `target`
+    // Pure `/39` loopback sync (ZERO Ed25519 keys) replicating `source` and `target`
     // (including the delegated ML-DSA-44 WRITE grant proof + KeyedCommits + KeyedDerives + blobs).
     let ep_a = loopback_endpoint(load_typed(&author_key_path)).await;
     let harness_a = bind_with_endpoint(ep_a.clone()).await;
@@ -866,7 +866,7 @@ async fn keyed_derive_from_successor_source_replicates_to_cold_holder_and_reject
         assert_eq!(
             snap.records().unwrap().count(),
             0,
-            "pure /38 keyed DERIVE path must contain zero legacy CollectionRecords"
+            "pure /39 keyed DERIVE path must contain zero legacy CollectionRecords"
         );
         let src_col = Collection::<SimpleArchive>::open(&snap, source_handle).unwrap();
         let tgt_col = Collection::<SimpleArchive>::open(&snap, target_handle).unwrap();

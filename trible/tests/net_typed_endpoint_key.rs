@@ -1,11 +1,4 @@
-//! A production /38 endpoint runs as the node's own typed ML-DSA-44 key.
-//!
-//! `net sync` refuses an untyped legacy Ed25519 file and a typed Ed25519 file
-//! before it binds anything and before it writes to the pile, and its
-//! diagnostic names the command that makes the supported key and the explicit
-//! migration. Nothing is derived, replaced or generated. `net identity` keeps
-//! inspecting a legacy file, and says it is no endpoint.
-use std::path::{Path, PathBuf};
+//! /39 authenticates both key schemes without converting their files.
 use std::process::{Command, Output};
 
 use triblespace_core::signing::SCHEME_ED25519;
@@ -24,80 +17,6 @@ fn trible(args: &[&str]) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn listing(dir: &Path) -> Vec<PathBuf> {
-    let mut names: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    names.sort();
-    names
-}
-
-/// `net sync` with the key at `key` on an empty pile beside it: refused, with
-/// the pile, the key and the directory exactly as they were.
-fn sync_is_refused(dir: &Path, key: &Path) -> String {
-    let pile = dir.join("node.pile");
-    std::fs::File::create(&pile).unwrap();
-    let pile_before = std::fs::read(&pile).unwrap();
-    let key_before = std::fs::read(key).unwrap();
-    let files_before = listing(dir);
-    let output = trible(&[
-        "pile",
-        "net",
-        "sync",
-        pile.to_str().unwrap(),
-        "--key",
-        key.to_str().unwrap(),
-        "--bind",
-        "127.0.0.1:0",
-        "--provider-publication-budget",
-        "0",
-        "--duration",
-        "2",
-    ]);
-    let stderr = text(&output.stderr);
-    let stdout = text(&output.stdout);
-    println!("stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(!output.status.success(), "refused; stderr:\n{stderr}");
-    assert!(
-        !stderr.contains("bound:") && !stdout.contains("bound:"),
-        "refused before binding:\n{stderr}"
-    );
-    assert_eq!(std::fs::read(&pile).unwrap(), pile_before, "no pile write");
-    assert_eq!(
-        std::fs::read(key).unwrap(),
-        key_before,
-        "the key is unchanged"
-    );
-    assert_eq!(listing(dir), files_before, "nothing is created or renamed");
-    assert!(
-        stderr.contains("trible pile signing-key init --scheme ml-dsa-44"),
-        "names the command that makes the supported key:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("migrat"),
-        "points at explicit migration:\n{stderr}"
-    );
-    stderr
-}
-
-#[test]
-fn net_sync_refuses_an_untyped_legacy_key_before_binding_or_writing() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("self.key");
-    signing_key_file::init(&key).unwrap();
-    let stderr = sync_is_refused(dir.path(), &key);
-    assert!(stderr.contains("untyped legacy Ed25519"), "{stderr}");
-}
-
-#[test]
-fn net_sync_refuses_a_typed_ed25519_key_before_binding_or_writing() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("self.key");
-    signing_key_file::init_typed(&key, SCHEME_ED25519).unwrap();
-    sync_is_refused(dir.path(), &key);
 }
 
 #[test]
@@ -128,53 +47,79 @@ fn the_key_signing_key_init_makes_is_the_endpoint_net_identity_names() {
 }
 
 #[test]
-fn net_identity_names_no_endpoint_for_a_legacy_key_and_signing_key_show_still_reads_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("self.key");
-    let legacy = signing_key_file::init(&key).unwrap();
-    let before = std::fs::read(&key).unwrap();
-    let output = trible(&["pile", "net", "identity", "--key", key.to_str().unwrap()]);
-    let stdout = text(&output.stdout);
-    let stderr = text(&output.stderr);
-    println!("{stdout}\n{stderr}");
-    assert!(!output.status.success(), "no endpoint: {stdout}");
-    assert!(!stdout.contains("node: "), "no derived endpoint: {stdout}");
-    assert!(stderr.contains("untyped legacy Ed25519"), "{stderr}");
-    assert!(
-        stderr.contains("trible pile signing-key init --scheme ml-dsa-44"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("migrat"), "{stderr}");
-    assert_eq!(std::fs::read(&key).unwrap(), before);
-
-    // Offline inspection of the legacy key keeps working.
-    let show = trible(&[
-        "pile",
-        "signing-key",
-        "show",
-        "--legacy-ed25519",
-        key.to_str().unwrap(),
-    ]);
-    let shown = text(&show.stdout);
-    assert!(show.status.success(), "{}", text(&show.stderr));
-    assert!(
-        shown
-            .to_uppercase()
-            .contains(&hex::encode_upper(legacy.verifying_key().to_bytes())),
-        "{shown}"
-    );
-    assert_eq!(std::fs::read(&key).unwrap(), before);
+fn sync_and_identity_preserve_both_ed25519_encodings() {
+    for typed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("self.key");
+        let pile = dir.path().join("node.pile");
+        std::fs::File::create(&pile).unwrap();
+        let signer = if typed {
+            signing_key_file::init_typed(&key, SCHEME_ED25519).unwrap()
+        } else {
+            triblespace_core::signing::Signer::Ed25519(signing_key_file::init(&key).unwrap())
+        };
+        let expected = hex::encode(signing_key_file::signer_handle(&signer));
+        let before = std::fs::read(&key).unwrap();
+        let path = key.to_str().unwrap();
+        let identity = trible(&["pile", "net", "identity", "--key", path]);
+        assert!(identity.status.success(), "{}", text(&identity.stderr));
+        assert!(text(&identity.stdout).contains(&format!("node: {expected}")));
+        let output = trible(&[
+            "pile",
+            "net",
+            "sync",
+            pile.to_str().unwrap(),
+            "--key",
+            path,
+            "--bind",
+            "127.0.0.1:0",
+            "--provider-publication-budget",
+            "0",
+            "--duration",
+            "1",
+        ]);
+        let stderr = text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains(&format!("node: {expected}")), "{stderr}");
+        if !typed {
+            let shown = trible(&["pile", "signing-key", "show", "--legacy-ed25519", path]);
+            assert!(shown.status.success());
+            let raw = signing_key_file::load_existing(&key)
+                .unwrap()
+                .verifying_key()
+                .to_bytes();
+            assert!(
+                text(&shown.stdout)
+                    .to_lowercase()
+                    .contains(&hex::encode(raw))
+            );
+            assert_ne!(expected, hex::encode(raw));
+        }
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+    }
 }
 
 #[test]
-fn net_identity_help_describes_the_refusal_not_a_derivation() {
-    let output = trible(&["pile", "net", "identity", "--help"]);
-    let help = text(&output.stdout);
-    assert!(output.status.success(), "{}", text(&output.stderr));
-    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(!flat.contains("placeholder"), "no derivation remains: {flat}");
-    assert!(!flat.contains("derivation"), "no derivation remains: {flat}");
-    assert!(flat.contains("untyped legacy Ed25519"), "{flat}");
-    assert!(flat.contains("refuse"), "says it refuses a legacy key: {flat}");
-    assert!(flat.contains("no endpoint"), "{flat}");
+fn a_malformed_identity_never_binds_or_changes_the_pile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("self.key");
+    let pile = dir.path().join("node.pile");
+    std::fs::write(&path, b"not a key").unwrap();
+    std::fs::File::create(&pile).unwrap();
+    let out = trible(&[
+        "pile",
+        "net",
+        "sync",
+        pile.to_str().unwrap(),
+        "--key",
+        path.to_str().unwrap(),
+        "--duration",
+        "1",
+        "--bind",
+        "127.0.0.1:0",
+    ]);
+    assert!(!out.status.success());
+    assert!(!text(&out.stderr).contains("bound:"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a key");
+    assert_eq!(std::fs::metadata(pile).unwrap().len(), 0);
 }

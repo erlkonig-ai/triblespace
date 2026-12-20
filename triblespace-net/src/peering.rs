@@ -279,7 +279,7 @@ pub(crate) fn admits(
     );
     crate::peer_keys::admits(
         reader,
-        collection.repair().collection(),
+        collection.repair().authorization_evidence(),
         peer,
         write,
         &proofs,
@@ -421,9 +421,8 @@ fn wanted(
 /// owner would otherwise make the node a candidate of its own. Blobs are read
 /// from `reader`.
 ///
-/// Until v6 keyed records are stored, every record-derived candidate is an
-/// Ed25519 key handle, which the ML-DSA-44-only sync transport refuses: such
-/// candidates rank and are dialled, and fail authentication.
+/// V5 record-derived candidates are reached by their typed Ed25519 handle.
+/// They still need a live authenticated connection and collection permission.
 ///
 /// C's descriptor adds the roots of its ML-DSA-44 quorum bindings
 /// (`successor::ml_dsa_44_quorum_roots`) to the first two tiers, beside the
