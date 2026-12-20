@@ -19,6 +19,8 @@ netwatch = "=0.19.1"
 # re-add it (N0 pkarr+DNS preset + mDNS cover our local/LAN use; staying
 # on the well-supported path).
 iroh-mdns-address-lookup = "0.4"
+# Opens the mDNS socket as swarm-discovery does, to know beforehand that it can.
+socket2 = { version = "0.6", features = ["all"] }
 url = "2"
 anyhow = "1"
 anybytes = { version = "0.20.3", features = ["zerocopy", "mmap", "bytes"], path = "../../anybytes" }
