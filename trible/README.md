@@ -263,6 +263,11 @@ with the encoding and mapping-algorithm descriptions.
   Check the resulting handle against the intended policy before adoption.
   Initialization copies no commits or grants and changes no workspace or
   sync selections. Repeating the same initialization is idempotent.
+- `pile collection init-plan <PILE> <PLAN> [--apply]` registers many keyed
+  roots (`config` and `like` directives, with optional `key <alias> <hex>`
+  bindings and `-> <expected_handle>` assertions) in one open of the pile.
+  Dry-run by default; validates every directive, key, source descriptor and
+  expected handle before writing anything.
 - `pile collection list [--metadata] <PILE>` — one row per distinct collection the pile's commit / merge / derive records reference, with the decoded name/source anchor, READ and WRITE policies, representation, and mapping algorithm (known representation and algorithm ids are named). Pass `--metadata` for per-collection record counts and the descriptor blob's size and storage timestamp.
 - `pile collection show <PILE> <HANDLE>` — decode one descriptor, its anchor,
   READ and WRITE policies, representation, mapping, and referencing record
