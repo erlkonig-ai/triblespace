@@ -294,8 +294,17 @@ impl PileFileSnapshot {
         &self,
         resource: CapabilityResource,
     ) -> Result<Vec<KeyedCapabilityProof>, ReadError> {
+        self.keyed_proofs_in(&self.keyed_frames, resource)
+    }
+
+    fn keyed_proofs_in(
+        &self,
+        frames: &KeyedFrameIndex,
+        resource: CapabilityResource,
+    ) -> Result<Vec<KeyedCapabilityProof>, ReadError> {
         let mut proofs = BTreeMap::new(); // This read only, keyed by exact proof identity.
-        self.visit_keyed_bodies(
+        self.visit_keyed_bodies_in(
+            frames,
             KeyedFrameKind::Proof,
             resource.as_bytes(),
             |offset, body| {
@@ -391,8 +400,18 @@ impl PileFileSnapshot {
         collection: CollectionHandle,
         decode: impl Fn(&[u8; N]) -> Result<T, crate::collection::RecordDecodeError>,
     ) -> Result<Vec<T>, ReadError> {
+        self.read_keyed_records_in(&self.keyed_frames, kind, collection, decode)
+    }
+
+    fn read_keyed_records_in<const N: usize, T>(
+        &self,
+        frames: &KeyedFrameIndex,
+        kind: KeyedFrameKind,
+        collection: CollectionHandle,
+        decode: impl Fn(&[u8; N]) -> Result<T, crate::collection::RecordDecodeError>,
+    ) -> Result<Vec<T>, ReadError> {
         let mut records = BTreeMap::new();
-        self.visit_keyed_bodies(kind, &collection.raw, |offset, body| {
+        self.visit_keyed_bodies_in(frames, kind, &collection.raw, |offset, body| {
             let corrupt = || ReadError::CorruptPile {
                 valid_length: offset,
             };
@@ -439,18 +458,18 @@ impl PileFileSnapshot {
         )
     }
 
-    fn visit_keyed_bodies(
+    fn visit_keyed_bodies_in(
         &self,
+        frames: &KeyedFrameIndex,
         kind: KeyedFrameKind,
         resource: &[u8; 32],
         mut visit: impl FnMut(usize, &[u8]) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
         let prefix = kind.prefix(resource);
         let mut result = Ok(());
-        self.keyed_frames.infixes(&prefix, |digest: &[u8; 32]| {
+        frames.infixes(&prefix, |digest: &[u8; 32]| {
             if result.is_ok() {
-                let &(offset, len) = self
-                    .keyed_frames
+                let &(offset, len) = frames
                     .get(&kind.key(resource, digest))
                     .expect("the index located this exact frame");
                 result = visit(
@@ -603,6 +622,63 @@ impl PileFileSnapshot {
         let attaches = self.keyed_attaches(collection)?;
         let merges = self.keyed_merges(collection)?;
         Ok((claims, proofs, attaches, merges))
+    }
+
+    pub(super) fn keyed_replay_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<crate::collection::covered::KeyedReplayEvidence, ReadError>> {
+        if !Arc::ptr_eq(&self.record_origin, &before.record_origin) {
+            return None;
+        }
+        if self.keyed_frames.shares_root(&before.keyed_frames) {
+            return Some(Ok(Default::default()));
+        }
+        let diff = self.keyed_frames.difference(&before.keyed_frames);
+        Some((|| {
+            let mut claims = Vec::new();
+            for commit in self.read_keyed_records_in(
+                &diff,
+                KeyedFrameKind::Commit,
+                collection,
+                KeyedCommit::from_bytes_trusted,
+            )? {
+                claims.push(KeyedFoundation::Commit(commit));
+            }
+            for derive in self.read_keyed_records_in(
+                &diff,
+                KeyedFrameKind::Derive,
+                collection,
+                KeyedDerive::from_bytes_trusted,
+            )? {
+                claims.push(KeyedFoundation::Derive(derive));
+            }
+            let proofs = self.keyed_proofs_in(&diff, collection.into())?;
+            let attaches = self.read_keyed_records_in(
+                &diff,
+                KeyedFrameKind::Attach,
+                collection,
+                KeyedAttach::from_bytes_trusted,
+            )?;
+            let merges = self.read_keyed_records_in(
+                &diff,
+                KeyedFrameKind::Merge,
+                collection,
+                KeyedMerge::from_bytes_trusted,
+            )?;
+            Ok((claims, proofs, attaches, merges))
+        })())
+    }
+
+    pub(super) fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+        if !Arc::ptr_eq(&self.record_origin, &before.record_origin) {
+            return None;
+        }
+        if self.blobs.shares_root(&before.blobs) {
+            return Some(Vec::new());
+        }
+        Some(self.blobs.difference(&before.blobs).into_prefixes().collect())
     }
 }
 

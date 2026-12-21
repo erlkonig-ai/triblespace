@@ -980,6 +980,9 @@ pub struct CoverageIndex {
     // Collection || key or signature blob a trusted keyed MERGE could not be
     // verified without, taken only from current decisions.
     awaiting_keyed_merges: PATCH<64, IdentitySchema>,
+    // Missing blob || collection waiting on it across claims, attaches and
+    // merges, so blob arrival wakes only affected collections in O(delta).
+    awaiting_keyed_by_blob: PATCH<64, IdentitySchema>,
 }
 
 /// The keys of one collection's parked attestations in a waiter map.
@@ -1137,6 +1140,18 @@ impl CoverageIndex {
     pub(crate) fn await_keyed_merge(&mut self, collection: CollectionHandle, blob: [u8; 32]) {
         self.awaiting_keyed_merges
             .insert(&Entry::new(&row_key(collection, Inline::new(blob))));
+        self.awaiting_keyed_by_blob
+            .insert(&Entry::new(&row_key(Inline::new(blob), Inline::new(collection.raw))));
+    }
+
+    pub(crate) fn has_accepted_keyed_merge(
+        &self,
+        collection: CollectionHandle,
+        fingerprint: [u8; 32],
+    ) -> bool {
+        self.accepted_keyed_merges
+            .get(&row_key(collection, Inline::new(fingerprint)))
+            .is_some()
     }
 
     /// Fingerprints of the keyed MERGE records of `collection` this index
@@ -1197,6 +1212,42 @@ impl CoverageIndex {
     pub(crate) fn await_keyed_attach(&mut self, attached: CollectionHandle, blob: [u8; 32]) {
         self.awaiting_keyed_attaches
             .insert(&Entry::new(&row_key(attached, Inline::new(blob))));
+        self.awaiting_keyed_by_blob
+            .insert(&Entry::new(&row_key(Inline::new(blob), Inline::new(attached.raw))));
+    }
+
+    pub(crate) fn has_accepted_keyed_attach(
+        &self,
+        attached: CollectionHandle,
+        fingerprint: [u8; 32],
+    ) -> bool {
+        self.accepted_keyed_attaches
+            .get(&row_key(attached, Inline::new(fingerprint)))
+            .is_some()
+    }
+
+    pub(crate) fn has_accepted_keyed_foundation(
+        &self,
+        collection: CollectionHandle,
+        fingerprint: [u8; 32],
+    ) -> bool {
+        self.accepted_keyed
+            .get(&row_key(collection, Inline::new(fingerprint)))
+            .is_some()
+    }
+
+    pub(crate) fn has_awaited_keyed(&self) -> bool {
+        !self.awaiting_keyed_by_blob.is_empty()
+    }
+
+    pub(crate) fn keyed_collections_awaiting_blob(
+        &self,
+        blob: [u8; 32],
+    ) -> Vec<CollectionHandle> {
+        self.awaiting_keyed_by_blob
+            .entries_under(&blob)
+            .map(|(key, _)| Inline::new(segment(key, 32)))
+            .collect()
     }
 
     /// Every blob some keyed decision of this index waits on, with its
@@ -2052,6 +2103,39 @@ impl CoverageIndex {
             .collect()
     }
 
+    /// Keyed hydration handles added in `self` since `previous` for
+    /// `collection`: newly awaited blobs and references of newly accepted
+    /// keyed foundations. O(1) when neither table changed under `collection`.
+    pub fn keyed_hydration_delta(
+        &self,
+        previous: &Self,
+        collection: CollectionHandle,
+    ) -> Vec<[u8; 32]> {
+        let mut out = Vec::new();
+        if !self
+            .awaiting_keyed
+            .shares_prefix(&previous.awaiting_keyed, &collection.raw)
+        {
+            let diff = self.awaiting_keyed.difference(&previous.awaiting_keyed);
+            out.extend(
+                diff.entries_under(&collection.raw)
+                    .map(|(key, _)| segment(key, 32)),
+            );
+        }
+        if !self
+            .accepted_keyed
+            .shares_prefix(&previous.accepted_keyed, &collection.raw)
+        {
+            let diff = self.accepted_keyed.difference(&previous.accepted_keyed);
+            out.extend(
+                diff.entries_under(&collection.raw)
+                    .flat_map(|(_, claim)| claim.blob_references())
+                    .map(|handle| handle.raw),
+            );
+        }
+        out
+    }
+
     /// Keyed claims not admitted in this snapshot, including claims awaiting
     /// proof evidence rather than a named blob. Separate from legacy backlog.
     pub fn unadmitted_keyed_in(&self, collection: CollectionHandle) -> usize {
@@ -2099,6 +2183,32 @@ impl CoverageIndex {
         resources
     }
 
+    // Clear only unadmitted/awaiting keyed state for `collection`, retaining
+    // already-accepted decisions when the store grew monotonically.
+    pub(crate) fn clear_keyed_pending_in(&mut self, collection: CollectionHandle) {
+        fn clear<V>(tree: &mut PATCH<64, IdentitySchema, V>, c: CollectionHandle) {
+            let keys: Vec<_> = tree
+                .entries_under(&c.raw)
+                .map(|(key, _)| *key)
+                .collect();
+            for key in keys {
+                tree.remove(&key);
+            }
+        }
+        let blobs: Vec<[u8; 32]> = self
+            .awaited_keyed_evidence_in(collection)
+            .map(|blob| blob.raw)
+            .collect();
+        for blob in blobs {
+            self.awaiting_keyed_by_blob
+                .remove(&row_key(Inline::new(blob), Inline::new(collection.raw)));
+        }
+        clear(&mut self.unadmitted_keyed, collection);
+        clear(&mut self.awaiting_keyed, collection);
+        clear(&mut self.awaiting_keyed_attaches, collection);
+        clear(&mut self.awaiting_keyed_merges, collection);
+    }
+
     // A changed snapshot redecides its keyed claims against its own evidence.
     // Replace that collection's observation, never accumulate old dependencies
     // or accepted receipts into a decision made with less resident evidence.
@@ -2112,13 +2222,10 @@ impl CoverageIndex {
                 tree.remove(&key);
             }
         }
+        self.clear_keyed_pending_in(collection);
         clear(&mut self.accepted_keyed, collection);
-        clear(&mut self.unadmitted_keyed, collection);
-        clear(&mut self.awaiting_keyed, collection);
         clear(&mut self.accepted_keyed_attaches, collection);
-        clear(&mut self.awaiting_keyed_attaches, collection);
         clear(&mut self.accepted_keyed_merges, collection);
-        clear(&mut self.awaiting_keyed_merges, collection);
     }
 
     pub(crate) fn observe_keyed_foundation(
@@ -2155,6 +2262,10 @@ impl CoverageIndex {
                     let raw = dependency.blob_hash();
                     self.awaiting_keyed
                         .insert(&Entry::new(&row_key(collection, Inline::new(raw))));
+                    self.awaiting_keyed_by_blob.insert(&Entry::new(&row_key(
+                        Inline::new(raw),
+                        Inline::new(collection.raw),
+                    )));
                 }
             }
         }

@@ -5179,6 +5179,25 @@ impl crate::collection::covered::RecordDelta for PileFileSnapshot {
         PileFileSnapshot::keyed_replay_evidence(self, collection)
     }
 
+    fn keyed_replay_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<crate::collection::covered::KeyedReplayEvidence, ReadError>> {
+        PileFileSnapshot::keyed_replay_delta(self, before, collection)
+    }
+
+    fn keyed_proofs_for(
+        &self,
+        collection: CollectionHandle,
+    ) -> Option<Result<Vec<crate::capability::keyed::KeyedCapabilityProof>, ReadError>> {
+        Some(self.keyed_proofs(collection.into()))
+    }
+
+    fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+        PileFileSnapshot::changed_blob_handles(self, before)
+    }
+
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         // Offsets are comparable only within the same append-only source.
         // Independent observations offer the current bag to this idempotent

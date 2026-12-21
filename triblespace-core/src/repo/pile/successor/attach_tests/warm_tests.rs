@@ -584,9 +584,8 @@ fn a_claim_under_a_key_that_is_not_ml_dsa_44_is_never_remembered() {
     assert_eq!(accepted_claims(&mut pile, collection), 1, "only the root's");
     assert_eq!(commit_checks() - before, 2);
 
-    // A new claim redecides the collection. The root's first claim was
-    // remembered; the Ed25519 claim was not, so its signature is checked
-    // again, alongside the new claim's.
+    // An incremental commit parks and checks only the new claim without
+    // re-checking the already-settled collection.
     pile.commit_keyed(
         witness.successor,
         &root(),
@@ -597,8 +596,30 @@ fn a_claim_under_a_key_that_is_not_ml_dsa_44_is_never_remembered() {
     assert_eq!(accepted_claims(&mut pile, collection), 2);
     assert_eq!(
         commit_checks() - before,
-        2,
-        "the Ed25519 claim's check is never remembered"
+        1,
+        "incremental commit checks only the newly appended claim"
+    );
+
+    // A new proof forces redecision of non-accepted claims in the collection.
+    // The root's accepted claims were remembered; the Ed25519 claim was not,
+    // so its signature is checked again and still rejected.
+    let other = Signer::ml_dsa_44_from_seed(&[107; 32]).unwrap();
+    pile.put::<SigningPublicKey, _>(other.public_key()).unwrap();
+    let (proof, proof_sig) = KeyedCapabilityProof::new(
+        collection.into(),
+        &root(),
+        crate::collection::write_capability(),
+        other.public_key().get_handle(),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(proof_sig).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+    let before = commit_checks();
+    assert_eq!(accepted_claims(&mut pile, collection), 2);
+    assert_eq!(
+        commit_checks() - before,
+        1,
+        "the Ed25519 claim's check is never remembered across redecision"
     );
     pile.close().unwrap();
 }

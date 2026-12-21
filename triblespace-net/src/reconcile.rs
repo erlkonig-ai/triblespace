@@ -406,6 +406,7 @@ impl<T: StoreRead> Hydration<T> {
         // Collections answered before whose admission may have moved: a record
         // the previous snapshot held back may be believed now.
         let mut reconsider = Vec::new();
+        let mut previous_index = None;
         if let Some(previous) = &self.snapshot {
             let selectors: BTreeSet<_> = self
                 .collections
@@ -467,6 +468,7 @@ impl<T: StoreRead> Hydration<T> {
                     }
                     yield_after_turn(&mut turn).await;
                 }
+                previous_index = Some(held_back);
             }
             if changes.contains(StoreChanges::BLOBS) {
                 // An arrival.
@@ -554,6 +556,16 @@ impl<T: StoreRead> Hydration<T> {
         // names, and once a proof or operand lands and it is accepted, its
         // own references join. Nothing about a claim is remembered here.
         if changed || !fresh.is_empty() {
+            if previous_index.is_none()
+                && let Some(previous) = &self.snapshot
+            {
+                let answered: BTreeSet<CollectionHandle> = self
+                    .collections
+                    .iter_ordered()
+                    .map(|raw| Inline::new(*raw))
+                    .collect();
+                previous_index = Some(previous.index(&answered).map_err(NotAnAppend::Failed)?);
+            }
             for &collection in &lineage {
                 for handle in index.awaited_lineage_in(collection) {
                     if self.roots.get(&handle.raw).is_none() {
@@ -561,7 +573,14 @@ impl<T: StoreRead> Hydration<T> {
                         added.push(handle.raw);
                     }
                 }
-                for handle in keyed_hydration_references(&index, collection) {
+                let keyed_handles = if fresh.get(&collection.raw).is_none()
+                    && let Some(previous_index) = &previous_index
+                {
+                    index.keyed_hydration_delta(previous_index, collection)
+                } else {
+                    keyed_hydration_references(&index, collection)
+                };
+                for handle in keyed_handles {
                     if self.roots.get(&handle).is_none() {
                         self.roots.insert(&PatchEntry::new(&handle));
                         added.push(handle);

@@ -1976,3 +1976,154 @@ fn covered_changes_for_ignores_unrelated_blobs_on_settled_keyed_collections_and_
     drop((corrupt_before, after_unrelated_4, after_repair));
     repair_pile.close().unwrap();
 }
+
+#[test]
+fn incremental_keyed_settle_matches_fresh_reopen_across_merges_commits_proofs_and_arrivals() {
+    use crate::collection::CoverageRead;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incremental-keyed-settle.pile");
+    std::fs::File::create(&path).unwrap();
+    let root = Signer::ml_dsa_44_from_seed(&[41; 32]).unwrap();
+    let delegate = Signer::ml_dsa_44_from_seed(&[42; 32]).unwrap();
+    let root_key = root.public_key().get_handle();
+    let delegate_key = delegate.public_key().get_handle();
+    let mut pile = super::super::Pile::open_as_keyed(&path, root_key).unwrap();
+    let binding = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        [root.public_key()],
+        1,
+    )
+    .unwrap();
+    let collection = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "incremental-archive",
+            binding,
+        ))
+        .unwrap();
+    let empty_meta = crate::collection::empty_metadata_handle();
+    pile.put::<SimpleArchive, _>(TribleSet::new().to_blob())
+        .unwrap();
+
+    // 1. Seed initial admitted commits + one awaiting-signature commit.
+    let mut data_handles = Vec::new();
+    for i in 0..16usize {
+        let label = format!("seed-{i}");
+        let frag = entity! { metadata::name: label.as_str() };
+        let data: Blob<SimpleArchive> = frag.facts().clone().to_blob();
+        let data_handle = pile.put::<SimpleArchive, _>(data).unwrap();
+        let (commit, pk, sig) = KeyedCommit::sign(
+            &root,
+            collection.handle(),
+            data_handle.into(),
+            empty_meta,
+        )
+        .unwrap();
+        if i == 0 {
+            pile.put::<SigningPublicKey, _>(pk).unwrap();
+        }
+        pile.put::<SigningSignature, _>(sig).unwrap();
+        pile.insert_keyed_commit(&commit).unwrap();
+        data_handles.push(data_handle);
+    }
+    let awaiting_data = pile
+        .put::<SimpleArchive, _>(
+            entity! { metadata::name: "awaiting-sig" }
+                .facts()
+                .clone()
+                .to_blob(),
+        )
+        .unwrap();
+    let (awaiting_commit, _pk, awaiting_sig) = KeyedCommit::sign(
+        &root,
+        collection.handle(),
+        awaiting_data.into(),
+        empty_meta,
+    )
+    .unwrap();
+    pile.insert_keyed_commit(&awaiting_commit).unwrap();
+
+    let scope = BTreeSet::from([collection.handle()]);
+    let idx0 = pile.snapshot().unwrap().index(&scope).unwrap();
+    assert_eq!(idx0.accepted_keyed_foundations_in(collection.handle()).count(), 16);
+    assert_eq!(idx0.unadmitted_keyed_in(collection.handle()), 1);
+
+    // 2. Append a keyed MERGE on the already-settled collection (parked fast path).
+    let inputs: [CollectionData; MERGE_INPUTS] =
+        std::array::from_fn(|j| CollectionData::new(data_handles[j].raw));
+    let merged_h = pile
+        .put::<SimpleArchive, _>(TribleSet::new().to_blob())
+        .unwrap();
+    pile.merge_keyed(&root, collection.handle(), inputs, CollectionData::new(merged_h.raw))
+        .unwrap();
+    let idx_merge = pile.snapshot().unwrap().index(&scope).unwrap();
+    assert_eq!(
+        idx_merge.accepted_keyed_foundations_in(collection.handle()).count(),
+        16
+    );
+    assert_eq!(idx_merge.unadmitted_keyed_in(collection.handle()), 1);
+
+    // 3. Append a new root COMMIT AND an unadmitted delegate COMMIT (parked fast path).
+    pile.commit_keyed(collection, &root, entity! { metadata::name: "after-merge" })
+        .unwrap();
+    pile.commit_keyed(
+        collection,
+        &delegate,
+        entity! { metadata::name: "before-proof" },
+    )
+    .unwrap();
+    let idx_commits = pile.snapshot().unwrap().index(&scope).unwrap();
+    assert_eq!(
+        idx_commits.accepted_keyed_foundations_in(collection.handle()).count(),
+        17
+    );
+    assert_eq!(idx_commits.unadmitted_keyed_in(collection.handle()), 2);
+
+    // 4. Grant WRITE proof to delegate; must unsettle and admit the waiting delegate commit.
+    let (proof, proof_sig) = KeyedCapabilityProof::new(
+        collection.handle().into(),
+        &root,
+        write_capability(),
+        delegate_key,
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(proof_sig).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+    let idx_proof = pile.snapshot().unwrap().index(&scope).unwrap();
+    assert_eq!(
+        idx_proof.accepted_keyed_foundations_in(collection.handle()).count(),
+        18
+    );
+    assert_eq!(idx_proof.unadmitted_keyed_in(collection.handle()), 1);
+
+    // 5. Land the missing signature blob; awaiting_keyed_by_blob must wake and admit it.
+    pile.put::<SigningSignature, _>(awaiting_sig).unwrap();
+    let idx_final = pile.snapshot().unwrap().index(&scope).unwrap();
+    assert_eq!(
+        idx_final.accepted_keyed_foundations_in(collection.handle()).count(),
+        19
+    );
+    assert_eq!(idx_final.unadmitted_keyed_in(collection.handle()), 0);
+
+    // 6. Fresh reopen must agree identically with the incrementally settled index.
+    let expected_claims: Vec<_> = idx_final
+        .accepted_keyed_foundations_in(collection.handle())
+        .copied()
+        .collect();
+    let expected_published = idx_final.published().clone();
+    drop((idx0, idx_merge, idx_commits, idx_proof, idx_final));
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let mut reopened = super::super::Pile::open_as_keyed(&path, root_key).unwrap();
+    let idx_reopened = reopened.snapshot().unwrap().index(&scope).unwrap();
+    let reopened_claims: Vec<_> = idx_reopened
+        .accepted_keyed_foundations_in(collection.handle())
+        .copied()
+        .collect();
+    assert_eq!(reopened_claims, expected_claims);
+    assert_eq!(idx_reopened.published(), &expected_published);
+    assert_eq!(idx_reopened.unadmitted_keyed_in(collection.handle()), 0);
+    drop(idx_reopened);
+    reopened.close().unwrap();
+}

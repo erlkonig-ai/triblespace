@@ -27,7 +27,7 @@
 //! by the same snapshot difference, and a store that tracks nothing pays
 //! nothing for it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 
 use ed25519_dalek::VerifyingKey;
@@ -108,6 +108,35 @@ pub trait RecordDelta: CollectionRead {
     ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
         Ok(Default::default())
     }
+
+    /// Keyed records appended to `collection` since `before` when `self` is an
+    /// append-only successor of `before` on the same origin. `None` falls back
+    /// to [`Self::keyed_replay_evidence`].
+    fn keyed_replay_delta(
+        &self,
+        _before: &Self,
+        _collection: CollectionHandle,
+    ) -> Option<Result<KeyedReplayEvidence, Self::RecordsError>> {
+        None
+    }
+
+    /// Resident keyed capability proofs for `collection` alone, when the store
+    /// can read them without decoding every keyed claim. `None` falls back to
+    /// [`Self::keyed_replay_evidence`].
+    fn keyed_proofs_for(
+        &self,
+        _collection: CollectionHandle,
+    ) -> Option<Result<Vec<KeyedCapabilityProof>, Self::RecordsError>> {
+        None
+    }
+
+    /// Blob handles that gained a new physical occurrence since `before`,
+    /// including duplicate occurrences repairing a corrupt earlier copy, when
+    /// the store tracks append-only blob deltas. `None` falls back to checking
+    /// each awaited blob through [`StoreSnapshot::changes_for`].
+    fn changed_blob_handles(&self, _before: &Self) -> Option<Vec<[u8; 32]>> {
+        None
+    }
 }
 
 /// A store whose snapshots carry the coverage index, maintained here.
@@ -162,6 +191,73 @@ struct Memo {
     /// store, never shared between openers or hosts, and starts empty with
     /// every [`Covered`].
     verified_keyed: PATCH<32, IdentitySchema>,
+    /// Keyed collections whose carried index grew monotonically since they were
+    /// last settled (no lost blobs and no non-append origin change), so an
+    /// awaited blob or new proof can re-check only non-accepted records without
+    /// discarding already-accepted decisions.
+    keyed_monotone: PATCH<32, IdentitySchema>,
+    /// Newly appended keyed records parked against an already-settled keyed
+    /// collection (collection || record fingerprint), settled lazily on the
+    /// next read without re-reading the collection's existing history.
+    pending_keyed_claims: PATCH<64, IdentitySchema, KeyedFoundation>,
+    pending_keyed_attaches: PATCH<64, IdentitySchema, KeyedAttach>,
+    pending_keyed_merges: PATCH<64, IdentitySchema, KeyedMerge>,
+}
+
+fn keyed_pending_key(collection: CollectionHandle, fingerprint: [u8; 32]) -> [u8; 64] {
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(&collection.raw);
+    key[32..].copy_from_slice(&fingerprint);
+    key
+}
+
+impl Memo {
+    fn has_pending_keyed(&self, collection: CollectionHandle) -> bool {
+        self.pending_keyed_claims.has_prefix(&collection.raw)
+            || self.pending_keyed_attaches.has_prefix(&collection.raw)
+            || self.pending_keyed_merges.has_prefix(&collection.raw)
+    }
+
+    fn has_any_pending_keyed(&self) -> bool {
+        !(self.pending_keyed_claims.is_empty()
+            && self.pending_keyed_attaches.is_empty()
+            && self.pending_keyed_merges.is_empty())
+    }
+
+    fn clear_pending_keyed_in(&mut self, collection: CollectionHandle) {
+        fn clear<V>(tree: &mut PATCH<64, IdentitySchema, V>, c: CollectionHandle) {
+            let keys: Vec<_> = tree.entries_under(&c.raw).map(|(k, _)| *k).collect();
+            for key in keys {
+                tree.remove(&key);
+            }
+        }
+        clear(&mut self.pending_keyed_claims, collection);
+        clear(&mut self.pending_keyed_attaches, collection);
+        clear(&mut self.pending_keyed_merges, collection);
+    }
+
+    fn take_pending_keyed_in(
+        &mut self,
+        collection: CollectionHandle,
+    ) -> (Vec<KeyedFoundation>, Vec<KeyedAttach>, Vec<KeyedMerge>) {
+        fn take<V: Copy>(tree: &mut PATCH<64, IdentitySchema, V>, c: CollectionHandle) -> Vec<V> {
+            let items: Vec<_> = tree
+                .entries_under(&c.raw)
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            let mut out = Vec::with_capacity(items.len());
+            for (key, value) in items {
+                tree.remove(&key);
+                out.push(value);
+            }
+            out
+        }
+        (
+            take(&mut self.pending_keyed_claims, collection),
+            take(&mut self.pending_keyed_attaches, collection),
+            take(&mut self.pending_keyed_merges, collection),
+        )
+    }
 }
 
 impl<S: SnapshotSource> Covered<S> {
@@ -363,6 +459,7 @@ where
         if !memo.keyed_settled.is_empty()
             || !memo.verified_keyed.is_empty()
             || memo.index.holds_keyed()
+            || memo.has_any_pending_keyed()
         {
             Self::unsettle_keyed(&mut memo, fed, now);
         }
@@ -425,9 +522,46 @@ where
         match now.keyed_record_collections(fed) {
             Some(changed) if !(blobs_changed && lost()) => {
                 for collection in changed {
-                    memo.keyed_settled.remove(&collection.raw);
+                    if memo.keyed_settled.get(&collection.raw).is_none() {
+                        memo.clear_pending_keyed_in(collection);
+                        continue;
+                    }
+                    match now.keyed_replay_delta(fed, collection) {
+                        Some(Ok((d_claims, d_proofs, d_attaches, d_merges)))
+                            if d_proofs.is_empty() =>
+                        {
+                            for claim in d_claims {
+                                let key = keyed_pending_key(collection, claim.fingerprint().raw());
+                                memo.pending_keyed_claims
+                                    .insert(&Entry::with_value(&key, claim));
+                            }
+                            for attach in d_attaches {
+                                let key = keyed_pending_key(collection, attach.fingerprint().raw());
+                                memo.pending_keyed_attaches
+                                    .insert(&Entry::with_value(&key, attach));
+                            }
+                            for merge in d_merges {
+                                let key = keyed_pending_key(collection, merge.fingerprint().raw());
+                                memo.pending_keyed_merges
+                                    .insert(&Entry::with_value(&key, merge));
+                            }
+                        }
+                        _ => {
+                            memo.keyed_settled.remove(&collection.raw);
+                            memo.clear_pending_keyed_in(collection);
+                        }
+                    }
                 }
-                if !blobs_changed {
+                if !blobs_changed || !memo.index.has_awaited_keyed() {
+                    return;
+                }
+                if let Some(changed_blobs) = now.changed_blob_handles(fed) {
+                    for blob in changed_blobs {
+                        for collection in memo.index.keyed_collections_awaiting_blob(blob) {
+                            memo.keyed_settled.remove(&collection.raw);
+                            memo.clear_pending_keyed_in(collection);
+                        }
+                    }
                     return;
                 }
                 let awaited: Vec<(CollectionHandle, _)> =
@@ -443,12 +577,17 @@ where
                         .contains(StoreChanges::BLOBS)
                     {
                         memo.keyed_settled.remove(&collection.raw);
+                        memo.clear_pending_keyed_in(collection);
                     }
                 }
             }
             _ => {
                 memo.verified_keyed = PATCH::new();
                 memo.keyed_settled = PATCH::new();
+                memo.keyed_monotone = PATCH::new();
+                memo.pending_keyed_claims = PATCH::new();
+                memo.pending_keyed_attaches = PATCH::new();
+                memo.pending_keyed_merges = PATCH::new();
                 // Not the settled set: an exact delta un-settles a resource
                 // and leaves its decisions in the index for a later read, so
                 // the index's own keyed tables are what the memo carries.
@@ -848,123 +987,341 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
         writers: &StoreWriters<'_, T>,
         collections: impl IntoIterator<Item = CollectionHandle>,
     ) -> Result<bool, T::RecordsError> {
-        let mut evidence = Vec::new();
+        enum Plan {
+            Pending {
+                collection: CollectionHandle,
+                proofs: Option<Vec<KeyedCapabilityProof>>,
+            },
+            Full {
+                collection: CollectionHandle,
+                evidence: KeyedReplayEvidence,
+            },
+        }
+        let mut plans = Vec::new();
         for collection in collections {
-            if memo.keyed_settled.get(&collection.raw).is_some() {
+            let settled = memo.keyed_settled.get(&collection.raw).is_some();
+            if settled && !memo.has_pending_keyed(collection) {
                 continue;
             }
-            evidence.push((collection, self.inner.keyed_replay_evidence(collection)?));
+            if settled {
+                let needs_proofs = memo.pending_keyed_claims.has_prefix(&collection.raw);
+                if needs_proofs {
+                    if let Some(proofs) = self.inner.keyed_proofs_for(collection) {
+                        plans.push(Plan::Pending {
+                            collection,
+                            proofs: Some(proofs?),
+                        });
+                    } else {
+                        plans.push(Plan::Full {
+                            collection,
+                            evidence: self.inner.keyed_replay_evidence(collection)?,
+                        });
+                    }
+                } else {
+                    plans.push(Plan::Pending {
+                        collection,
+                        proofs: None,
+                    });
+                }
+            } else {
+                plans.push(Plan::Full {
+                    collection,
+                    evidence: self.inner.keyed_replay_evidence(collection)?,
+                });
+            }
         }
         let mut lost = false;
-        for (collection, (claims, proofs, attaches, merges)) in evidence {
-            let accepted: Vec<KeyedFoundation> = memo
-                .index
-                .accepted_keyed_foundations_in(collection)
-                .copied()
-                .collect();
-            let attached = memo.index.accepted_keyed_attaches_in(collection);
-            let merged = memo.index.accepted_keyed_merges_in(collection);
-            memo.index.clear_keyed_in(collection);
-            // Only the keyed host's own records are verified at all. Each is
-            // verified against this snapshot's blobs before it is believed:
-            // a missing key or signature blob leaves its node residual until
-            // the blob arrives and the collection is settled again, and an
-            // invalid signature is never believed.
-            //
-            // A record this lineage already verified is believed without
-            // checking again; see `Memo::verified_keyed`.
-            for attach in &attaches {
-                if !memo.index.trusts_keyed_attach(attach) {
-                    continue;
-                }
-                let fingerprint = attach.fingerprint().raw();
-                if memo.verified_keyed.get(&fingerprint).is_none() {
-                    use super::KeyedCommitVerificationError as Unverified;
-                    match attach.verify(&self.inner) {
-                        Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
-                        Err(Unverified::KeyUnavailable) => {
-                            memo.index
-                                .await_keyed_attach(collection, attach.public_key().raw);
+        for plan in plans {
+            match plan {
+                Plan::Pending { collection, proofs } => {
+                    let (claims, attaches, merges) = memo.take_pending_keyed_in(collection);
+                    for attach in &attaches {
+                        if !memo.index.trusts_keyed_attach(attach) {
                             continue;
                         }
-                        Err(Unverified::SignatureUnavailable) => {
-                            memo.index
-                                .await_keyed_attach(collection, attach.signature().raw);
+                        let fingerprint = attach.fingerprint().raw();
+                        if memo.index.has_accepted_keyed_attach(collection, fingerprint) {
                             continue;
                         }
-                        Err(_) => continue,
+                        if memo.verified_keyed.get(&fingerprint).is_none() {
+                            use super::KeyedCommitVerificationError as Unverified;
+                            match attach.verify(&self.inner) {
+                                Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
+                                Err(Unverified::KeyUnavailable) => {
+                                    memo.index
+                                        .await_keyed_attach(collection, attach.public_key().raw);
+                                    continue;
+                                }
+                                Err(Unverified::SignatureUnavailable) => {
+                                    memo.index
+                                        .await_keyed_attach(collection, attach.signature().raw);
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            }
+                        }
+                        memo.index.believe_keyed_attach(attach);
+                    }
+                    for merge in &merges {
+                        if !memo.index.trusts_keyed_merge(merge) {
+                            continue;
+                        }
+                        let fingerprint = merge.fingerprint().raw();
+                        if memo.index.has_accepted_keyed_merge(collection, fingerprint) {
+                            continue;
+                        }
+                        if memo.verified_keyed.get(&fingerprint).is_none() {
+                            use super::KeyedCommitVerificationError as Unverified;
+                            match merge.verify(&self.inner) {
+                                Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
+                                Err(Unverified::KeyUnavailable) => {
+                                    memo.index
+                                        .await_keyed_merge(collection, merge.public_key().raw);
+                                    continue;
+                                }
+                                Err(Unverified::SignatureUnavailable) => {
+                                    memo.index
+                                        .await_keyed_merge(collection, merge.signature().raw);
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            }
+                        }
+                        memo.index.believe_keyed_merge(merge);
+                    }
+                    if !claims.is_empty() {
+                        let proofs = proofs.as_deref().unwrap_or(&[]);
+                        let source = writers.source(collection);
+                        // Scratch for this collection: WRITE authority depends
+                        // only on (collection, public_key), never per claim.
+                        let mut write_decisions: BTreeMap<
+                            crate::capability::keyed::Principal,
+                            crate::capability::QuorumOutcome<super::successor::AdmissionDependency>,
+                        > = BTreeMap::new();
+                        for claim in claims {
+                            let fingerprint = claim.fingerprint().raw();
+                            if memo
+                                .index
+                                .has_accepted_keyed_foundation(collection, fingerprint)
+                            {
+                                continue;
+                            }
+                            use super::successor::{
+                                decide_signed_write, write_signature, AdmissionDependency,
+                            };
+                            use crate::capability::QuorumOutcome;
+                            let decision = match (source, &claim) {
+                                (SourceResolution::Root, KeyedFoundation::Commit(_))
+                                | (SourceResolution::Derived(_), KeyedFoundation::Derive(_)) => {
+                                    let signed = if memo.verified_keyed.get(&fingerprint).is_some()
+                                    {
+                                        Ok(())
+                                    } else {
+                                        write_signature(&self.inner, &claim).map(|()| {
+                                            memo.verified_keyed.insert(&Entry::new(&fingerprint));
+                                        })
+                                    };
+                                    match signed {
+                                        Ok(()) => {
+                                            if claim.collection() != collection {
+                                                QuorumOutcome::Unmet
+                                            } else {
+                                                write_decisions
+                                                    .entry(claim.public_key())
+                                                    .or_insert_with(|| {
+                                                        decide_signed_write(
+                                                            &self.inner,
+                                                            collection,
+                                                            &claim,
+                                                            proofs,
+                                                        )
+                                                    })
+                                                    .clone()
+                                            }
+                                        }
+                                        Err(decision) => decision,
+                                    }
+                                }
+                                (SourceResolution::Missing(handle), _) => {
+                                    QuorumOutcome::Undefined(vec![
+                                        AdmissionDependency::Descriptor(handle),
+                                    ])
+                                }
+                                _ => QuorumOutcome::Unmet,
+                            };
+                            memo.index.observe_keyed_foundation(&claim, decision);
+                        }
                     }
                 }
-                memo.index.believe_keyed_attach(attach);
-            }
-            for merge in &merges {
-                if !memo.index.trusts_keyed_merge(merge) {
-                    continue;
-                }
-                let fingerprint = merge.fingerprint().raw();
-                if memo.verified_keyed.get(&fingerprint).is_none() {
-                    use super::KeyedCommitVerificationError as Unverified;
-                    match merge.verify(&self.inner) {
-                        Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
-                        Err(Unverified::KeyUnavailable) => {
-                            memo.index
-                                .await_keyed_merge(collection, merge.public_key().raw);
+                Plan::Full {
+                    collection,
+                    evidence: (claims, proofs, attaches, merges),
+                } => {
+                    memo.clear_pending_keyed_in(collection);
+                    let monotone = memo.keyed_monotone.get(&collection.raw).is_some();
+                    let (accepted, attached, merged) = if monotone {
+                        memo.index.clear_keyed_pending_in(collection);
+                        (Vec::new(), Vec::new(), Vec::new())
+                    } else {
+                        let accepted: Vec<KeyedFoundation> = memo
+                            .index
+                            .accepted_keyed_foundations_in(collection)
+                            .copied()
+                            .collect();
+                        let attached = memo.index.accepted_keyed_attaches_in(collection);
+                        let merged = memo.index.accepted_keyed_merges_in(collection);
+                        memo.index.clear_keyed_in(collection);
+                        (accepted, attached, merged)
+                    };
+                    // Only the keyed host's own records are verified at all. Each is
+                    // verified against this snapshot's blobs before it is believed:
+                    // a missing key or signature blob leaves its node residual until
+                    // the blob arrives and the collection is settled again, and an
+                    // invalid signature is never believed.
+                    //
+                    // A record this lineage already verified is believed without
+                    // checking again; see `Memo::verified_keyed`.
+                    for attach in &attaches {
+                        if !memo.index.trusts_keyed_attach(attach) {
                             continue;
                         }
-                        Err(Unverified::SignatureUnavailable) => {
-                            memo.index
-                                .await_keyed_merge(collection, merge.signature().raw);
+                        let fingerprint = attach.fingerprint().raw();
+                        if monotone && memo.index.has_accepted_keyed_attach(collection, fingerprint) {
                             continue;
                         }
-                        Err(_) => continue,
+                        if memo.verified_keyed.get(&fingerprint).is_none() {
+                            use super::KeyedCommitVerificationError as Unverified;
+                            match attach.verify(&self.inner) {
+                                Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
+                                Err(Unverified::KeyUnavailable) => {
+                                    memo.index
+                                        .await_keyed_attach(collection, attach.public_key().raw);
+                                    continue;
+                                }
+                                Err(Unverified::SignatureUnavailable) => {
+                                    memo.index
+                                        .await_keyed_attach(collection, attach.signature().raw);
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            }
+                        }
+                        memo.index.believe_keyed_attach(attach);
                     }
-                }
-                memo.index.believe_keyed_merge(merge);
-            }
-            lost |= memo.index.lost_keyed_attach(collection, &attached);
-            lost |= memo.index.lost_keyed_merge(collection, &merged);
-            if claims.is_empty() {
-                lost |= !accepted.is_empty();
-                // A collection with keyed ATTACH or MERGE records stays settled
-                // until its keyed evidence changes, so a repeated read verifies
-                // nothing again. One without any keyed record is read afresh,
-                // as before.
-                if !attaches.is_empty() || !merges.is_empty() {
-                    memo.keyed_settled.insert(&Entry::new(&collection.raw));
-                }
-                continue;
-            }
-            let source = writers.source(collection);
-            for claim in claims {
-                use super::successor::{decide_signed_write, write_signature, AdmissionDependency};
-                use crate::capability::QuorumOutcome;
-                let decision = match (source, &claim) {
-                    // The signature is checked once per lineage; authority
-                    // is decided again every time, against current proofs.
-                    (SourceResolution::Root, KeyedFoundation::Commit(_))
-                    | (SourceResolution::Derived(_), KeyedFoundation::Derive(_)) => {
-                        let fingerprint = claim.fingerprint().raw();
-                        let signed = if memo.verified_keyed.get(&fingerprint).is_some() {
-                            Ok(())
-                        } else {
-                            write_signature(&self.inner, &claim).map(|()| {
-                                memo.verified_keyed.insert(&Entry::new(&fingerprint));
-                            })
+                    for merge in &merges {
+                        if !memo.index.trusts_keyed_merge(merge) {
+                            continue;
+                        }
+                        let fingerprint = merge.fingerprint().raw();
+                        if monotone && memo.index.has_accepted_keyed_merge(collection, fingerprint) {
+                            continue;
+                        }
+                        if memo.verified_keyed.get(&fingerprint).is_none() {
+                            use super::KeyedCommitVerificationError as Unverified;
+                            match merge.verify(&self.inner) {
+                                Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
+                                Err(Unverified::KeyUnavailable) => {
+                                    memo.index
+                                        .await_keyed_merge(collection, merge.public_key().raw);
+                                    continue;
+                                }
+                                Err(Unverified::SignatureUnavailable) => {
+                                    memo.index
+                                        .await_keyed_merge(collection, merge.signature().raw);
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            }
+                        }
+                        memo.index.believe_keyed_merge(merge);
+                    }
+                    if !monotone {
+                        lost |= memo.index.lost_keyed_attach(collection, &attached);
+                        lost |= memo.index.lost_keyed_merge(collection, &merged);
+                    }
+                    if claims.is_empty() {
+                        if !monotone {
+                            lost |= !accepted.is_empty();
+                        }
+                        // A collection with keyed ATTACH or MERGE records stays settled
+                        // until its keyed evidence changes, so a repeated read verifies
+                        // nothing again. One without any keyed record is read afresh,
+                        // as before.
+                        if !attaches.is_empty() || !merges.is_empty() {
+                            memo.keyed_settled.insert(&Entry::new(&collection.raw));
+                            memo.keyed_monotone.insert(&Entry::new(&collection.raw));
+                        }
+                        continue;
+                    }
+                    let source = writers.source(collection);
+                    // Scratch for this collection: WRITE authority depends only
+                    // on (collection, public_key), never per claim.
+                    let mut write_decisions: BTreeMap<
+                        crate::capability::keyed::Principal,
+                        crate::capability::QuorumOutcome<super::successor::AdmissionDependency>,
+                    > = BTreeMap::new();
+                    for claim in claims {
+                        use super::successor::{
+                            decide_signed_write, write_signature, AdmissionDependency,
                         };
-                        match signed {
-                            Ok(()) => decide_signed_write(&self.inner, collection, &claim, &proofs),
-                            Err(decision) => decision,
+                        use crate::capability::QuorumOutcome;
+                        let fingerprint = claim.fingerprint().raw();
+                        if monotone
+                            && memo
+                                .index
+                                .has_accepted_keyed_foundation(collection, fingerprint)
+                        {
+                            continue;
                         }
+                        let decision = match (source, &claim) {
+                            // The signature is checked once per lineage; authority
+                            // is decided once per distinct signer against current proofs.
+                            (SourceResolution::Root, KeyedFoundation::Commit(_))
+                            | (SourceResolution::Derived(_), KeyedFoundation::Derive(_)) => {
+                                let signed = if memo.verified_keyed.get(&fingerprint).is_some() {
+                                    Ok(())
+                                } else {
+                                    write_signature(&self.inner, &claim).map(|()| {
+                                        memo.verified_keyed.insert(&Entry::new(&fingerprint));
+                                    })
+                                };
+                                match signed {
+                                    Ok(()) => {
+                                        if claim.collection() != collection {
+                                            QuorumOutcome::Unmet
+                                        } else {
+                                            write_decisions
+                                                .entry(claim.public_key())
+                                                .or_insert_with(|| {
+                                                    decide_signed_write(
+                                                        &self.inner,
+                                                        collection,
+                                                        &claim,
+                                                        &proofs,
+                                                    )
+                                                })
+                                                .clone()
+                                        }
+                                    }
+                                    Err(decision) => decision,
+                                }
+                            }
+                            (SourceResolution::Missing(handle), _) => {
+                                QuorumOutcome::Undefined(vec![AdmissionDependency::Descriptor(
+                                    handle,
+                                )])
+                            }
+                            _ => QuorumOutcome::Unmet,
+                        };
+                        memo.index.observe_keyed_foundation(&claim, decision);
                     }
-                    (SourceResolution::Missing(handle), _) => {
-                        QuorumOutcome::Undefined(vec![AdmissionDependency::Descriptor(handle)])
+                    if !monotone {
+                        lost |= memo.index.lost_keyed_acceptance(collection, &accepted);
                     }
-                    _ => QuorumOutcome::Unmet,
-                };
-                memo.index.observe_keyed_foundation(&claim, decision);
+                    memo.keyed_settled.insert(&Entry::new(&collection.raw));
+                    memo.keyed_monotone.insert(&Entry::new(&collection.raw));
+                }
             }
-            lost |= memo.index.lost_keyed_acceptance(collection, &accepted);
-            memo.keyed_settled.insert(&Entry::new(&collection.raw));
         }
         Ok(lost)
     }
@@ -1120,6 +1477,25 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
     ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
         self.inner.keyed_replay_evidence(collection)
     }
+
+    fn keyed_replay_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<KeyedReplayEvidence, Self::RecordsError>> {
+        self.inner.keyed_replay_delta(&before.inner, collection)
+    }
+
+    fn keyed_proofs_for(
+        &self,
+        collection: CollectionHandle,
+    ) -> Option<Result<Vec<KeyedCapabilityProof>, Self::RecordsError>> {
+        self.inner.keyed_proofs_for(collection)
+    }
+
+    fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+        self.inner.changed_blob_handles(&before.inner)
+    }
 }
 
 impl<T: StoreSnapshot + BlobStoreList + RecordDelta> CoveredSnapshot<T> {
@@ -1138,6 +1514,7 @@ impl<T: StoreSnapshot + BlobStoreList + RecordDelta> CoveredSnapshot<T> {
         if lost {
             return true;
         }
+        let changed_blobs = self.inner.changed_blob_handles(&previous.inner);
         let prev_memo = previous.memo.lock().expect("coverage memo is not poisoned");
         for selector in physical.records.iter() {
             let CollectionRecordSelector::Collection(collection) = selector else {
@@ -1146,7 +1523,22 @@ impl<T: StoreSnapshot + BlobStoreList + RecordDelta> CoveredSnapshot<T> {
             if changed_keyed.contains(&collection) {
                 return true;
             }
-            if prev_memo.keyed_settled.get(&collection.raw).is_some() {
+            if prev_memo.keyed_settled.get(&collection.raw).is_some()
+                && !prev_memo.has_pending_keyed(collection)
+            {
+                if let Some(changed_blobs) = &changed_blobs {
+                    if prev_memo.index.has_awaited_keyed()
+                        && changed_blobs.iter().any(|blob| {
+                            prev_memo
+                                .index
+                                .keyed_collections_awaiting_blob(*blob)
+                                .contains(&collection)
+                        })
+                    {
+                        return true;
+                    }
+                    continue;
+                }
                 let mut awaited = StoreDependencies::default();
                 for blob in prev_memo.index.awaited_keyed_evidence_in(collection) {
                     awaited.blobs.insert(blob);
