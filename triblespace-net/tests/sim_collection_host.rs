@@ -1356,3 +1356,80 @@ fn a_previous_generation_peer_is_refused() {
         }
     }));
 }
+
+/// Peering both collections need not make both payloads eager. Both peers
+/// start with the descriptors, only the server has the two commits.
+#[test]
+fn full_replication_of_one_active_collection_leaves_the_other_on_demand() {
+    let _guard = test_guard();
+    let clock = virtual_clock();
+    clock.reset();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let net = SimNet::new(0xC011_EC76, SimConfig::default());
+        let server_key = key(51);
+        let reader_key = key(52);
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(server_key.verifying_key()),
+        );
+        let mut source = MemoryRepo::default();
+        let mut destination = MemoryRepo::default();
+        let [(eager, first), (lazy, second)] = ["one", "two"].map(|name| {
+            let hold = |store: &mut MemoryRepo| {
+                roots::hold(store, name, policy.clone(), &[], &[&server_key])
+            };
+            let root = hold(&mut source);
+            assert_eq!(hold(&mut destination), root);
+            select(&mut source, &server_key, root);
+            select(&mut destination, &reader_key, root);
+            let facts = entity! { triblespace_core::metadata::name: name };
+            let payload = source
+                .put::<SimpleArchive, _>(facts.facts().clone())
+                .unwrap();
+            source
+                .insert(CollectionRecord::Commit(CollectionCommit::sign(
+                    &server_key,
+                    root,
+                    Handle::<SimpleArchive>::to_hash(payload),
+                    payload,
+                )))
+                .unwrap();
+            (root, payload)
+        });
+        assert_ne!(first, second);
+        let server_id = triblespace_net::transport::sim::peer_id(&server_key);
+        let mut server = bring_up(&net, &server_key, source, None);
+        let mut reader = bring_up(&net, &reader_key, destination, Some(server_id));
+        server.set_replication(ReplicationMode::Full, [eager, lazy]);
+        server.activate_collections([eager, lazy]);
+        reader.set_replication(ReplicationMode::Full, [eager]);
+        reader.activate_collections([eager, lazy]);
+        let mut reconciler = Reconciler::default().with_replication(ReplicationMode::Full, [eager]);
+        advance(&clock, &mut [&mut server, &mut reader], 32).await;
+        for root in [eager, lazy] {
+            assert_eq!(records_of(&reader.snapshot().unwrap(), root), 1);
+        }
+        for _ in 0..8 {
+            reconcile_once(&clock, &mut reconciler, &mut reader, &mut [&mut server]).await;
+        }
+        assert!(reader.try_local(first.raw).is_some());
+        assert!(reader.try_local(second.raw).is_none());
+        reader.store().want(WantRequest::blob(second)).unwrap();
+        let mut fulfilled = 0;
+        for _ in 0..8 {
+            let stats =
+                reconcile_once(&clock, &mut reconciler, &mut reader, &mut [&mut server]).await;
+            fulfilled += stats.fulfilled;
+            if fulfilled == 1 {
+                break;
+            }
+        }
+        assert_eq!(fulfilled, 1);
+        assert!(reader.try_local(second.raw).is_some());
+    }));
+}
