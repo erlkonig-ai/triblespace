@@ -277,6 +277,34 @@ mod platform {
         }
     }
 
+    /// Heap-allocated callback state owned through a raw pointer rather than
+    /// `Box<C>`, so moving `Daemon<C>` or holding `&mut Daemon<C>` across
+    /// `DNSServiceProcessResult` never asserts `Box`'s `noalias` uniqueness
+    /// over a pointer live inside `libsystem_dnssd`.
+    struct Context<C>(*mut C);
+
+    // Owned exclusively by `Daemon<C>` and only accessed under `&mut Daemon<C>`
+    // (either directly between calls or synchronously inside a C callback).
+    unsafe impl<C: Send> Send for Context<C> {}
+
+    impl<C> Context<C> {
+        fn new(value: C) -> Self {
+            Self(Box::into_raw(Box::new(value)))
+        }
+
+        fn as_void(&self) -> *mut c_void {
+            self.0.cast()
+        }
+    }
+
+    impl<C> Drop for Context<C> {
+        fn drop(&mut self) {
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
+        }
+    }
+
     /// One connection to mDNSResponder and the state its callbacks write to.
     ///
     /// Fields drop in order: the reactor lets go of the socket before the
@@ -284,7 +312,7 @@ mod platform {
     struct Daemon<C> {
         fd: AsyncFd<Fd>,
         main: Ref,
-        context: Box<C>,
+        context: Context<C>,
     }
 
     impl<C> Daemon<C> {
@@ -294,9 +322,9 @@ mod platform {
             context: C,
             start: impl FnOnce(*mut DNSServiceRef, *mut c_void) -> i32,
         ) -> Result<Self, i32> {
-            let mut context = Box::new(context);
+            let context = Context::new(context);
             let mut sd: DNSServiceRef = std::ptr::null_mut();
-            let err = start(&mut sd, &mut *context as *mut C as *mut c_void);
+            let err = start(&mut sd, context.as_void());
             if err != NO_ERROR {
                 return Err(err);
             }
@@ -313,11 +341,23 @@ mod platform {
             Ok(Self { fd, main, context })
         }
 
+        /// Borrow the callback state between `process` calls (no C callback
+        /// can run while the caller holds `&self`).
+        fn context(&self) -> &C {
+            unsafe { &*self.context.0 }
+        }
+
+        /// Mutably borrow the callback state between `process` calls (no C
+        /// callback can run while the caller holds `&mut self`).
+        fn context_mut(&mut self) -> &mut C {
+            unsafe { &mut *self.context.0 }
+        }
+
         /// Start another operation on this connection: `op` gets a copy of
         /// the main ref to share and the callback context.
         fn share(&mut self, op: impl FnOnce(*mut DNSServiceRef, *mut c_void) -> i32) -> i32 {
             let mut sd = self.main.0;
-            op(&mut sd, &mut *self.context as *mut C as *mut c_void)
+            op(&mut sd, self.context.as_void())
         }
 
         /// Wait for replies and run their callbacks. A non-zero result means
@@ -413,7 +453,7 @@ mod platform {
                                 unavailable(&warned, "lost mDNSResponder", err);
                                 break;
                             }
-                            match daemon.context.0.take() {
+                            match daemon.context_mut().0.take() {
                                 Some(NO_ERROR) => info!(%name, %service, port, "dnssd: registered"),
                                 Some(NAME_CONFLICT) => {
                                     warn!(%name, %service, "dnssd: another host registered this endpoint id");
@@ -498,9 +538,16 @@ mod platform {
     impl Daemon<Found> {
         /// Look up the addresses of hosts the instance was newly found on.
         fn ask_hosts(&mut self) {
-            while self.context.asked < self.context.hosts.len() {
-                let (host, interface) = self.context.hosts[self.context.asked].clone();
-                self.context.asked += 1;
+            while let Some((host, interface)) = {
+                let found = self.context_mut();
+                if found.asked < found.hosts.len() {
+                    let pair = found.hosts[found.asked].clone();
+                    found.asked += 1;
+                    Some(pair)
+                } else {
+                    None
+                }
+            } {
                 let err = self.share(|sd, context| unsafe {
                     DNSServiceGetAddrInfo(
                         sd,
@@ -565,10 +612,10 @@ mod platform {
                         return None;
                     }
                     daemon.ask_hosts();
-                    let Some(port) = daemon.context.port else {
+                    let Some(port) = daemon.context().port else {
                         continue;
                     };
-                    let found = socket_addrs(&daemon.context.addrs, port);
+                    let found = socket_addrs(&daemon.context().addrs, port);
                     if !found.is_empty() && found != sent {
                         sent = found.clone();
                         return Some((found, (daemon, sent)));
