@@ -1771,3 +1771,208 @@ fn keyed_backfill_resumes_across_authors_after_reopen() {
     drop((second, again));
     pile.close().unwrap();
 }
+
+#[test]
+fn covered_changes_for_ignores_unrelated_blobs_on_settled_keyed_collections_and_catches_late_and_repaired_evidence()
+{
+    use crate::blob::encodings::UnknownBlob;
+    use crate::collection::observed_store::ObservedStore;
+    use crate::collection::CollectionRecordSelector;
+    use crate::repo::{BlobStoreList, Pile, StoreChanges, StoreDependencies, StoreSnapshot};
+    use anybytes::Bytes;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-changes-for.pile");
+    std::fs::File::create(&path).unwrap();
+
+    let root = Signer::ml_dsa_44_from_seed(&[61; 32]).unwrap();
+    let author = Signer::ml_dsa_44_from_seed(&[62; 32]).unwrap();
+
+    let mut pile = Pile::open(&path).unwrap();
+    let collection = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "keyed-watch",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [root.public_key()],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    pile.put::<SigningPublicKey, _>(author.public_key())
+        .unwrap();
+    let (proof, proof_sig) = KeyedCapabilityProof::new(
+        collection.handle().into(),
+        &root,
+        write_capability(),
+        author.public_key().get_handle(),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(proof_sig).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+    pile.commit_keyed(collection, &author, entity! { metadata::name: "first" })
+        .unwrap();
+    pile.flush().unwrap();
+
+    // 1. Settled keyed collection via ObservedStore: unrelated blob must NOT invalidate.
+    let before = pile.snapshot().unwrap();
+    let observed = ObservedStore::new(before.clone());
+    let _ = observed
+        .collection(collection)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+    let deps = observed.dependencies();
+    assert!(deps
+        .records
+        .contains(&CollectionRecordSelector::Collection(collection.handle())));
+
+    pile.put::<UnknownBlob, _>(Blob::new(Bytes::from_source(b"unrelated-blob-1".to_vec())))
+        .unwrap();
+    let after_unrelated = pile.snapshot().unwrap();
+    assert_eq!(
+        after_unrelated.changes_for(&before, &deps),
+        StoreChanges::NONE,
+        "unrelated blob must not invalidate a settled keyed collection"
+    );
+
+    // 2. Unsettled keyed collection (fresh open where collection was never settled):
+    // conservative BLOBS fallback still applies.
+    drop((before, after_unrelated));
+    pile.flush().unwrap();
+    pile.close().unwrap();
+    let mut fresh = Pile::open(&path).unwrap();
+    let cold_before = fresh.snapshot().unwrap();
+    let mut manual_deps = StoreDependencies::default();
+    manual_deps
+        .records
+        .insert(CollectionRecordSelector::Collection(collection.handle()));
+    fresh
+        .put::<UnknownBlob, _>(Blob::new(Bytes::from_source(b"unrelated-blob-2".to_vec())))
+        .unwrap();
+    let cold_after = fresh.snapshot().unwrap();
+    assert!(
+        cold_after
+            .changes_for(&cold_before, &manual_deps)
+            .contains(StoreChanges::BLOBS),
+        "unsettled keyed collection stays conservative on blob arrivals"
+    );
+
+    // 3. Late missing signature blob: unrelated blob stays NONE, exact signature arrival reports BLOBS.
+    let (late_data, late_meta) = crate::collection::PreparedCollectionCommit::from_fragment(
+        entity! { metadata::name: "late-sig" },
+    )
+    .store_dependencies(&mut fresh)
+    .unwrap();
+    let (late_commit, _late_key, late_sig) =
+        KeyedCommit::sign(&author, collection.handle(), late_data, late_meta).unwrap();
+    fresh.insert_keyed_commit(&late_commit).unwrap();
+    let awaiting_before = fresh.snapshot().unwrap();
+    let observed_await = ObservedStore::new(awaiting_before.clone());
+    let _ = observed_await
+        .collection(collection)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+    let await_deps = observed_await.dependencies();
+
+    fresh
+        .put::<UnknownBlob, _>(Blob::new(Bytes::from_source(b"unrelated-blob-3".to_vec())))
+        .unwrap();
+    let after_unrelated_3 = fresh.snapshot().unwrap();
+    assert_eq!(
+        after_unrelated_3.changes_for(&awaiting_before, &await_deps),
+        StoreChanges::NONE,
+        "unrelated blob must not wake an unrelated awaited signature"
+    );
+
+    fresh.put::<SigningSignature, _>(late_sig).unwrap();
+    let after_late_sig = fresh.snapshot().unwrap();
+    assert!(
+        after_late_sig
+            .changes_for(&awaiting_before, &await_deps)
+            .contains(StoreChanges::BLOBS),
+        "arrival of the awaited keyed signature blob must report BLOBS"
+    );
+    drop((
+        cold_before,
+        cold_after,
+        awaiting_before,
+        after_unrelated_3,
+        after_late_sig,
+    ));
+    fresh.flush().unwrap();
+    fresh.close().unwrap();
+
+    // 4. Corrupt signature blob + valid duplicate physical occurrence:
+    // unrelated blob stays NONE; appending valid duplicate signature blob reports BLOBS.
+    let mut corrupt_pile = Pile::open(&path).unwrap();
+    let (dup_data, dup_meta) = crate::collection::PreparedCollectionCommit::from_fragment(
+        entity! { metadata::name: "dup-sig" },
+    )
+    .store_dependencies(&mut corrupt_pile)
+    .unwrap();
+    let (dup_commit, _dup_key, dup_sig) =
+        KeyedCommit::sign(&author, collection.handle(), dup_data, dup_meta).unwrap();
+    let sig_len = dup_sig.bytes.len();
+    corrupt_pile.flush().unwrap();
+    let offset = std::fs::metadata(&path).unwrap().len();
+    let sig_handle = corrupt_pile
+        .put::<SigningSignature, _>(dup_sig.clone())
+        .unwrap();
+    assert_eq!(sig_handle, dup_commit.signature());
+    corrupt_pile.insert_keyed_commit(&dup_commit).unwrap();
+    corrupt_pile.flush().unwrap();
+    corrupt_pile.close().unwrap();
+
+    // Flip one byte inside the stored signature payload (after the 64-byte blob header).
+    let mut raw = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    raw.seek(SeekFrom::Start(offset + 64 + (sig_len as u64 / 2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    std::io::Read::read_exact(&mut raw, &mut byte).unwrap();
+    byte[0] ^= 0xff;
+    raw.seek(SeekFrom::Start(offset + 64 + (sig_len as u64 / 2)))
+        .unwrap();
+    raw.write_all(&byte).unwrap();
+    raw.sync_all().unwrap();
+    drop(raw);
+
+    let mut repair_pile = Pile::open(&path).unwrap();
+    let corrupt_before = repair_pile.snapshot().unwrap();
+    let observed_corrupt = ObservedStore::new(corrupt_before.clone());
+    let _ = observed_corrupt
+        .collection(collection)
+        .unwrap()
+        .view::<TribleSet>()
+        .unwrap();
+    let corrupt_deps = observed_corrupt.dependencies();
+
+    repair_pile
+        .put::<UnknownBlob, _>(Blob::new(Bytes::from_source(b"unrelated-blob-4".to_vec())))
+        .unwrap();
+    let after_unrelated_4 = repair_pile.snapshot().unwrap();
+    assert_eq!(
+        after_unrelated_4.changes_for(&corrupt_before, &corrupt_deps),
+        StoreChanges::NONE,
+        "unrelated blob must not wake a corrupt-signature collection"
+    );
+
+    // Append a valid duplicate physical occurrence of the exact same signature blob.
+    repair_pile.put::<SigningSignature, _>(dup_sig).unwrap();
+    let after_repair = repair_pile.snapshot().unwrap();
+    assert!(
+        after_repair
+            .changes_for(&corrupt_before, &corrupt_deps)
+            .contains(StoreChanges::BLOBS),
+        "duplicate physical occurrence repairing a corrupt signature blob must report BLOBS"
+    );
+    drop((corrupt_before, after_unrelated_4, after_repair));
+    repair_pile.close().unwrap();
+}

@@ -16,7 +16,7 @@ use crate::capability::keyed::KeyedCapabilityProof;
 use crate::capability::{CapabilityProof, CapabilityProofId, CapabilityResource};
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
-use crate::repo::async_store::AsyncBlobStoreAcquire;
+use crate::repo::async_store::{AsyncBlobStoreAcquire, AsyncBlobStoreGet};
 use crate::repo::{
     BlobInfo, BlobMetadata, BlobStoreGet, BlobStoreList, BlobStoreMeta, BlobStorePut,
     CapabilityProofRead, CapabilityProofStore, KeyedProofRead, KeyedProofStore, SnapshotSource,
@@ -182,6 +182,23 @@ impl<S: crate::repo::KeyedMergeStore> crate::repo::KeyedMergeStore for ObservedS
         result: super::CollectionData,
     ) -> Result<super::KeyedMerge, Self::KeyedMergeError> {
         self.inner.merge_keyed(signer, collection, inputs, result)
+    }
+}
+
+impl<S: AsyncBlobStoreGet> AsyncBlobStoreGet for ObservedStore<S> {
+    type GetError<E: std::error::Error + Send + Sync + 'static> = S::GetError<E>;
+
+    fn get<T, B>(
+        &self,
+        handle: Inline<Handle<B>>,
+    ) -> impl std::future::Future<Output = Result<T, Self::GetError<<T as TryFromBlob<B>>::Error>>> + Send
+    where
+        B: BlobEncoding + 'static,
+        T: TryFromBlob<B>,
+        Handle<B>: InlineEncoding,
+    {
+        self.observe_blob(handle);
+        self.inner.get(handle)
     }
 }
 

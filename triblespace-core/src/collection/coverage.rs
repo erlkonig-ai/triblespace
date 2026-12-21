@@ -1214,6 +1214,18 @@ impl CoverageIndex {
             .map(|key| (Inline::new(segment(key, 0)), Inline::new(segment(key, 32))))
     }
 
+    /// Blobs that settled keyed decisions for `collection` alone wait on.
+    pub(crate) fn awaited_keyed_evidence_in(
+        &self,
+        collection: CollectionHandle,
+    ) -> impl Iterator<Item = CollectionData> + '_ {
+        self.awaiting_keyed
+            .entries_under(&collection.raw)
+            .chain(self.awaiting_keyed_attaches.entries_under(&collection.raw))
+            .chain(self.awaiting_keyed_merges.entries_under(&collection.raw))
+            .map(|(key, _)| Inline::new(segment(key, 32)))
+    }
+
     /// Fingerprints of the keyed ATTACH records of `attached` this index
     /// verified and believed.
     pub(crate) fn accepted_keyed_attaches_in(&self, attached: CollectionHandle) -> Vec<[u8; 32]> {

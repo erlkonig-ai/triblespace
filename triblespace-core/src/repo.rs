@@ -181,6 +181,11 @@ impl StoreChanges {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+
+    /// Remove the bits of `other` from `self`.
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
 /// A value that a [`DependencySet`] holds as fixed-width PATCH key bytes.

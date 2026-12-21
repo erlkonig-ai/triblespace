@@ -1122,7 +1122,61 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
     }
 }
 
-impl<T: StoreSnapshot + BlobStoreList> StoreSnapshot for CoveredSnapshot<T> {
+impl<T: StoreSnapshot + BlobStoreList + RecordDelta> CoveredSnapshot<T> {
+    fn keyed_collection_blobs_changed(
+        &self,
+        previous: &Self,
+        physical: &StoreDependencies,
+    ) -> bool {
+        let Some(changed_keyed) = self.inner.keyed_record_collections(&previous.inner) else {
+            return true;
+        };
+        let lost = previous.inner.blobs_diff(&self.inner).any(|info| match info {
+            Ok(info) => !self.inner.contains_blob(info.handle).unwrap_or(false),
+            Err(_) => true,
+        });
+        if lost {
+            return true;
+        }
+        let prev_memo = previous.memo.lock().expect("coverage memo is not poisoned");
+        for selector in physical.records.iter() {
+            let CollectionRecordSelector::Collection(collection) = selector else {
+                continue;
+            };
+            if changed_keyed.contains(&collection) {
+                return true;
+            }
+            if prev_memo.keyed_settled.get(&collection.raw).is_some() {
+                let mut awaited = StoreDependencies::default();
+                for blob in prev_memo.index.awaited_keyed_evidence_in(collection) {
+                    awaited.blobs.insert(blob);
+                }
+                if !awaited.blobs.is_empty()
+                    && self
+                        .inner
+                        .changes_for(&previous.inner, &awaited)
+                        .contains(StoreChanges::BLOBS)
+                {
+                    return true;
+                }
+            } else {
+                let mut one = StoreDependencies::default();
+                one.records
+                    .insert(CollectionRecordSelector::Collection(collection));
+                if self
+                    .inner
+                    .changes_for(&previous.inner, &one)
+                    .contains(StoreChanges::BLOBS)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl<T: StoreSnapshot + BlobStoreList + RecordDelta> StoreSnapshot for CoveredSnapshot<T> {
     fn changes_since(&self, previous: &Self) -> StoreChanges {
         self.inner.changes_since(&previous.inner)
     }
@@ -1131,6 +1185,21 @@ impl<T: StoreSnapshot + BlobStoreList> StoreSnapshot for CoveredSnapshot<T> {
         let mut physical = dependencies.clone();
         physical.locators = Default::default();
         let mut changes = self.inner.changes_for(&previous.inner, &physical);
+        if changes.contains(StoreChanges::BLOBS)
+            && !physical.all_blobs
+            && !physical.records.is_empty()
+        {
+            let mut explicit_blobs = StoreDependencies::default();
+            explicit_blobs.blobs = physical.blobs.clone();
+            if !self
+                .inner
+                .changes_for(&previous.inner, &explicit_blobs)
+                .contains(StoreChanges::BLOBS)
+                && !self.keyed_collection_blobs_changed(previous, &physical)
+            {
+                changes = changes.without(StoreChanges::BLOBS);
+            }
+        }
         if !dependencies.locators.is_empty()
             && self.changes_since(previous).contains(StoreChanges::BLOBS)
         {
