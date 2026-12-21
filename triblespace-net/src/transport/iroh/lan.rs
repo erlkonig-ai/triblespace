@@ -84,6 +84,34 @@ fn networks(
     }
 }
 
+/// Bind a short-lived `SO_REUSEADDR + SO_REUSEPORT` IPv4 wildcard socket on
+/// `port` while opening per-interface mDNS sockets on macOS.
+///
+/// XNU's `SO_REUSEPORT` anti-hijacking check rejects a specific-IP
+/// `bind(iface_ip, 5353)` when another UID (`_mdnsresponder`) holds `*.5353`,
+/// unless the current UID already holds a `0.0.0.0:5353` socket. Both
+/// [`opens`] and `swarm-discovery 0.6.6`'s `Sockets::new` bind the specific
+/// interface socket before `0.0.0.0:5353`, so without this anchor the first
+/// listener on macOS fails with `EADDRINUSE` (`os error 48`). Holding it
+/// across [`opens`] and [`MdnsAddressLookup::build`] lets both succeed;
+/// dropping it once `reconcile` returns leaves `MdnsAddressLookup`'s own
+/// `0.0.0.0:5353` socket active.
+#[cfg(target_os = "macos")]
+fn wildcard_reuse_anchor(port: u16) -> Result<Socket, (&'static str, std::io::Error)> {
+    let socket =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| ("socket", e))?;
+    socket
+        .set_reuse_address(true)
+        .map_err(|e| ("set_reuse_address", e))?;
+    socket
+        .set_reuse_port(true)
+        .map_err(|e| ("set_reuse_port", e))?;
+    socket
+        .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+        .map_err(|e| ("bind", e))?;
+    Ok(socket)
+}
+
 /// Whether mDNS can speak on this network, asked by opening its socket.
 ///
 /// The mDNS crate (swarm-discovery 0.6.6) sends on the default route when it
@@ -216,6 +244,21 @@ impl Shared {
         let id = self.id;
         let service = self.service.as_deref();
         let probe_port = self.probe_port;
+        #[cfg(target_os = "macos")]
+        let _wildcard_anchor = if candidates
+            .iter()
+            .any(|net| !active.iter().any(|(existing, _)| existing == net))
+        {
+            match wildcard_reuse_anchor(5353) {
+                Ok(socket) => Some(socket),
+                Err((op, error)) => {
+                    warn!(op, %error, "mDNS wildcard reuse anchor unavailable on 0.0.0.0:5353");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let all_active = reconcile_entries(
             &mut active,
             candidates,
