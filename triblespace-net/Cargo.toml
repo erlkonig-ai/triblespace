@@ -44,6 +44,11 @@ libc = "0.2"
 # ring does not implement.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
+# LAN discovery through Avahi, the OS DNS-SD daemon on Linux, over the system
+# D-Bus (transport::iroh::dnssd). macOS reaches Bonjour through libSystem.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
 [dev-dependencies]
 # Exercise a legacy peer independently of the current iroh preset.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

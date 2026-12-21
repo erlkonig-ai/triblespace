@@ -13,6 +13,7 @@ use iroh_base::{EndpointAddr, EndpointId, IdentityScheme};
 use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug, warn};
 
+mod dnssd;
 mod lan;
 
 use super::{Alpn, Conn, Harness, Incoming, PeerId, Transport};
@@ -335,7 +336,8 @@ impl iroh::protocol::ProtocolHandler for ForwardHandler {
 /// tasks after this function returns.
 ///
 /// `bound` is the one address `builder` was told to bind, if any: peers on the
-/// networks it can be reached on find this endpoint by mDNS ([`lan`]).
+/// networks it can be reached on find this endpoint by mDNS ([`lan`]), and
+/// through the OS DNS-SD daemon ([`dnssd`]) when it listens on every interface.
 async fn bind_n0_endpoint(
     builder: iroh::endpoint::Builder,
     bound: Option<std::net::SocketAddr>,
@@ -347,6 +349,7 @@ async fn bind_n0_endpoint(
 
     if let Ok(lookups) = ep.address_lookup() {
         lookups.add(lan::LanDiscovery::start(ep.id(), bound, None).await);
+        lookups.add(dnssd::OsDnsSd::start(ep.id(), &ep.bound_sockets()));
     }
     Ok(ep)
 }
