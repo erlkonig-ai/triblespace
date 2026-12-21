@@ -35,7 +35,8 @@ use crate::repo::{BlobStoreGet, BlobStoreMeta, StoreRead};
 use crate::trible::Fragment;
 
 use super::{
-    collection_representation, CollectionData, CollectionHandle, KIND_COLLECTION_DESCRIPTOR,
+    collection_representation, CollectionData, CollectionHandle, CollectionRealizationError,
+    KIND_COLLECTION_DESCRIPTOR,
 };
 
 /// Failure of one exact canonical collection operation.
@@ -124,11 +125,11 @@ pub trait CollectionEncoding: BlobEncoding + MetaDescribe + Sized + 'static {
     /// This is not semantic validation: it neither recomputes the member nor
     /// proves its canonical bytes. It may read the named resident root, but
     /// must not request missing dependencies, persist, or otherwise change
-    /// storage.
+    /// storage. Preserve storage errors so a cancelled read remains identifiable.
     fn missing_representation_dependencies<R>(
         _member: CollectionData,
         _reader: &R,
-    ) -> Result<Vec<CollectionData>, CollectionOperationError>
+    ) -> Result<Vec<CollectionData>, CollectionRealizationError>
     where
         R: BlobStoreGet + BlobStoreMeta,
     {

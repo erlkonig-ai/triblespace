@@ -45,8 +45,8 @@ use triblespace_core::blob::Blob;
 use triblespace_core::collection::descriptor;
 use triblespace_core::collection::records::{mapping_algorithm, KIND_COLLECTION_MAPPING};
 use triblespace_core::collection::{
-    CollectionAttachment, CollectionData, CollectionEncoding, CollectionOperationError, Cover,
-    TryFromCover, TryFromCoverError,
+    CollectionAttachment, CollectionData, CollectionEncoding, CollectionOperationError,
+    CollectionRealizationError, Cover, TryFromCover, TryFromCoverError,
 };
 use triblespace_core::id::{ExclusiveId, Id};
 use triblespace_core::id_hex;
@@ -254,18 +254,18 @@ impl CollectionEncoding for PathSummaryBlob {
     fn missing_representation_dependencies<R>(
         member: CollectionData,
         reader: &R,
-    ) -> Result<Vec<CollectionData>, CollectionOperationError>
+    ) -> Result<Vec<CollectionData>, CollectionRealizationError>
     where
         R: triblespace_core::repo::BlobStoreGet + triblespace_core::repo::BlobStoreMeta,
     {
         let root = reader
             .get::<Blob<Self>, Self>(Handle::<Self>::from_hash(member))
-            .map_err(|source| CollectionOperationError::Fatal(source.to_string()))?;
+            .map_err(|e| CollectionRealizationError::storage("read representation root", e))?;
         let automaton = PathSummaryBlob::automaton_handle(&root)
-            .map_err(|source| CollectionOperationError::Fatal(source.to_string()))?;
+            .map_err(|e| CollectionRealizationError::resolution_from("decode representation root", e))?;
         let resident = reader
             .metadata(automaton)
-            .map_err(|source| CollectionOperationError::Fatal(source.to_string()))?
+            .map_err(|e| CollectionRealizationError::storage("inspect representation dependency", e))?
             .is_some();
         Ok(if resident {
             Vec::new()

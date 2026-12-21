@@ -141,7 +141,8 @@ pub enum CollectionRealizationError {
 }
 
 impl CollectionRealizationError {
-    pub(super) fn storage(
+    /// Keep a storage failure as the typed cause of a realization error.
+    pub fn storage(
         operation: &'static str,
         source: impl Error + Send + Sync + 'static,
     ) -> Self {

@@ -37,7 +37,7 @@ use crate::repo::{BlobStoreGet, BlobStoreMeta};
 use super::records::mapping_reads_attached;
 use super::{
     AttachMapping, CanonicalAttachment, Collection, CollectionAttachment, CollectionData,
-    CollectionEncoding, CollectionHandle, CollectionOperationError,
+    CollectionEncoding, CollectionHandle, CollectionOperationError, CollectionRealizationError,
 };
 
 mod collection;
@@ -141,18 +141,18 @@ impl CollectionEncoding for Rank9AcceleratedSuccinctArchiveBlob {
     fn missing_representation_dependencies<R>(
         member: CollectionData,
         reader: &R,
-    ) -> Result<Vec<CollectionData>, CollectionOperationError>
+    ) -> Result<Vec<CollectionData>, CollectionRealizationError>
     where
         R: BlobStoreGet + BlobStoreMeta,
     {
         let root = reader
             .get::<Blob<Self>, Self>(Handle::<Self>::from_hash(member))
-            .map_err(|error| CollectionOperationError::Fatal(error.to_string()))?;
+            .map_err(|e| CollectionRealizationError::storage("read representation root", e))?;
         let source = Self::source_handle(&root)
-            .map_err(|error| CollectionOperationError::Fatal(error.to_string()))?;
+            .map_err(|e| CollectionRealizationError::resolution_from("decode representation root", e))?;
         let resident = reader
             .metadata(source)
-            .map_err(|error| CollectionOperationError::Fatal(error.to_string()))?
+            .map_err(|e| CollectionRealizationError::storage("inspect representation dependency", e))?
             .is_some();
         Ok(if resident {
             Vec::new()

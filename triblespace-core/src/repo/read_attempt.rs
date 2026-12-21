@@ -19,6 +19,11 @@ pub struct ReadFailure(Arc<dyn Error + Send + Sync>);
 
 impl ReadFailure {
     pub(crate) fn new(error: impl Error + Send + Sync + 'static) -> Self {
+        // A coverage retry may read through an acquiring reader which already
+        // returned a ReadFailure. Keep the original cause one level down.
+        if let Some(failure) = (&error as &dyn Error).downcast_ref::<Self>() {
+            return failure.clone();
+        }
         Self(Arc::new(error))
     }
 }
