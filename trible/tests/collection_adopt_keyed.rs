@@ -386,6 +386,8 @@ fn a_keyed_adopter_without_write_is_refused_before_signing() {
         output_text.contains("not an admitted writer"),
         "{output_text}"
     );
+    assert!(output_text.contains("`grant-write`"), "{output_text}");
+    assert!(output_text.contains("`grant-plan`"), "{output_text}");
     assert_eq!(fixture.claims(), before, "nothing signed");
 }
 

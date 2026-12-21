@@ -732,10 +732,9 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
                 if !args.allow_inadmissible_signer {
                     bail!(
                         "this key is not an admitted writer on {} of the target(s) for keyed claims. \
-                         Claims signed with it would be resident and read as absent. A keyed WRITE \
-                         grant must come from a root of the target's ML-DSA-44 binding as a keyed \
-                         proof; no trible command issues one yet (`grant-write` issues a legacy \
-                         proof, which keyed admission does not read). For staging only, \
+                         Claims signed with it would be resident and read as absent. Use `grant-write` or \
+                         `grant-plan` with the target's ML-DSA-44 root key(s) to grant WRITE. \
+                         The recipient's public key blob must be resident. For staging only, \
                          --allow-inadmissible-signer signs anyway; a cutover needs an admitted \
                          writer",
                         inadmissible.len()
