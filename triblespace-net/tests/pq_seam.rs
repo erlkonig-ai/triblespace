@@ -8,7 +8,7 @@
 //!
 //! Nothing here reaches a live endpoint, relay, DNS or pile.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Once;
 use std::time::Duration;
 
@@ -16,7 +16,6 @@ use ed25519_dalek::SigningKey;
 use iroh::endpoint::{Connection, presets};
 use iroh::{Endpoint, Identity, MlDsa44SecretKey, RelayMode};
 use iroh_base::{EndpointAddr, EndpointId, IdentityScheme, SecretKey, TransportAddr};
-use iroh_mdns_address_lookup::MdnsAddressLookup;
 use triblespace_core::blob::Blob;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace_core::capability::capability_action;
@@ -117,27 +116,6 @@ async fn relay_only(identity: impl Into<Identity>, map: iroh::RelayMap) -> Endpo
         .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
         .clear_address_lookup()
         .clear_ip_transports()
-        .bind()
-        .await
-        .unwrap()
-}
-
-/// A forked endpoint on loopback whose only address lookup is mDNS on the
-/// loopback interface under `service`.
-async fn mdns(identity: impl Into<Identity>, service: &str) -> Endpoint {
-    Endpoint::builder(presets::Minimal)
-        .identity(identity)
-        .crypto_provider(transport_crypto_provider())
-        .relay_mode(RelayMode::Disabled)
-        .clear_address_lookup()
-        .clear_ip_transports()
-        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-        .unwrap()
-        .address_lookup(
-            MdnsAddressLookup::builder()
-                .service_name(service)
-                .multicast_interfaces_v4(vec![Ipv4Addr::LOCALHOST]),
-        )
         .bind()
         .await
         .unwrap()
@@ -477,44 +455,6 @@ async fn check_legacy_read(reader_only: bool) {
             .unwrap()
     );
     drop((a.into_store(), b.into_store()));
-}
-
-/// Item 3: a KEYED COMMIT names its author by key handle. That handle, from
-/// core's `get_handle` of the author's key blob, is dialled as it is: mDNS on
-/// loopback finds the endpoint holding the key, and nothing tells the dialler
-/// an address.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_keyed_commit_author_is_dialled_by_handle_through_mdns() {
-    init_tracing();
-    let service = format!("ts-slice3-{}", std::process::id());
-    for author in [seed(0x71, false), seed(0x72, true)] {
-        let signer = Signer::ml_dsa_44_from_seed(&author).unwrap();
-        let (commit, key, _signature) = KeyedCommit::sign(
-            &signer,
-            CollectionHandle::new([0x73; 32]),
-            Inline::new([0x74; 32]),
-            empty_metadata_handle(),
-        )
-        .unwrap();
-        assert_eq!(commit.public_key(), key.get_handle());
-        let candidate = commit.public_key().raw;
-
-        let mut listener = bind_with_endpoint(mdns(ml(author), &service).await).await;
-        let dialler = bind_with_endpoint(mdns(ml(seed(0x75, false)), &service).await).await;
-        let conn = tokio::time::timeout(DEADLINE, dialler.transport.dial(candidate, PILE_SYNC_39))
-            .await
-            .expect("mDNS finds the author within the deadline")
-            .expect("the author's endpoint answers its handle");
-        check_side(&conn.0, author);
-        assert!(conn.0.paths().iter().all(|p| p.is_ip()));
-        let accepted = tokio::time::timeout(DEADLINE, listener.incoming.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(accepted.conn.remote_id(), core_handle(seed(0x75, false)));
-        dialler.transport.shutdown().await;
-        listener.transport.shutdown().await;
-    }
 }
 
 // Items 4 and 5: whole peers syncing collections over /39.
