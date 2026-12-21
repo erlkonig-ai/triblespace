@@ -655,3 +655,142 @@ fn a_checked_plan_refuses_a_chain() {
         "{output_text}"
     );
 }
+
+#[test]
+fn init_with_typed_key_registers_the_nodes_config_before_any_adoption() {
+    use triblespace_core::collection::selection::keyed_config_handle;
+    use triblespace_core::signing_key_file::init_typed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.pile");
+    std::fs::File::create(&path).unwrap();
+    let key = dir.path().join("typed.key");
+    let signer = init_typed(&key, SCHEME_ML_DSA_44).unwrap();
+    let expected = keyed_config_handle(&signer.public_key()).unwrap();
+    let init = || {
+        trible()
+            .args(["pile", "collection", "init"])
+            .arg(&path)
+            .args(["config", "--key"])
+            .arg(&key)
+            .output()
+            .unwrap()
+    };
+    let first = init();
+    assert!(first.status.success(), "{}", text(&first));
+    assert_eq!(text(&first).trim(), handle_text(expected));
+    let before = std::fs::read(&path).unwrap();
+    assert!(init().status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut pile = Pile::open(&path).unwrap();
+    assert_eq!(
+        pile.snapshot()
+            .unwrap()
+            .keyed_commits(expected)
+            .unwrap()
+            .into_iter()
+            .count(),
+        0
+    );
+    pile.close().unwrap();
+}
+
+#[test]
+fn init_rejects_mixed_roots_and_unsupported_or_incomplete_typed_keys_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unchanged.pile");
+    std::fs::File::create(&path).unwrap();
+    let key = dir.path().join("ed.key");
+    triblespace_core::signing_key_file::init_typed(&key, SCHEME_ED25519).unwrap();
+    let public = triblespace_core::signing::Signer::ml_dsa_44_from_seed(&[21; 32])
+        .unwrap()
+        .public_key();
+    let hex = hex::encode(&public.bytes);
+    let handle = hex::encode(public.get_handle().raw);
+    for args in [
+        vec!["--key", key.to_str().unwrap()],
+        vec!["--keyed-root", &handle],
+        vec!["--keyed-root", &hex, "--root", &handle],
+        vec!["--keyed-root", &hex, "--key", key.to_str().unwrap()],
+    ] {
+        let result = trible()
+            .args(["pile", "collection", "init"])
+            .arg(&path)
+            .arg("config")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn init_like_rekeys_a_tagged_root_without_copying_the_old_policy() {
+    use triblespace_core::capability::policy::resource_policy;
+    use triblespace_core::collection::{records, ACTION_READ};
+    use triblespace_core::metadata::MetaDescribe;
+    use triblespace_core::signing::Signer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("roles.pile");
+    std::fs::File::create(&path).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let bundle = Id::new([17; 16]).unwrap();
+    let named = |bindings: Fragment| {
+        entity! {
+            metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, bundle],
+            records::collection_name: "one role".to_owned(),
+            metadata::supersedes: Id::new([18;16]).unwrap(),
+            resource_policy*: bindings,
+            records::collection_representation*: SimpleArchive::describe(),
+        }
+    };
+    let legacy = SigningKey::from_bytes(&[10; 32]);
+    let old = pile
+        .register_collection::<SimpleArchive>(named(
+            private_policy(legacy.verifying_key()).fragment(),
+        ))
+        .unwrap()
+        .handle();
+    pile.close().unwrap();
+    let roots = [11, 12, 13].map(|n| Signer::ml_dsa_44_from_seed(&[n; 32]).unwrap().public_key());
+    let keys = roots.clone().map(|k| hex::encode(&k.bytes));
+    let run = |order: &[usize], threshold: &str| {
+        let mut cmd = trible();
+        cmd.args(["pile", "collection", "init"]).arg(&path).args([
+            "--like",
+            &handle_text(old),
+            "--threshold",
+            threshold,
+        ]);
+        for &i in order {
+            cmd.args(["--keyed-root", &keys[i]]);
+        }
+        cmd.output().unwrap()
+    };
+    let before = std::fs::read(&path).unwrap();
+    assert!(!run(&[0, 0], "2").status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for threshold in [1, 2] {
+        let bind = |action: Id| {
+            quorum_binding(
+                entity! { capability_action: action },
+                roots.clone(),
+                threshold,
+            )
+            .unwrap()
+        };
+        let expected = named(bind(ACTION_READ) + bind(ACTION_WRITE));
+        let expected = IntoBlob::<SimpleArchive>::to_blob(expected.facts().clone()).get_handle();
+        let result = run(&[0, 1, 2], &threshold.to_string());
+        assert!(result.status.success(), "{}", text(&result));
+        assert_eq!(text(&result).trim(), handle_text(expected));
+        let first = std::fs::read(&path).unwrap();
+        let repeated = run(&[2, 0, 1], &threshold.to_string());
+        assert!(repeated.status.success(), "{}", text(&repeated));
+        assert_eq!(result.stdout, repeated.stdout);
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+    }
+}

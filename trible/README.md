@@ -247,10 +247,22 @@ and WRITE admission policies, representation, and concrete mapping, together
 with the encoding and mapping-algorithm descriptions.
 `pile blob inspect` sees only the encoded blob; these subcommands decode it.
 
-- `pile collection init <PILE> <NAME> [--key PATH]` — register a canonical
-  named `SimpleArchive` descriptor whose direct READ and WRITE root is an
-  existing durable signing key, then print its exact handle. It stores no
-  synthetic commit and is idempotent.
+- `pile collection init <PILE> <NAME> [--key PATH]` registers a named
+  `SimpleArchive` root and prints its exact handle. An existing untyped
+  Ed25519 or typed ML-DSA-44 key supplies both READ and WRITE. For example,
+  `init <PILE> config --key PATH` registers the typed node's private Config
+  when PATH names its typed ML-DSA-44 key.
+- To use public keys alone, repeat `--root` for legacy Ed25519 keys or
+  `--keyed-root` for complete ML-DSA-44 public blobs in hex (scheme and key,
+  not handles). Use one family per collection. `--threshold N` defaults to
+  one distinct root.
+- Replace the name with `--like <HANDLE>` to retain an existing local
+  SimpleArchive root's name and root attributes, including workspace tags
+  and role IDs. This replaces **all** old policy links with the specified
+  READ and WRITE bindings. It does not recursively copy annotation subgraphs.
+  Check the resulting handle against the intended policy before adoption.
+  Initialization copies no commits or grants and changes no workspace or
+  sync selections. Repeating the same initialization is idempotent.
 - `pile collection list [--metadata] <PILE>` — one row per distinct collection the pile's commit / merge / derive records reference, with the decoded name/source anchor, READ and WRITE policies, representation, and mapping algorithm (known representation and algorithm ids are named). Pass `--metadata` for per-collection record counts and the descriptor blob's size and storage timestamp.
 - `pile collection show <PILE> <HANDLE>` — decode one descriptor, its anchor,
   READ and WRITE policies, representation, mapping, and referencing record

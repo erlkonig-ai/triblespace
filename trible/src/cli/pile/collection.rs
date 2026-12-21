@@ -80,30 +80,31 @@ const ABBREV: usize = 16;
 
 #[derive(Parser)]
 pub enum Command {
-    /// Register one named root collection and print its exact handle.
-    ///
-    /// Without `--root`, the existing signing key becomes the direct READ
-    /// and WRITE root. With `--root` the listed public keys are the roots
-    /// and `--threshold` of them must support an admission; no signing key
-    /// is needed, because a descriptor is content. Root order does not
-    /// change the handle. This stores only the canonical descriptor closure:
-    /// it does not create a synthetic commit, and repeating it is idempotent.
+    /// Register a named SimpleArchive root. Repeating it stores no new commit.
+    /// The existing key selects legacy Ed25519 or typed ML-DSA-44. Explicit
+    /// public roots need no signing key and apply to both READ and WRITE.
     Init {
         /// Path to the pile file to update.
         pile: PathBuf,
-        /// Stable name carried by the root collection descriptor.
-        name: String,
-        /// Existing READ/WRITE-root signing key. Defaults to TRIBLESPACE_KEY
-        /// or self.key beside the pile; a missing key is never created.
-        /// Ignored when `--root` is given.
+        /// Name for a new root, or use --like to retain a root's name and annotations.
+        #[arg(required_unless_present = "like", conflicts_with = "like")]
+        name: Option<String>,
+        /// Exact local root handle. Preserve its root fields except policy links.
+        /// No records, grants or attached collections are copied.
+        #[arg(long)]
+        like: Option<String>,
+        /// Existing signing key. Defaults to TRIBLESPACE_KEY or self.key beside the pile.
+        /// Ignored with --root.
         #[arg(long)]
         key: Option<PathBuf>,
-        /// A READ and WRITE root's Ed25519 public key (hex or z-base-32).
-        /// Repeat for several roots.
+        /// Ed25519 public key (hex or z-base-32). Repeat for several roots.
         #[arg(long = "root")]
         roots: Vec<String>,
-        /// How many of the roots must support an admission. Defaults to 1.
-        /// Requires `--root`.
+        /// Complete ML-DSA-44 public key blob in hex, including its scheme.
+        /// Repeat for several roots. A key handle alone is insufficient.
+        #[arg(long = "keyed-root", conflicts_with_all = ["roots", "key"])]
+        keyed_roots: Vec<String>,
+        /// Required distinct roots. Defaults to one.
         #[arg(long)]
         threshold: Option<u32>,
     },
@@ -566,7 +567,9 @@ pub fn run(cmd: Command) -> Result<()> {
             key,
             roots,
             threshold,
-        } => run_init(pile, name, key, roots, threshold),
+            like,
+            keyed_roots,
+        } => run_init(pile, name, like, key, roots, keyed_roots, threshold),
         Command::List {
             path,
             named,
@@ -696,45 +699,131 @@ pub fn run(cmd: Command) -> Result<()> {
 
 fn run_init(
     path: PathBuf,
-    name: String,
+    name: Option<String>,
+    like: Option<String>,
     key: Option<PathBuf>,
     roots: Vec<String>,
+    keyed_roots: Vec<String>,
     threshold: Option<u32>,
 ) -> Result<()> {
-    let admission = if roots.is_empty() {
-        if threshold.is_some() {
-            bail!("--threshold needs at least one --root");
-        }
-        let key_path = triblespace_core::signing_key_file::resolve_path(key.as_deref(), &path);
-        let root =
-            triblespace_core::signing_key_file::load_existing(&key_path).map_err(|error| {
-                anyhow!(
-                    "load collection-root signing key {}: {error}",
-                    key_path.display()
-                )
-            })?;
-        AdmissionPolicy::direct(root.verifying_key())
-    } else {
+    use triblespace_core::signing_key_file::{self, LoadedKey};
+    let bindings = if !keyed_roots.is_empty() {
+        let keys = keyed_roots
+            .iter()
+            .map(|text| {
+                let bytes = hex::decode(text).map_err(|_| anyhow!("invalid --keyed-root hex"))?;
+                Ok(Blob::new(bytes.into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        keyed_bindings(&keys, threshold.unwrap_or(1))?
+    } else if !roots.is_empty() {
         let roots = roots
             .iter()
             .map(|root| parse_recipient_key(root))
             .collect::<Result<Vec<_>>>()?;
-        AdmissionPolicy::quorum(roots, threshold.unwrap_or(1), None)
-            .map_err(|error| anyhow!("invalid root quorum: {error}"))?
+        let policy = AdmissionPolicy::quorum(roots, threshold.unwrap_or(1), None)
+            .map_err(|error| anyhow!("invalid root quorum: {error}"))?;
+        CollectionPolicy::new(policy.clone(), policy).fragment()
+    } else {
+        if threshold.is_some() {
+            bail!("--threshold needs at least one --root or --keyed-root");
+        }
+        let key_path = signing_key_file::resolve_path(key.as_deref(), &path);
+        match signing_key_file::load_any(&key_path).map_err(|error| {
+            anyhow!(
+                "load collection-root signing key {}: {error}",
+                key_path.display()
+            )
+        })? {
+            LoadedKey::Legacy(key) => {
+                triblespace_core::collection::private_policy(key.verifying_key()).fragment()
+            }
+            LoadedKey::Typed(key) => keyed_bindings(&[key.public_key()], 1)?,
+        }
     };
-
     let mut pile = open_refreshed(&path)?;
-    let handle_res = pile
-        .collection(&name, CollectionPolicy::new(admission.clone(), admission))
-        .map(|collection| collection.handle())
-        .map_err(|error| anyhow!("register collection descriptor: {error}"));
-    let close_res = pile
+    let result = (|| -> Result<_> {
+        let fragment = match like {
+            Some(handle) => root_like(
+                &pile.snapshot()?,
+                parse_collection_handle(&handle)?,
+                bindings,
+            )?,
+            None => descriptor::named_with_policies::<SimpleArchive>(
+                &name.expect("required by clap"),
+                bindings,
+            ),
+        };
+        Ok(pile
+            .register_collection::<SimpleArchive>(fragment)
+            .map_err(|error| anyhow!("register collection descriptor: {error}"))?
+            .handle())
+    })();
+    let closed = pile
         .close()
         .map_err(|error| anyhow!("pile close: {error:?}"));
-    let handle = handle_res.and_then(|handle| close_res.map(|()| handle))?;
-
+    let handle = result?;
+    closed?;
     println!("blake3:{}", handle_hex(handle));
     Ok(())
+}
+
+fn keyed_bindings(keys: &[Blob<SigningPublicKey>], threshold: u32) -> Result<Fragment> {
+    use triblespace_core::capability::capability_action;
+    use triblespace_core::collection::{successor::quorum_binding, ACTION_READ, ACTION_WRITE};
+    use triblespace_core::macros::entity;
+    let bind = |action: Id| {
+        quorum_binding(
+            entity! { capability_action: action },
+            keys.iter().cloned(),
+            threshold,
+        )
+    };
+    Ok(bind(ACTION_READ)? + bind(ACTION_WRITE)?)
+}
+
+/// Build the ordinary root with fresh policy definitions, then include the
+/// template's application-specific fields in its intrinsic identity. Never
+/// bring over any subgraph of the old policies.
+fn root_like(
+    snapshot: &PileSnapshot,
+    handle: CollectionHandle,
+    bindings: Fragment,
+) -> Result<Fragment> {
+    use triblespace_core::trible::{build_intrinsic_entity, IntrinsicEntityRow};
+    let old: TribleSet = snapshot.get(handle)?;
+    let source = descriptor::entity(&old)?;
+    if descriptor::source(&old)?.is_some()
+        || !descriptor::parents(&old)?.is_empty()
+        || descriptor::representation(&old)?
+            != SimpleArchive::describe()
+                .root()
+                .expect("representation root")
+    {
+        bail!("--like requires a SimpleArchive root");
+    }
+    let name: anybytes::View<str> = snapshot
+        .get(descriptor::name(&old)?.ok_or_else(|| anyhow!("--like requires a named root"))?)?;
+    let fresh = descriptor::named_with_policies::<SimpleArchive>(&name, bindings);
+    let root = fresh.root().expect("named root");
+    let (_, facts, meta, blobs) = fresh.into_parts();
+    let rows = old
+        .iter()
+        .filter(|t| *t.e() == source && *t.a() != resource_policy.id())
+        .chain(facts.iter().filter(|t| *t.e() == root))
+        .map(|t| {
+            IntrinsicEntityRow::new(
+                *t.a(),
+                t.v::<triblespace_core::inline::encodings::UnknownInline>()
+                    .raw,
+            )
+        })
+        .collect();
+    let (id, mut descriptor) = build_intrinsic_entity(rows);
+    for fact in facts.iter().filter(|t| *t.e() != root) {
+        descriptor.insert(fact);
+    }
+    Ok(Fragment::rooted_from_parts(id, descriptor, meta, blobs))
 }
 
 /// Parse a collection handle, accepting both `blake3:HEX` and a bare `HEX`.
