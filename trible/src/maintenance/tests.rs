@@ -1574,3 +1574,223 @@ async fn skipping_the_census_preserves_publications_and_wakeups() {
         pile.close().unwrap();
     }
 }
+
+/// An up-to-date registered attached hop records its read dependencies when
+/// `pending()` returns 0, so unrelated collection writes skip calling
+/// `pending()` on it again — and a deferring sibling's `due()` wakes only the
+/// deferring registration, not unrelated pure attached mappings.
+#[tokio::test]
+async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_due() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use triblespace_core::collection::{CollectionSnapshotExt, DerivedMapping};
+    use triblespace_core::macros::entity;
+
+    struct CountingAttached {
+        inner: AttachedMapping<RenamedIdSet>,
+        pending_by_target: std::sync::Mutex<BTreeMap<CollectionHandle, usize>>,
+    }
+
+    impl CountingAttached {
+        fn pending_calls(&self, handle: CollectionHandle) -> usize {
+            *self
+                .pending_by_target
+                .lock()
+                .unwrap()
+                .get(&handle)
+                .unwrap_or(&0)
+        }
+    }
+
+    impl Mappings for CountingAttached {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.inner.runs(algorithm)
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            snapshot: &R,
+            handle: CollectionHandle,
+            algorithm: Id,
+        ) -> Result<usize, triblespace_core::collection::CollectionRealizationError> {
+            *self
+                .pending_by_target
+                .lock()
+                .unwrap()
+                .entry(handle)
+                .or_insert(0) += 1;
+            self.inner.pending(snapshot, handle, algorithm)
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            handle: CollectionHandle,
+            algorithm: Id,
+            signer: &'a SigningKey,
+        ) -> triblespace_core::collection::Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            self.inner.maintain(pile, snapshot, handle, algorithm, signer)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("skip-pending.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[93; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+
+    let source_a = pile.collection("source-a", policy.clone()).unwrap();
+    let att_a = pile.attach(source_a, RenamedIdSet).unwrap();
+    let source_b = pile.collection("source-b", policy.clone()).unwrap();
+    let att_b = pile.attach(source_b, RenamedIdSet).unwrap();
+    let source_c = pile.collection("source-c", policy.clone()).unwrap();
+    let copy_c = pile.derive_with(source_c, CopyNodes, policy).unwrap();
+
+    // Bring A completely up-to-date BEFORE starting the driver so A hits
+    // `pending() == 0` on Pass 1. Give C one commit so Deferring defers it.
+    pile.commit(
+        source_a,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    pile.maintain_attached_with::<RenamedIdSet>(att_a, &signer)
+        .await
+        .unwrap();
+    pile.commit(
+        source_c,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+
+    let mut driver = Driver::new(
+        [
+            Target::Handle(att_a.handle()),
+            Target::Handle(att_b.handle()),
+            Target::Handle(copy_c.handle()),
+        ],
+        true,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap()
+    .with_registered(CountingAttached {
+        inner: AttachedMapping::new(RENAMED_ID_SET),
+        pending_by_target: Default::default(),
+    })
+    .with_registered(Deferring {
+        inner: DerivedMapping::new(COPY_NODES),
+        attempts: AtomicUsize::new(0),
+        due: Default::default(),
+    });
+
+    // Pass 1: A checks pending once (sees 0 and caches MaintenanceHop), B sees 0,
+    // C defers with `due = Some(now)`.
+    driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    let a_after_pass1 = driver.registered().0 .1.pending_calls(att_a.handle());
+    let b_after_pass1 = driver.registered().0 .1.pending_calls(att_b.handle());
+    assert_eq!(a_after_pass1, 1);
+    assert_eq!(b_after_pass1, 1);
+    assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 1);
+
+    // Pass 2: C is due on an unchanged store. C runs and completes, while
+    // neither A nor B re-calls `pending()`.
+    driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        driver.registered().0 .1.pending_calls(att_a.handle()),
+        a_after_pass1,
+        "deferring sibling due must not re-check unrelated attached mapping A"
+    );
+    assert_eq!(
+        driver.registered().0 .1.pending_calls(att_b.handle()),
+        b_after_pass1,
+        "deferring sibling due must not re-check unrelated attached mapping B"
+    );
+    // Settle any catch-up pass from C's publication.
+    while driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .is_some()
+    {}
+    let a_quiet = driver.registered().0 .1.pending_calls(att_a.handle());
+    assert_eq!(a_quiet, a_after_pass1);
+
+    // Commit ONLY to source_b: B attaches it, while A does NOT re-call pending().
+    pile.commit(
+        source_b,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    let mut b_ticks = 0usize;
+    while driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .is_some()
+    {
+        b_ticks += 1;
+        assert!(b_ticks <= 4);
+    }
+    assert_eq!(
+        driver.registered().0 .1.pending_calls(att_a.handle()),
+        a_quiet,
+        "unrelated commit on source_b must not re-check unchanged att_a"
+    );
+    assert!(
+        pile.snapshot()
+            .unwrap()
+            .attached(att_b)
+            .unwrap()
+            .residual()
+            .is_empty()
+    );
+
+    // Now commit to source_a: A wakes up from its cached pending dependencies
+    // and attaches the new commit.
+    pile.commit(
+        source_a,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    let mut a_ticks = 0usize;
+    while driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .is_some()
+    {
+        a_ticks += 1;
+        assert!(a_ticks <= 4);
+    }
+    assert!(
+        driver.registered().0 .1.pending_calls(att_a.handle()) > a_quiet,
+        "commit on source_a must wake att_a"
+    );
+    assert!(
+        pile.snapshot()
+            .unwrap()
+            .attached(att_a)
+            .unwrap()
+            .residual()
+            .is_empty()
+    );
+
+    drop(driver);
+    pile.close().unwrap();
+}

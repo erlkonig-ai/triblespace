@@ -367,10 +367,8 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
         let before = store
             .snapshot()
             .map_err(|error| anyhow!("pile snapshot: {error:?}"))?;
-        let due = self
-            .registered
-            .due()
-            .is_some_and(|due| due <= Instant::now());
+        let now = Instant::now();
+        let due = self.registered.due().is_some_and(|due| due <= now);
         if !self.catch_up
             && !due
             && !self
@@ -393,6 +391,7 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
             self.backend,
             self.attachment_limit,
             &self.registered,
+            due,
             &mut self.state,
             self.telemetry.as_mut(),
             observer,
@@ -840,6 +839,7 @@ async fn maintenance_pass_observed<S: Store + AsyncBlobStoreAcquire + Send>(
         succinct_backend,
         Budget::SourceBytes(8 * 1024 * 1024),
         &(),
+        false,
         state,
         telemetry,
         &mut |_| {},
@@ -855,6 +855,7 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
     succinct_backend: SuccinctBackend,
     attachment_limit: Budget,
     registered: &impl Mappings,
+    due: bool,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
     observer: &mut (dyn FnMut(Event) + Send),
@@ -870,6 +871,7 @@ async fn maintenance_pass_events<S: Store + AsyncBlobStoreAcquire + Send>(
         succinct_backend,
         attachment_limit,
         registered,
+        due,
         state,
         telemetry.as_deref_mut(),
         observer,
@@ -893,6 +895,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
     succinct_backend: SuccinctBackend,
     attachment_limit: Budget,
     registered: &impl Mappings,
+    due: bool,
     state: &mut MaintenanceState<S::Snapshot>,
     mut telemetry: Option<&mut maintenance_telemetry::Telemetry>,
     observer: &mut (dyn FnMut(Event) + Send),
@@ -902,6 +905,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
             .map_err(|error| anyhow!("pile snapshot: {error:?}"))?,
     );
     registered.begin_pass(&snapshot);
+    let due_cleared_by_begin_pass = due && registered.due().is_none();
     let mut selected = BTreeSet::new();
     let mut pass = Pass::default();
     for reference in references {
@@ -976,27 +980,74 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                     continue;
                 }
             };
-            // A registered hop is its registration's to decide: what it
-            // deferred (a failed bind, a model waiting for a pass) is no
-            // change of input, so its pending work is asked, not inferred.
+            // A registered hop with unchanged inputs only needs a pending check
+            // when a previous turn ended Partial or its registration has
+            // deferred work due now. Pure registrations whose inputs did not
+            // change skip `pending()` altogether (avoiding full cover walks on
+            // every unrelated write).
             let changed = state.needs_work(handle, &before);
-            let registered_pending = before
+            let is_partial = state
+                .hops
+                .get(&handle)
+                .is_some_and(|hop| hop.progress == Progress::Partial);
+            let check_hop = if changed || is_partial || due_cleared_by_begin_pass {
+                true
+            } else if due {
+                let now = Instant::now();
+                before
+                    .get::<TribleSet, SimpleArchive>(handle)
+                    .ok()
+                    .and_then(|facts| descriptor::mapping_algorithm(&facts).ok().flatten())
+                    .is_some_and(|algorithm| {
+                        registered
+                            .due_for(algorithm)
+                            .is_some_and(|at| at <= now)
+                    })
+            } else {
+                false
+            };
+            if !check_hop {
+                continue;
+            }
+            let observed_pending = ObservedStore::new(before.clone());
+            let registered_pending = observed_pending
                 .get::<TribleSet, SimpleArchive>(handle)
                 .ok()
                 .and_then(|facts| descriptor::mapping_algorithm(&facts).ok().flatten())
                 .filter(|algorithm| registered.runs(*algorithm))
-                .map(|algorithm| registered.pending(&before, handle, algorithm));
+                .map(|algorithm| registered.pending(&observed_pending, handle, algorithm));
             let needed = match registered_pending {
-                Some(Ok(pending)) => pending > 0,
-                Some(Err(_)) => true,
-                None => changed,
+                Some(Ok(0)) => {
+                    if !is_partial {
+                        let mut interests = observed_pending.dependencies();
+                        // Only cache `pending == 0` as a store-dependency skip
+                        // boundary when `pending()` actually observed store
+                        // records (pure mappings like AttachedMapping /
+                        // DerivedMapping). A stateful registration whose
+                        // `pending()` ignores `snapshot` stays uncached so it
+                        // is consulted on subsequent passes.
+                        if !interests.records.is_empty() {
+                            interests
+                                .records
+                                .insert(CollectionRecordSelector::Collection(handle));
+                            state.hops.insert(
+                                handle,
+                                MaintenanceHop {
+                                    before,
+                                    interests,
+                                    retry_on_pass: false,
+                                    progress: Progress::Complete,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    true
+                }
+                Some(Ok(_)) | Some(Err(_)) => true,
+                None => changed || is_partial,
             };
-            if !needed
-                && !state
-                    .hops
-                    .get(&handle)
-                    .is_some_and(|hop| hop.progress == Progress::Partial)
-            {
+            if !needed {
                 continue;
             }
             let observation = HopObservation::start(observer, handle);

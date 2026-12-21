@@ -395,17 +395,28 @@ where
     E: CollectionEncoding,
 {
     let mut cover = Vec::new();
+    let mut descended = false;
     let covered = walk(coverage, parent, |node, _| {
         match usable_attachment::<R, E>(snapshot, coverage, attached.handle(), node)? {
             Some(attachment) => {
                 cover.push((node, attachment));
                 Ok(Step::Cover)
             }
-            None => Ok(Step::Descend),
+            None => {
+                descended = true;
+                Ok(Step::Descend)
+            }
         }
     })?;
-    let (believed, _) = coverage.frontier_support(parent);
-    let residual = believed.difference(&covered);
+    // When every frontier node covered without descending, `walk` already
+    // unioned every frontier node's support into `covered`, so `residual` is
+    // empty without re-computing `frontier_support` and `difference`.
+    let residual = if !descended {
+        CoverageSet::new()
+    } else {
+        let (believed, _) = coverage.frontier_support(parent);
+        believed.difference(&covered)
+    };
     Ok(AttachedSelection {
         cover,
         covered,

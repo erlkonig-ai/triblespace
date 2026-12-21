@@ -114,6 +114,15 @@ pub trait Mappings: Send + Sync {
     fn due(&self) -> Option<Instant> {
         None
     }
+
+    /// When deferred work for `algorithm` specifically is due again, if any.
+    /// Defaults to [`Self::due`] whenever [`Self::runs`] accepts `algorithm`,
+    /// and forwards per-branch through `(A, B)` tuples so a deferring
+    /// registration does not force unrelated pure registrations to re-check
+    /// unchanged collections.
+    fn due_for(&self, algorithm: Id) -> Option<Instant> {
+        self.runs(algorithm).then(|| self.due()).flatten()
+    }
 }
 
 fn unregistered(algorithm: Id) -> CollectionRealizationError {
@@ -232,6 +241,14 @@ impl<A: Mappings, B: Mappings> Mappings for (A, B) {
         match (self.0.due(), self.1.due()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        }
+    }
+
+    fn due_for(&self, algorithm: Id) -> Option<Instant> {
+        if self.0.runs(algorithm) {
+            self.0.due_for(algorithm)
+        } else {
+            self.1.due_for(algorithm)
         }
     }
 }
