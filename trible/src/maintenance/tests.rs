@@ -1794,3 +1794,209 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
     drop(driver);
     pile.close().unwrap();
 }
+
+/// A registration whose `due()` dynamically returns `Some(Instant::now())`
+/// (like WeMM's `waiting`/`stopped` state) and whose `begin_pass` consumes that
+/// immediate deadline while leaving a separate future retry deadline set must
+/// still wake and maintain on an unchanged store without forcing unrelated
+/// attached registrations to re-check `pending()`.
+#[tokio::test]
+async fn dynamic_due_now_and_consumed_deadline_with_future_retry_still_run() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use triblespace_core::collection::{CollectionSnapshotExt, DerivedMapping};
+    use triblespace_core::macros::entity;
+
+    struct CountingAttached {
+        inner: AttachedMapping<RenamedIdSet>,
+        pending_calls: AtomicUsize,
+    }
+
+    impl Mappings for CountingAttached {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.inner.runs(algorithm)
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            snapshot: &R,
+            handle: CollectionHandle,
+            algorithm: Id,
+        ) -> Result<usize, triblespace_core::collection::CollectionRealizationError> {
+            self.pending_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.pending(snapshot, handle, algorithm)
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            handle: CollectionHandle,
+            algorithm: Id,
+            signer: &'a SigningKey,
+        ) -> triblespace_core::collection::Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            self.inner.maintain(pile, snapshot, handle, algorithm, signer)
+        }
+    }
+
+    struct DynamicDueWithFutureRetry {
+        inner: DerivedMapping<CopyNodes>,
+        attempts: AtomicUsize,
+        waiting: AtomicBool,
+        future_retry: std::sync::Mutex<Option<Instant>>,
+    }
+
+    impl Mappings for DynamicDueWithFutureRetry {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.inner.runs(algorithm)
+        }
+
+        fn begin_pass<R: StoreRead>(&self, _snapshot: &R) {
+            // Consumes the immediate `waiting` deadline while leaving a
+            // separate future retry deadline intact.
+            self.waiting.store(false, Ordering::SeqCst);
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            snapshot: &R,
+            handle: CollectionHandle,
+            algorithm: Id,
+        ) -> Result<usize, triblespace_core::collection::CollectionRealizationError> {
+            self.inner.pending(snapshot, handle, algorithm)
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            handle: CollectionHandle,
+            algorithm: Id,
+            signer: &'a SigningKey,
+        ) -> triblespace_core::collection::Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                // Defer: mark both an immediate `waiting` pass (returns fresh
+                // `Instant::now()` inside `due()`) and an unrelated future
+                // retry deadline.
+                self.waiting.store(true, Ordering::SeqCst);
+                *self.future_retry.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_secs(60));
+                return Box::pin(async move {
+                    pile.snapshot().map_err(|error| {
+                        triblespace_core::collection::CollectionRealizationError::resolution(
+                            format!("{error:?}"),
+                        )
+                    })
+                });
+            }
+            *self.future_retry.lock().unwrap() = None;
+            self.inner.maintain(pile, snapshot, handle, algorithm, signer)
+        }
+
+        fn due(&self) -> Option<Instant> {
+            if self.waiting.load(Ordering::SeqCst) {
+                // Tiny delay so any `Instant::now()` sampled BEFORE calling
+                // `due()` deterministically fails `at <= before`.
+                std::thread::sleep(Duration::from_micros(50));
+                return Some(Instant::now());
+            }
+            *self.future_retry.lock().unwrap()
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dynamic-due.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[97; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+
+    let source_a = pile.collection("source-a", policy.clone()).unwrap();
+    let att_a = pile.attach(source_a, RenamedIdSet).unwrap();
+    pile.commit(
+        source_a,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    pile.maintain_attached_with::<RenamedIdSet>(att_a, &signer)
+        .await
+        .unwrap();
+
+    let source_c = pile.collection("source-c", policy.clone()).unwrap();
+    let copy_c = pile.derive_with(source_c, CopyNodes, policy).unwrap();
+    pile.commit(
+        source_c,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+
+    let mut driver = Driver::new(
+        [Target::Handle(att_a.handle()), Target::Handle(copy_c.handle())],
+        true,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap()
+    .with_registered(CountingAttached {
+        inner: AttachedMapping::new(RENAMED_ID_SET),
+        pending_calls: AtomicUsize::new(0),
+    })
+    .with_registered(DynamicDueWithFutureRetry {
+        inner: DerivedMapping::new(COPY_NODES),
+        attempts: AtomicUsize::new(0),
+        waiting: AtomicBool::new(false),
+        future_retry: Default::default(),
+    });
+
+    // Pass 1: A sees pending=0 and caches; C defers with `waiting=true` and a
+    // +60s `future_retry`.
+    driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        driver.registered().0 .1.pending_calls.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 1);
+
+    // Pass 2 on an unchanged store: `due()` returns fresh `Some(Instant::now())`,
+    // `begin_pass` clears `waiting` leaving `Some(+60s)`, and C MUST STILL RUN
+    // while A does NOT re-call `pending()`.
+    let pass = driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .expect("dynamic Instant::now() due must trigger a pass");
+    assert_eq!(pass.failures, 0);
+    assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        driver.registered().0 .1.pending_calls.load(Ordering::SeqCst),
+        1,
+        "unrelated attached mapping must not re-check pending when sibling due fires"
+    );
+    assert_eq!(
+        DerivedMapping::<CopyNodes>::new(COPY_NODES)
+            .pending(&pile.snapshot().unwrap(), copy_c.handle(), COPY_NODES)
+            .unwrap(),
+        0
+    );
+    assert!(pile
+        .snapshot()
+        .unwrap()
+        .attached(att_a)
+        .unwrap()
+        .residual()
+        .is_empty());
+
+    drop(driver);
+    pile.close().unwrap();
+}

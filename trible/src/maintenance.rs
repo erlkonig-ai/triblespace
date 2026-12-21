@@ -367,8 +367,10 @@ impl<R: StoreSnapshot, M: Mappings> Driver<R, M> {
         let before = store
             .snapshot()
             .map_err(|error| anyhow!("pile snapshot: {error:?}"))?;
-        let now = Instant::now();
-        let due = self.registered.due().is_some_and(|due| due <= now);
+        let due = self
+            .registered
+            .due()
+            .is_some_and(|at| at <= Instant::now());
         if !self.catch_up
             && !due
             && !self
@@ -723,6 +725,7 @@ struct MaintenanceHop<R> {
     // cause is runtime/provider state outside the stored dependency model.
     retry_on_pass: bool,
     progress: Progress,
+    algorithm: Option<Id>,
 }
 
 struct MaintenanceState<R> {
@@ -904,8 +907,25 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
         pile.snapshot()
             .map_err(|error| anyhow!("pile snapshot: {error:?}"))?,
     );
+    // Capture which cached algorithms were due BEFORE `begin_pass` runs:
+    // `begin_pass` may consume a "due now" deadline while leaving a separate
+    // future retry deadline set, and `due_for` may return `Some(Instant::now())`
+    // dynamically, so `Instant::now()` must be sampled AFTER calling `due_for`.
+    let due_before_pass: BTreeSet<Id> = if due {
+        state
+            .hops
+            .values()
+            .filter_map(|hop| hop.algorithm)
+            .filter(|&alg| {
+                registered
+                    .due_for(alg)
+                    .is_some_and(|at| at <= Instant::now())
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     registered.begin_pass(&snapshot);
-    let due_cleared_by_begin_pass = due && registered.due().is_none();
     let mut selected = BTreeSet::new();
     let mut pass = Pass::default();
     for reference in references {
@@ -990,18 +1010,18 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                 .hops
                 .get(&handle)
                 .is_some_and(|hop| hop.progress == Progress::Partial);
-            let check_hop = if changed || is_partial || due_cleared_by_begin_pass {
+            let check_hop = if changed || is_partial {
                 true
             } else if due {
-                let now = Instant::now();
-                before
-                    .get::<TribleSet, SimpleArchive>(handle)
-                    .ok()
-                    .and_then(|facts| descriptor::mapping_algorithm(&facts).ok().flatten())
+                state
+                    .hops
+                    .get(&handle)
+                    .and_then(|hop| hop.algorithm)
                     .is_some_and(|algorithm| {
-                        registered
-                            .due_for(algorithm)
-                            .is_some_and(|at| at <= now)
+                        due_before_pass.contains(&algorithm)
+                            || registered
+                                .due_for(algorithm)
+                                .is_some_and(|at| at <= Instant::now())
                     })
             } else {
                 false
@@ -1010,10 +1030,11 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                 continue;
             }
             let observed_pending = ObservedStore::new(before.clone());
-            let registered_pending = observed_pending
+            let hop_algorithm = observed_pending
                 .get::<TribleSet, SimpleArchive>(handle)
                 .ok()
-                .and_then(|facts| descriptor::mapping_algorithm(&facts).ok().flatten())
+                .and_then(|facts| descriptor::mapping_algorithm(&facts).ok().flatten());
+            let registered_pending = hop_algorithm
                 .filter(|algorithm| registered.runs(*algorithm))
                 .map(|algorithm| registered.pending(&observed_pending, handle, algorithm));
             let needed = match registered_pending {
@@ -1037,6 +1058,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                                     interests,
                                     retry_on_pass: false,
                                     progress: Progress::Complete,
+                                    algorithm: hop_algorithm,
                                 },
                             );
                         }
@@ -1146,6 +1168,7 @@ async fn maintenance_pass_inner<S: Store + AsyncBlobStoreAcquire + Send>(
                         .as_ref()
                         .map(|hop| hop.progress)
                         .unwrap_or(Progress::Complete),
+                    algorithm: hop_algorithm,
                 },
             );
             observation.finish(&result, published);
