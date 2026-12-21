@@ -434,6 +434,18 @@ fn interrupted_descriptor_acquisition_keeps_its_typed_cause() {
                 AcquiringReadControl::new(Some(std::time::Instant::now()))
             }
         };
+        // A coverage retry reads through ReadAttempt over AcquiringReader.
+        let acquiring = reader(cold(&mut source, attached.handle().raw))
+            .with_control(control.clone());
+        let attempt = crate::repo::read_attempt::ReadAttempt::new(&acquiring);
+        let _ = crate::repo::BlobStoreGet::get::<crate::blob::Blob<_>, _>(
+            &attempt, attached.handle(),
+        );
+        let fault = attempt.finish().unwrap_err();
+        assert_eq!(
+            fault.source().and_then(|e| e.downcast_ref::<AcquiringReadInterrupted>()),
+            Some(&interruption),
+        );
         let error = reader(cold(&mut source, attached.handle().raw))
             .with_control(control)
             .attached_acquiring(attached)

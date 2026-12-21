@@ -288,8 +288,7 @@ where
             absent.push((node, support.clone()));
             return Ok(Step::Descend);
         }
-        let missing = E::missing_representation_dependencies(node, snapshot)
-            .map_err(CollectionRealizationError::resolution_source)?;
+        let missing = E::missing_representation_dependencies(node, snapshot)?;
         if missing.is_empty() {
             cover.push((node, support.clone()));
             return Ok(Step::Cover);
@@ -341,8 +340,7 @@ where
         if !resident {
             continue;
         }
-        let missing = E::missing_representation_dependencies(attachment, snapshot)
-            .map_err(CollectionRealizationError::resolution_source)?;
+        let missing = E::missing_representation_dependencies(attachment, snapshot)?;
         if missing.is_empty() {
             return Ok(Some(attachment));
         }
