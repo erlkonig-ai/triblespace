@@ -796,3 +796,226 @@ fn init_like_rekeys_a_tagged_root_without_copying_the_old_policy() {
         assert_eq!(std::fs::read(&path).unwrap(), first);
     }
 }
+
+#[test]
+fn init_plan_registers_config_and_like_roots_in_one_open_and_is_idempotent() {
+    use triblespace_core::capability::policy::resource_policy;
+    use triblespace_core::collection::selection::keyed_config_handle;
+    use triblespace_core::collection::{records, ACTION_READ};
+    use triblespace_core::metadata::MetaDescribe;
+    use triblespace_core::signing::Signer;
+    use triblespace_core::signing_key_file::init_typed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.pile");
+    std::fs::File::create(&path).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let legacy = SigningKey::from_bytes(&[31; 32]);
+    let bundle = Id::new([32; 16]).unwrap();
+    let make_tagged = |name: &str, bindings: Fragment| {
+        entity! {
+            metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, bundle],
+            records::collection_name: name.to_owned(),
+            resource_policy*: bindings,
+            records::collection_representation*: SimpleArchive::describe(),
+        }
+    };
+    let old_shared = pile
+        .register_collection::<SimpleArchive>(make_tagged(
+            "shared role",
+            private_policy(legacy.verifying_key()).fragment(),
+        ))
+        .unwrap()
+        .handle();
+    let old_private = pile
+        .register_collection::<SimpleArchive>(make_tagged(
+            "private role",
+            private_policy(legacy.verifying_key()).fragment(),
+        ))
+        .unwrap()
+        .handle();
+    pile.close().unwrap();
+
+    let sky_key = dir.path().join("sky.key");
+    let sky = init_typed(&sky_key, SCHEME_ML_DSA_44).unwrap();
+    let stars = Signer::ml_dsa_44_from_seed(&[33; 32]).unwrap();
+    let mac = Signer::ml_dsa_44_from_seed(&[34; 32]).unwrap();
+
+    let expected_config = keyed_config_handle(&sky.public_key()).unwrap();
+    let bind_quorum = |roots: Vec<Blob<SigningPublicKey>>, threshold: u32| {
+        quorum_binding(entity! { capability_action: ACTION_READ }, roots.clone(), threshold)
+            .unwrap()
+            + quorum_binding(entity! { capability_action: ACTION_WRITE }, roots, threshold).unwrap()
+    };
+    let expected_shared = IntoBlob::<SimpleArchive>::to_blob(
+        make_tagged(
+            "shared role",
+            bind_quorum(
+                vec![sky.public_key(), stars.public_key(), mac.public_key()],
+                1,
+            ),
+        )
+        .facts()
+        .clone(),
+    )
+    .get_handle();
+    let expected_private = IntoBlob::<SimpleArchive>::to_blob(
+        make_tagged("private role", bind_quorum(vec![sky.public_key()], 1))
+            .facts()
+            .clone(),
+    )
+    .get_handle();
+
+    let plan_path = dir.path().join("init.plan");
+    std::fs::write(
+        &plan_path,
+        format!(
+            "# Host init plan\n\
+             key sky {}\n\
+             key stars {}\n\
+             key mac {}\n\
+             config sky -> {}\n\
+             like {} 1 sky stars mac -> {}\n\
+             like {} 1 sky -> {}\n",
+            hex::encode(&sky.public_key().bytes),
+            hex::encode(&stars.public_key().bytes),
+            hex::encode(&mac.public_key().bytes),
+            handle_text(expected_config),
+            handle_text(old_shared),
+            handle_text(expected_shared),
+            handle_text(old_private),
+            handle_text(expected_private),
+        ),
+    )
+    .unwrap();
+
+    // Dry run appends nothing and reports all 3 distinct new descriptors.
+    let before = std::fs::read(&path).unwrap();
+    let dry = trible()
+        .args(["pile", "collection", "init-plan"])
+        .arg(&path)
+        .arg(&plan_path)
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", text(&dry));
+    assert!(text(&dry).contains("3 distinct new, 0 already resident"), "{}", text(&dry));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // Apply writes all 3 descriptors + companion ML-DSA-44 public key blobs in one open.
+    let applied = trible()
+        .args(["pile", "collection", "init-plan"])
+        .arg(&path)
+        .arg(&plan_path)
+        .arg("--apply")
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{}", text(&applied));
+    assert!(
+        text(&applied).contains("3 distinct descriptor(s) verified (3 new, 0 already resident)"),
+        "{}",
+        text(&applied)
+    );
+    let after_first = std::fs::read(&path).unwrap();
+    assert!(after_first.len() > before.len());
+
+    // Repeat is byte-identical.
+    let repeated = trible()
+        .args(["pile", "collection", "init-plan"])
+        .arg(&path)
+        .arg(&plan_path)
+        .arg("--apply")
+        .output()
+        .unwrap();
+    assert!(repeated.status.success(), "{}", text(&repeated));
+    assert!(
+        text(&repeated).contains("3 distinct descriptor(s) verified (0 new, 3 already resident); pile grew by 0 byte(s)."),
+        "{}",
+        text(&repeated)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), after_first);
+
+    // Companion key blobs from the 1/3 descriptor make stars immediately grantable on old_private's successor.
+    let grant_plan = dir.path().join("grant.plan");
+    std::fs::write(
+        &grant_plan,
+        format!(
+            "read {} blake3:{}\n",
+            handle_text(expected_private),
+            hex::encode(stars.public_key().get_handle().raw)
+        ),
+    )
+    .unwrap();
+    let granted = trible()
+        .args(["pile", "collection", "grant-plan"])
+        .arg(&path)
+        .arg(&grant_plan)
+        .args(["--key", sky_key.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{}", text(&granted));
+}
+
+#[test]
+fn init_plan_rejects_mismatch_or_bad_directive_without_writing() {
+    use triblespace_core::collection::selection::keyed_config_handle;
+    use triblespace_core::signing::Signer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unchanged-plan.pile");
+    std::fs::File::create(&path).unwrap();
+    let mut pile = Pile::open(&path).unwrap();
+    let legacy = SigningKey::from_bytes(&[41; 32]);
+    let old = pile
+        .collection("role", private_policy(legacy.verifying_key()))
+        .unwrap()
+        .handle();
+    pile.close().unwrap();
+
+    let sky = Signer::ml_dsa_44_from_seed(&[42; 32]).unwrap().public_key();
+    let sky_hex = hex::encode(&sky.bytes);
+    let good_config = keyed_config_handle(&sky).unwrap();
+    let wrong_handle = handle_text(old);
+
+    let before = std::fs::read(&path).unwrap();
+    let cases = [
+        (
+            "expected mismatch after valid first line",
+            format!("key sky {sky_hex}\nconfig sky -> {}\nlike {} 1 sky -> {wrong_handle}\n", handle_text(good_config), handle_text(old)),
+            "expected-handle mismatch",
+        ),
+        (
+            "duplicate key alias",
+            format!("key sky {sky_hex}\nkey sky {sky_hex}\nconfig sky\n"),
+            "duplicate key alias",
+        ),
+        (
+            "unknown alias",
+            format!("config missing\n"),
+            "unknown key alias",
+        ),
+        (
+            "threshold exceeds distinct roots",
+            format!("key sky {sky_hex}\nlike {} 2 sky sky\n", handle_text(old)),
+            "keyed quorum binding",
+        ),
+    ];
+
+    for (label, contents, needle) in cases {
+        let plan_path = dir.path().join(format!("{}.plan", label.replace(' ', "_")));
+        std::fs::write(&plan_path, contents).unwrap();
+        let output = trible()
+            .args(["pile", "collection", "init-plan"])
+            .arg(&path)
+            .arg(&plan_path)
+            .arg("--apply")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{label}: {}", text(&output));
+        assert!(
+            text(&output).contains(needle),
+            "{label}: expected {needle:?} in {}",
+            text(&output)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{label} modified pile");
+    }
+}

@@ -70,6 +70,7 @@ use super::{open_refreshed, open_refreshed_as};
 mod adopt;
 mod checkpoint;
 mod grant;
+mod init_plan;
 use crate::maintenance::{telemetry as maintenance_telemetry, SuccinctBackend};
 pub(crate) mod v3_mappings;
 
@@ -107,6 +108,24 @@ pub enum Command {
         /// Required distinct roots. Defaults to one.
         #[arg(long)]
         threshold: Option<u32>,
+    },
+    /// Register many keyed SimpleArchive roots from a plan file in one open
+    /// of the pile.
+    ///
+    /// Directives (one per line, `#` for comments):
+    /// `key <alias> <ml_dsa_44_pk_hex>`,
+    /// `config <key_ref> [-> <expected_handle>]`, and
+    /// `like <old_handle> <threshold> <key_ref>... [-> <expected_handle>]`.
+    /// Validates every key, source descriptor and optional expected handle
+    /// before writing anything. Nothing is appended without `--apply`.
+    InitPlan {
+        /// Path to the pile file to update.
+        pile: PathBuf,
+        /// Plan file of keyed roots to register.
+        plan: PathBuf,
+        /// Append the descriptors. Without it nothing is written.
+        #[arg(long)]
+        apply: bool,
     },
     /// List every collection the pile references, named ones first.
     ///
@@ -570,6 +589,7 @@ pub fn run(cmd: Command) -> Result<()> {
             like,
             keyed_roots,
         } => run_init(pile, name, like, key, roots, keyed_roots, threshold),
+        Command::InitPlan { pile, plan, apply } => init_plan::run_plan(pile, plan, apply),
         Command::List {
             path,
             named,
@@ -768,7 +788,7 @@ fn run_init(
     Ok(())
 }
 
-fn keyed_bindings(keys: &[Blob<SigningPublicKey>], threshold: u32) -> Result<Fragment> {
+pub(super) fn keyed_bindings(keys: &[Blob<SigningPublicKey>], threshold: u32) -> Result<Fragment> {
     use triblespace_core::capability::capability_action;
     use triblespace_core::collection::{successor::quorum_binding, ACTION_READ, ACTION_WRITE};
     use triblespace_core::macros::entity;
@@ -785,7 +805,7 @@ fn keyed_bindings(keys: &[Blob<SigningPublicKey>], threshold: u32) -> Result<Fra
 /// Build the ordinary root with fresh policy definitions, then include the
 /// template's application-specific fields in its intrinsic identity. Never
 /// bring over any subgraph of the old policies.
-fn root_like(
+pub(super) fn root_like(
     snapshot: &PileSnapshot,
     handle: CollectionHandle,
     bindings: Fragment,
