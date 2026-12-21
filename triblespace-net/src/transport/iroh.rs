@@ -791,4 +791,158 @@ mod tests {
         new.close().await;
         old.close().await;
     }
+
+    const DNSSD_PROBE_ALPN: &[u8] = b"/triblespace/dnssd-probe/0";
+    const DNSSD_PROBE_SERVICE: &str = "_erlkonigprobe._udp";
+    const DNSSD_PROBE_LISTENER_SEED: u8 = 41;
+    const DNSSD_PROBE_DIALLER_SEED: u8 = 42;
+
+    /// An ML-DSA-44 endpoint on `0.0.0.0:0` with relays disabled, no `lan.rs`,
+    /// and ONLY `OsDnsSd` on [`DNSSD_PROBE_SERVICE`] as its address lookup.
+    async fn dnssd_only_endpoint(byte: u8, alpns: Vec<Vec<u8>>) -> iroh::Endpoint {
+        let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .crypto_provider(transport_crypto_provider())
+            .identity(ml(byte))
+            .relay_mode(iroh::RelayMode::Disabled)
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .clear_address_lookup()
+            .clear_ip_transports()
+            .bind_addr("0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap();
+        if !alpns.is_empty() {
+            builder = builder.alpns(alpns);
+        }
+        let ep = builder.bind().await.unwrap();
+        ep.address_lookup()
+            .expect("address lookup available on bound endpoint")
+            .add(dnssd::OsDnsSd::with_service(
+                ep.id(),
+                &ep.bound_sockets(),
+                DNSSD_PROBE_SERVICE,
+            ));
+        ep
+    }
+
+    fn print_and_assert_direct_path(role: &str, conn: &iroh::endpoint::Connection) {
+        let paths = conn.paths();
+        let mut selected_direct = false;
+        for path in &paths {
+            let selected = path.is_selected();
+            let remote_addr = path.remote_addr();
+            let is_ip = path.is_ip();
+            eprintln!(
+                "{role}: path is_selected={selected} remote_addr={remote_addr:?} is_ip={is_ip}"
+            );
+            if selected && is_ip {
+                selected_direct = true;
+            }
+        }
+        eprintln!(
+            "{role}: remote_id={} scheme={:?} kx={:?}",
+            conn.remote_id().to_z32(),
+            conn.remote_scheme(),
+            negotiated_group(conn)
+        );
+        assert!(
+            selected_direct,
+            "{role}: expected a selected direct IP path, got {paths:?}"
+        );
+    }
+
+    /// Manual cross-host probe (listener half): advertises only through
+    /// `OsDnsSd` (`_erlkonigprobe._udp`), accepts one [`DNSSD_PROBE_ALPN`]
+    /// connection, exchanges a ping/pong, and prints the selected path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "manual two-host OsDnsSd probe"]
+    async fn dnssd_probe_listen() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("triblespace_net::transport::iroh::dnssd=debug")
+            .try_init();
+        let ep =
+            dnssd_only_endpoint(DNSSD_PROBE_LISTENER_SEED, vec![DNSSD_PROBE_ALPN.to_vec()]).await;
+        let expected_dialler = ml(DNSSD_PROBE_DIALLER_SEED).endpoint_id();
+        eprintln!(
+            "dnssd_probe_listen: ready id={} sockets={:?} service={}",
+            ep.id().to_z32(),
+            ep.bound_sockets(),
+            DNSSD_PROBE_SERVICE
+        );
+        let deadline = Duration::from_secs(90);
+        let incoming = tokio::time::timeout(deadline, ep.accept())
+            .await
+            .expect("dialler connects within 90 s")
+            .expect("endpoint open");
+        let conn = tokio::time::timeout(deadline, incoming)
+            .await
+            .expect("handshake completes within 90 s")
+            .expect("accepted connection");
+        assert_eq!(conn.remote_id(), expected_dialler);
+        print_and_assert_direct_path("dnssd_probe_listen", &conn);
+
+        let (mut send, mut recv) = conn.accept_bi().await.expect("accept probe stream");
+        let mut buf = [0u8; 4];
+        recv.read_exact(&mut buf).await.expect("read ping");
+        assert_eq!(&buf, b"ping");
+        send.write_all(b"pong").await.expect("write pong");
+        send.finish().expect("finish pong");
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        ep.close().await;
+    }
+
+    /// Manual cross-host probe (dialler half): discovers the listener's id
+    /// through `OsDnsSd` alone (relays disabled, no `lan.rs`), connects on
+    /// [`DNSSD_PROBE_ALPN`], exchanges a ping/pong, and prints the selected path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "manual two-host OsDnsSd probe"]
+    async fn dnssd_probe_dial() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("triblespace_net::transport::iroh::dnssd=debug")
+            .try_init();
+        let started = std::time::Instant::now();
+        let ep = dnssd_only_endpoint(DNSSD_PROBE_DIALLER_SEED, vec![]).await;
+        let target = ml(DNSSD_PROBE_LISTENER_SEED).endpoint_id();
+        eprintln!(
+            "dnssd_probe_dial: dialler={} target={} sockets={:?} service={}",
+            ep.id().to_z32(),
+            target.to_z32(),
+            ep.bound_sockets(),
+            DNSSD_PROBE_SERVICE
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut attempt = 0u32;
+        let conn = loop {
+            attempt += 1;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out connecting via OsDnsSd");
+            let addr = EndpointAddr::from(target);
+            match tokio::time::timeout(remaining, ep.connect(addr, DNSSD_PROBE_ALPN)).await {
+                Ok(Ok(conn)) => {
+                    eprintln!(
+                        "dnssd_probe_dial: connected on attempt {attempt} in {:.2?}",
+                        started.elapsed()
+                    );
+                    break conn;
+                }
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "dnssd_probe_dial: attempt {attempt} failed after {:.2?}: {error}",
+                        started.elapsed()
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(_) => panic!("timed out connecting via OsDnsSd after 60 s"),
+            }
+        };
+        assert_eq!(conn.remote_id(), target);
+        print_and_assert_direct_path("dnssd_probe_dial", &conn);
+
+        let (mut send, mut recv) = conn.open_bi().await.expect("open probe stream");
+        send.write_all(b"ping").await.expect("write ping");
+        send.finish().expect("finish ping");
+        let mut buf = [0u8; 4];
+        recv.read_exact(&mut buf).await.expect("read pong");
+        assert_eq!(&buf, b"pong");
+        conn.close(0u32.into(), b"probe ok");
+        ep.close().await;
+    }
 }

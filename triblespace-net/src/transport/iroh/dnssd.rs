@@ -65,7 +65,7 @@ impl OsDnsSd {
         Self::with_service(id, sockets, SERVICE)
     }
 
-    fn with_service(id: EndpointId, sockets: &[SocketAddr], service: &str) -> Self {
+    pub(super) fn with_service(id: EndpointId, sockets: &[SocketAddr], service: &str) -> Self {
         let warned = Arc::new(AtomicBool::new(false));
         let (advertise, wanted) = watch::channel(false);
         let port = sockets.iter().find_map(|socket| match socket {
