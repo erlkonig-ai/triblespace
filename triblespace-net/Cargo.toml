@@ -14,13 +14,6 @@ hex-literal = "1.0.0"
 # Source builds apply the tested 10ab7b32 root patch to this exact version.
 # Registry consumers intentionally receive upstream 0.19.1 without that patch.
 netwatch = "=0.19.1"
-# mDNS (LAN) address lookup — moved out of `iroh` core in 1.0. pkarr-DHT
-# address discovery was also removed in 1.0 and we deliberately do NOT
-# re-add it (N0 pkarr+DNS preset + mDNS cover our local/LAN use; staying
-# on the well-supported path).
-iroh-mdns-address-lookup = "0.4"
-# Opens the mDNS socket as swarm-discovery does, to know beforehand that it can.
-socket2 = { version = "0.6", features = ["all"] }
 url = "2"
 anyhow = "1"
 anybytes = { version = "0.20.3", features = ["zerocopy", "mmap", "bytes"], path = "../../anybytes" }

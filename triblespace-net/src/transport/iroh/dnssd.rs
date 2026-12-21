@@ -6,20 +6,19 @@
 //! endpoint registers one service, `<endpoint id in z-base-32>._erlkonig._udp`,
 //! whose SRV record names this host and the endpoint's IPv4 port. No addresses
 //! are written into TXT: the daemon answers A records itself, on each
-//! interface with that interface's own addresses. A peer knows the id it
-//! wants, so it resolves that one instance directly; it never browses.
+//! interface with that interface's own addresses. Resolution browses for the
+//! target instance across all interfaces and resolves each interface separately
+//! so multi-homed peers yield every local IPv4 address.
 //!
 //! Only IPv4 is advertised. iroh binds its IPv4 and IPv6 sockets separately,
 //! each on port 0, so the two ports differ, and an SRV record carries one
-//! port. Resolution therefore asks only for A records. The embedded mDNS
-//! ([`super::lan`]) is IPv4 only as well.
+//! port. Resolution therefore asks only for A records.
 //!
 //! When no daemon answers, this logs one warning and publishes and resolves
 //! nothing; it keeps trying to register in the background, so a daemon that
 //! starts or restarts later is picked up.
 
-use std::collections::BTreeSet;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -120,6 +119,7 @@ impl AddressLookup for OsDnsSd {
             found
                 .take_until(tokio::time::sleep(LOOKUP_DURATION))
                 .map(move |addrs| {
+                    debug!(%id, ?addrs, "dnssd: yielding addresses");
                     let data = EndpointData::from(addrs);
                     Ok(Item::new(EndpointInfo::from_parts(id, data), NAME, None))
                 })
@@ -137,23 +137,15 @@ fn unavailable(warned: &AtomicBool, what: &str, error: impl std::fmt::Display) {
     }
 }
 
-/// The addresses found so far, each with the port the service was found at.
-fn socket_addrs(found: &BTreeSet<std::net::Ipv4Addr>, port: u16) -> BTreeSet<SocketAddr> {
-    found
-        .iter()
-        .map(|ip| SocketAddr::V4(SocketAddrV4::new(*ip, port)))
-        .collect()
-}
-
 #[cfg(target_os = "macos")]
 mod platform {
     //! Bonjour through `dns_sd.h`. Every reply arrives on a socket to
     //! mDNSResponder; the tokio reactor watches it and
     //! `DNSServiceProcessResult` runs the callbacks.
 
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{CStr, CString, c_char, c_void};
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::os::fd::{AsRawFd, RawFd};
     use std::ptr::null;
     use std::sync::Arc;
@@ -165,7 +157,7 @@ mod platform {
     use tokio::sync::watch;
     use tracing::{debug, info, warn};
 
-    use super::{RETRY, socket_addrs, unavailable};
+    use super::{RETRY, unavailable};
 
     #[repr(C)]
     struct Opaque {
@@ -184,6 +176,16 @@ mod platform {
 
     type RegisterReply = extern "C" fn(
         DNSServiceRef,
+        u32,
+        i32,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+    );
+    type BrowseReply = extern "C" fn(
+        DNSServiceRef,
+        u32,
         u32,
         i32,
         *const c_char,
@@ -229,6 +231,15 @@ mod platform {
             txt_len: u16,
             txt: *const c_void,
             reply: RegisterReply,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceBrowse(
+            sd: *mut DNSServiceRef,
+            flags: u32,
+            interface: u32,
+            regtype: *const c_char,
+            domain: *const c_char,
+            reply: BrowseReply,
             context: *mut c_void,
         ) -> i32;
         fn DNSServiceResolve(
@@ -474,16 +485,69 @@ mod platform {
         }
     }
 
-    /// What resolving one instance has found: where it is, and the IPv4
-    /// addresses of its host.
-    #[derive(Default)]
+    /// What browsing and resolving one instance across interfaces has found:
+    /// which interfaces advertise it, where each resolves, and the IPv4
+    /// socket addresses learned across all of them.
     struct Found {
-        port: Option<u16>,
+        target: String,
+        seen_interfaces: BTreeSet<u32>,
+        pending_resolves: Vec<(u32, CString, CString, CString)>,
+        ports: BTreeMap<u32, u16>,
+        fallback_port: Option<u16>,
         /// Each (host, interface) the instance was found on; the first
         /// `asked` of them are being looked up.
         hosts: Vec<(CString, u32)>,
         asked: usize,
-        addrs: BTreeSet<Ipv4Addr>,
+        addrs: BTreeSet<SocketAddr>,
+    }
+
+    impl Found {
+        fn new(target: String) -> Self {
+            Self {
+                target,
+                seen_interfaces: BTreeSet::new(),
+                pending_resolves: Vec::new(),
+                ports: BTreeMap::new(),
+                fallback_port: None,
+                hosts: Vec::new(),
+                asked: 0,
+                addrs: BTreeSet::new(),
+            }
+        }
+    }
+
+    extern "C" fn browsed(
+        _: DNSServiceRef,
+        flags: u32,
+        interface: u32,
+        err: i32,
+        name: *const c_char,
+        regtype: *const c_char,
+        domain: *const c_char,
+        context: *mut c_void,
+    ) {
+        if err != NO_ERROR
+            || flags & FLAGS_ADD == 0
+            || name.is_null()
+            || regtype.is_null()
+            || domain.is_null()
+        {
+            return;
+        }
+        let found = unsafe { &mut *(context as *mut Found) };
+        let name_cstr = unsafe { CStr::from_ptr(name) };
+        if name_cstr
+            .to_str()
+            .is_ok_and(|s| s.eq_ignore_ascii_case(&found.target))
+            && found.seen_interfaces.insert(interface)
+        {
+            found.pending_resolves.push((
+                interface,
+                name_cstr.to_owned(),
+                unsafe { CStr::from_ptr(regtype) }.to_owned(),
+                unsafe { CStr::from_ptr(domain) }.to_owned(),
+            ));
+        }
     }
 
     extern "C" fn resolved(
@@ -502,7 +566,9 @@ mod platform {
             return;
         }
         let found = unsafe { &mut *(context as *mut Found) };
-        found.port = Some(u16::from_be(port_be));
+        let port = u16::from_be(port_be);
+        found.ports.insert(interface, port);
+        found.fallback_port = Some(port);
         let host = (unsafe { CStr::from_ptr(host) }.to_owned(), interface);
         if !found.hosts.contains(&host) {
             found.hosts.push(host);
@@ -512,7 +578,7 @@ mod platform {
     extern "C" fn address(
         _: DNSServiceRef,
         flags: u32,
-        _interface: u32,
+        interface: u32,
         err: i32,
         _host: *const c_char,
         addr: *const libc::sockaddr,
@@ -526,16 +592,47 @@ mod platform {
             return;
         }
         let found = unsafe { &mut *(context as *mut Found) };
+        let Some(port) = found.ports.get(&interface).copied().or(found.fallback_port) else {
+            return;
+        };
         let v4 = unsafe { &*(addr as *const libc::sockaddr_in) };
         let ip = Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr));
+        let sock = SocketAddr::V4(SocketAddrV4::new(ip, port));
         if flags & FLAGS_ADD != 0 {
-            found.addrs.insert(ip);
+            found.addrs.insert(sock);
         } else {
-            found.addrs.remove(&ip);
+            found.addrs.remove(&sock);
         }
     }
 
     impl Daemon<Found> {
+        /// Start a per-interface `DNSServiceResolve` for each interface newly
+        /// reported by `DNSServiceBrowse`.
+        fn ask_resolves(&mut self) {
+            let pending = std::mem::take(&mut self.context_mut().pending_resolves);
+            for (interface, name, regtype, domain) in pending {
+                debug!(
+                    ?name,
+                    interface, "dnssd: Bonjour resolving instance on interface"
+                );
+                let err = self.share(|sd, context| unsafe {
+                    DNSServiceResolve(
+                        sd,
+                        FLAGS_SHARE_CONNECTION,
+                        interface,
+                        name.as_ptr(),
+                        regtype.as_ptr(),
+                        domain.as_ptr(),
+                        resolved,
+                        context,
+                    )
+                });
+                if err != NO_ERROR {
+                    debug!(?name, interface, err, "dnssd: cannot resolve on interface");
+                }
+            }
+        }
+
         /// Look up the addresses of hosts the instance was newly found on.
         fn ask_hosts(&mut self) {
             while let Some((host, interface)) = {
@@ -560,32 +657,32 @@ mod platform {
                     )
                 });
                 if err != NO_ERROR {
-                    debug!(?host, err, "dnssd: cannot look up host");
+                    debug!(?host, interface, err, "dnssd: cannot look up host");
                 }
             }
         }
     }
 
-    /// Every growing set of addresses `name` is found at, until dropped.
+    /// Every growing set of addresses `name` is found at across interfaces,
+    /// until dropped.
     pub(super) fn resolve(
         service: String,
         name: String,
         warned: Arc<AtomicBool>,
     ) -> BoxStream<'static, BTreeSet<SocketAddr>> {
-        let started = Daemon::connect(Found::default(), |sd, _| unsafe {
+        let started = Daemon::connect(Found::new(name), |sd, _| unsafe {
             DNSServiceCreateConnection(sd)
         })
         .and_then(|mut daemon| {
-            let (name, service, domain) = (cstring(&name), cstring(&service), cstring("local."));
+            let (service, domain) = (cstring(&service), cstring("local."));
             let err = daemon.share(|sd, context| unsafe {
-                DNSServiceResolve(
+                DNSServiceBrowse(
                     sd,
                     FLAGS_SHARE_CONNECTION,
                     ANY_INTERFACE,
-                    name.as_ptr(),
                     service.as_ptr(),
                     domain.as_ptr(),
-                    resolved,
+                    browsed,
                     context,
                 )
             });
@@ -598,7 +695,7 @@ mod platform {
         let daemon = match started {
             Ok(daemon) => daemon,
             Err(err) => {
-                unavailable(&warned, "cannot resolve through mDNSResponder", err);
+                unavailable(&warned, "cannot browse through mDNSResponder", err);
                 return stream::empty().boxed();
             }
         };
@@ -611,11 +708,9 @@ mod platform {
                         debug!(err, "dnssd: resolution ended");
                         return None;
                     }
+                    daemon.ask_resolves();
                     daemon.ask_hosts();
-                    let Some(port) = daemon.context().port else {
-                        continue;
-                    };
-                    let found = socket_addrs(&daemon.context().addrs, port);
+                    let found = daemon.context().addrs.clone();
                     if !found.is_empty() && found != sent {
                         sent = found.clone();
                         return Some((found, (daemon, sent)));
@@ -638,7 +733,7 @@ mod platform {
     //! Avahi over the system D-Bus.
 
     use std::collections::BTreeSet;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -649,11 +744,12 @@ mod platform {
     use zbus::zvariant::OwnedObjectPath;
     use zbus::{Connection, MatchRule, Message, MessageStream};
 
-    use super::{RETRY, socket_addrs, unavailable};
+    use super::{RETRY, unavailable};
 
     const AVAHI: &str = "org.freedesktop.Avahi";
     const SERVER: &str = "org.freedesktop.Avahi.Server";
     const ENTRY_GROUP: &str = "org.freedesktop.Avahi.EntryGroup";
+    const SERVICE_BROWSER: &str = "org.freedesktop.Avahi.ServiceBrowser";
     const SERVICE_RESOLVER: &str = "org.freedesktop.Avahi.ServiceResolver";
     const IF_UNSPEC: i32 = -1;
     const PROTO_UNSPEC: i32 = -1;
@@ -678,7 +774,7 @@ mod platform {
         if let Some(arg0) = arg0 {
             rule = rule.arg(0, arg0)?;
         }
-        MessageStream::for_match_rule(rule.build(), conn, Some(64)).await
+        MessageStream::for_match_rule(rule.build(), conn, Some(256)).await
     }
 
     /// Signals sent from `path` only.
@@ -805,33 +901,40 @@ mod platform {
         }
     }
 
-    /// Ask Avahi to resolve `name`, with its signals subscribed first so none
-    /// is missed. The connection's end frees the resolver.
-    async fn resolver(
+    /// Browse `service` over IPv4 mDNS across all interfaces, with both
+    /// browser and resolver signals subscribed first so none is missed. The
+    /// connection's end frees the browser and every per-interface resolver.
+    async fn browser(
         service: &str,
-        name: &str,
-    ) -> zbus::Result<(Connection, BoxStream<'static, zbus::Result<Message>>)> {
+    ) -> zbus::Result<(
+        Connection,
+        BoxStream<'static, zbus::Result<Message>>,
+        MessageStream,
+    )> {
         let conn = Connection::system().await?;
-        let signals = signals(&conn, AVAHI, SERVICE_RESOLVER, None).await?;
+        let browser_signals = signals(&conn, AVAHI, SERVICE_BROWSER, None).await?;
+        let resolver_signals = signals(&conn, AVAHI, SERVICE_RESOLVER, None).await?;
         let path: OwnedObjectPath = conn
             .call_method(
                 Some(AVAHI),
                 "/",
                 Some(SERVER),
-                "ServiceResolverNew",
+                "ServiceBrowserNew",
                 // Asked over IPv4 mDNS: Avahi publishes no A records over IPv6
                 // (publish-a-on-ipv6=no by default), and a resolver that hears
                 // the SRV over IPv6 first waits there for them until it times out.
-                &(
-                    IF_UNSPEC, PROTO_INET, name, service, "local", PROTO_INET, 0u32,
-                ),
+                &(IF_UNSPEC, PROTO_INET, service, "local", 0u32),
             )
             .await?
             .body()
             .deserialize()?;
-        debug!(%name, %service, resolver = %path.as_str(), "dnssd: Avahi resolving");
-        Ok((conn, from(signals, path)))
+        debug!(%service, browser = %path.as_str(), "dnssd: Avahi browsing");
+        Ok((conn, from(browser_signals, path), resolver_signals))
     }
+
+    /// The fields of `ServiceBrowser.ItemNew`: interface, protocol, name,
+    /// type, domain, flags.
+    type ItemNew = (i32, i32, String, String, String, u32);
 
     /// The fields of `ServiceResolver.Found`: interface, protocol, name,
     /// type, domain, host, address protocol, address, port, txt, flags.
@@ -849,49 +952,147 @@ mod platform {
         u32,
     );
 
-    /// Every growing set of addresses `name` is found at, until dropped or
-    /// Avahi gives up.
+    struct ResolveState {
+        conn: Connection,
+        browser: BoxStream<'static, zbus::Result<Message>>,
+        resolvers: MessageStream,
+        target: String,
+        seen_interfaces: BTreeSet<i32>,
+        resolver_paths: BTreeSet<String>,
+        addrs: BTreeSet<SocketAddr>,
+        browser_done: bool,
+    }
+
+    /// Every growing set of addresses `name` is found at across interfaces,
+    /// until dropped or Avahi gives up.
     pub(super) fn resolve(
         service: String,
         name: String,
         warned: Arc<AtomicBool>,
     ) -> BoxStream<'static, BTreeSet<SocketAddr>> {
         stream::once(async move {
-            resolver(&service, &name)
+            browser(&service)
                 .await
-                .map_err(|error| unavailable(&warned, "cannot resolve through Avahi", error))
+                .map_err(|error| unavailable(&warned, "cannot browse through Avahi", error))
                 .ok()
+                .map(|(conn, browser, resolvers)| ResolveState {
+                    conn,
+                    browser,
+                    resolvers,
+                    target: name,
+                    seen_interfaces: BTreeSet::new(),
+                    resolver_paths: BTreeSet::new(),
+                    addrs: BTreeSet::new(),
+                    browser_done: false,
+                })
         })
         .filter_map(std::future::ready)
-        .flat_map(|(conn, signals)| {
-            let state = (conn, signals, BTreeSet::<Ipv4Addr>::new());
-            stream::unfold(state, |(conn, mut signals, mut addrs)| async move {
+        .flat_map(|state| {
+            stream::unfold(state, |mut state| async move {
                 loop {
-                    let msg = signals.next().await?.ok()?;
-                    debug!(signal = ?msg.header().member(), "dnssd: Avahi resolver signal");
-                    match msg.header().member().map(|member| member.as_str()) {
-                        Some("Found") => {
-                            let found = match msg.body().deserialize::<Found>() {
-                                Ok(found) => found,
-                                Err(error) => {
-                                    debug!(%error, "dnssd: unreadable Avahi Found signal");
-                                    continue;
-                                }
-                            };
-                            let (Ok(ip), port) = (found.7.parse::<Ipv4Addr>(), found.8) else {
+                    if state.browser_done && state.resolver_paths.is_empty() {
+                        return None;
+                    }
+                    tokio::select! {
+                        msg = state.browser.next(), if !state.browser_done => {
+                            let Some(Ok(msg)) = msg else {
+                                state.browser_done = true;
                                 continue;
                             };
-                            if addrs.insert(ip) {
-                                let found = socket_addrs(&addrs, port);
-                                return Some((found, (conn, signals, addrs)));
+                            match msg.header().member().map(|member| member.as_str()) {
+                                Some("ItemNew") => {
+                                    let item = match msg.body().deserialize::<ItemNew>() {
+                                        Ok(item) => item,
+                                        Err(error) => {
+                                            debug!(%error, "dnssd: unreadable Avahi ItemNew signal");
+                                            continue;
+                                        }
+                                    };
+                                    let (interface, _proto, item_name, item_type, domain, _flags) = item;
+                                    if !item_name.eq_ignore_ascii_case(&state.target)
+                                        || !state.seen_interfaces.insert(interface)
+                                    {
+                                        continue;
+                                    }
+                                    match state.conn.call_method(
+                                        Some(AVAHI),
+                                        "/",
+                                        Some(SERVER),
+                                        "ServiceResolverNew",
+                                        &(
+                                            interface,
+                                            PROTO_INET,
+                                            item_name.as_str(),
+                                            item_type.as_str(),
+                                            domain.as_str(),
+                                            PROTO_INET,
+                                            0u32,
+                                        ),
+                                    ).await {
+                                        Ok(reply) => match reply.body().deserialize::<OwnedObjectPath>() {
+                                            Ok(path) => {
+                                                debug!(
+                                                    name = %item_name,
+                                                    interface,
+                                                    resolver = %path.as_str(),
+                                                    "dnssd: Avahi resolving on interface"
+                                                );
+                                                state.resolver_paths.insert(path.as_str().to_owned());
+                                            }
+                                            Err(error) => {
+                                                debug!(%error, interface, "dnssd: unreadable Avahi resolver path");
+                                            }
+                                        },
+                                        Err(error) => {
+                                            debug!(%error, interface, "dnssd: Avahi per-interface resolve failed");
+                                        }
+                                    }
+                                }
+                                Some("Failure") => {
+                                    let error = msg.body().deserialize::<String>().unwrap_or_default();
+                                    debug!(%error, "dnssd: Avahi browser ended");
+                                    state.browser_done = true;
+                                }
+                                _ => {}
                             }
                         }
-                        Some("Failure") => {
-                            let error = msg.body().deserialize::<String>().unwrap_or_default();
-                            debug!(%error, "dnssd: Avahi resolution ended");
-                            return None;
+                        msg = state.resolvers.next() => {
+                            let Some(Ok(msg)) = msg else {
+                                return None;
+                            };
+                            let Some(path) = msg.header().path().map(|p| p.as_str().to_owned()) else {
+                                continue;
+                            };
+                            if !state.resolver_paths.contains(&path) {
+                                continue;
+                            }
+                            debug!(signal = ?msg.header().member(), %path, "dnssd: Avahi resolver signal");
+                            match msg.header().member().map(|member| member.as_str()) {
+                                Some("Found") => {
+                                    let found = match msg.body().deserialize::<Found>() {
+                                        Ok(found) => found,
+                                        Err(error) => {
+                                            debug!(%error, "dnssd: unreadable Avahi Found signal");
+                                            continue;
+                                        }
+                                    };
+                                    let (Ok(ip), port) = (found.7.parse::<Ipv4Addr>(), found.8) else {
+                                        continue;
+                                    };
+                                    debug!(interface = found.0, %ip, port, "dnssd: Avahi resolved address");
+                                    if state.addrs.insert(SocketAddr::V4(SocketAddrV4::new(ip, port))) {
+                                        let found = state.addrs.clone();
+                                        return Some((found, state));
+                                    }
+                                }
+                                Some("Failure") => {
+                                    let error = msg.body().deserialize::<String>().unwrap_or_default();
+                                    debug!(%error, %path, "dnssd: Avahi per-interface resolution ended");
+                                    state.resolver_paths.remove(&path);
+                                }
+                                _ => {}
+                            }
                         }
-                        _ => {}
                     }
                 }
             })

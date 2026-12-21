@@ -182,12 +182,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nightly)', 'cfg(kani)'] }
 netwatch = { git = "https://github.com/erlkonig-ai/net-tools.git", rev = "10ab7b328809103be74f6ca24258249715fae52b" }
 # PRIVATE /38 LINE: the iroh endpoint-identity fork, where an endpoint id is
 # the handle of its SigningPublicKey blob, pinned by revision. This revision
-# carries handle-aware mDNS and Net and MlDsa44SecretKey::from_key_pair.
+# carries handle-aware Net and MlDsa44SecretKey::from_key_pair.
 iroh = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
 iroh-base = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
 iroh-relay = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
 iroh-dns = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
-iroh-mdns-address-lookup = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
 
 [package.metadata.kani.flags]
 default-unwind = "1"

@@ -2,7 +2,7 @@
 //!
 //! Everything iroh-specific that used to live inline in the host
 //! loop's startup — endpoint building (typed identity, relay map, CA
-//! roots, mDNS address lookup) and protocol-handler registration — happens in
+//! roots, OS DNS-SD address lookup) and protocol-handler registration — happens in
 //! [`bind`], which returns the transport-agnostic [`Harness`] the host loop
 //! runs against. Both directions verify the authenticated typed key before forwarding.
 
@@ -14,7 +14,6 @@ use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug, warn};
 
 mod dnssd;
-mod lan;
 
 use super::{Alpn, Conn, Harness, Incoming, PeerId, Transport};
 use crate::host::PeerConfig;
@@ -335,20 +334,15 @@ impl iroh::protocol::ProtocolHandler for ForwardHandler {
 /// relay selection and address publication continue in iroh's background
 /// tasks after this function returns.
 ///
-/// `bound` is the one address `builder` was told to bind, if any: peers on the
-/// networks it can be reached on find this endpoint by mDNS ([`lan`]), and
-/// through the OS DNS-SD daemon ([`dnssd`]) when it listens on every interface.
-async fn bind_n0_endpoint(
-    builder: iroh::endpoint::Builder,
-    bound: Option<std::net::SocketAddr>,
-) -> anyhow::Result<iroh::Endpoint> {
+/// Peers on local networks find this endpoint through the OS DNS-SD daemon
+/// ([`dnssd`]) when it listens on every interface.
+async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<iroh::Endpoint> {
     let ep = builder
         .bind()
         .await
         .map_err(|error| anyhow::anyhow!("iroh endpoint bind: {error}"))?;
 
     if let Ok(lookups) = ep.address_lookup() {
-        lookups.add(lan::LanDiscovery::start(ep.id(), bound, None).await);
         lookups.add(dnssd::OsDnsSd::start(ep.id(), &ep.bound_sockets()));
     }
     Ok(ep)
@@ -395,8 +389,9 @@ pub(crate) fn relay_mode(relays: &[iroh::RelayUrl]) -> iroh::RelayMode {
 ///
 /// The fork refuses pkarr publishing (pkarr names an endpoint by raw Ed25519
 /// key, and ids here are key handles), so this starts from iroh's minimal
-/// preset rather than N0. LAN peers are found by mDNS ([`bind_n0_endpoint`]).
-/// Relay certificates are checked against the system roots.
+/// preset rather than N0. LAN peers are found through the OS DNS-SD daemon
+/// ([`bind_n0_endpoint`]). Relay certificates are checked against the system
+/// roots.
 ///
 /// Authorization and inventory-reconciliation semantics are layered above this builder;
 /// neither a direct address nor relay reachability grants an operation.
@@ -428,7 +423,7 @@ pub async fn bind(
             .bind_addr(addr)
             .map_err(|error| anyhow::anyhow!("iroh bind address {addr}: {error}"))?;
     }
-    let ep = bind_n0_endpoint(builder, config.bind).await?;
+    let ep = bind_n0_endpoint(builder).await?;
     Ok(bind_with_endpoint(ep).await)
 }
 
@@ -942,6 +937,27 @@ mod tests {
         let mut buf = [0u8; 4];
         recv.read_exact(&mut buf).await.expect("read pong");
         assert_eq!(&buf, b"pong");
+
+        // Also observe every address OsDnsSd yields for the peer across
+        // interfaces while the listener stays registered.
+        let mut discovered = std::collections::BTreeSet::new();
+        let mut stream = ep
+            .address_lookup()
+            .expect("address lookup")
+            .resolve(target);
+        let settle = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(item)) = tokio::time::timeout_at(settle, stream.next()).await {
+            if let Ok(Ok(item)) = item {
+                let prov = item.provenance();
+                for addr in item.endpoint_info().data.ip_addrs() {
+                    if discovered.insert(*addr) {
+                        eprintln!("dnssd_probe_dial: resolved provenance={prov} addr={addr}");
+                    }
+                }
+            }
+        }
+        eprintln!("dnssd_probe_dial: all resolved addrs={discovered:?}");
+
         conn.close(0u32.into(), b"probe ok");
         ep.close().await;
     }
