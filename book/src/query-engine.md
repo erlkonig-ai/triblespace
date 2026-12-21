@@ -35,13 +35,15 @@ Whether the answer is `Some` or `None` must depend only on which variables are
 bound, never on their values — a batch shares one bound set, and composites
 read relevance off the batch.
 
-Only four of the seven need an implementation: `satisfied` defaults to `true`,
-`influence` defaults to "every variable I touch except this one", and
-`cardinality` reports `estimate` for both counts, which is right for any
-source whose candidates are its rows (sets, ranges, constants). A new data
-source therefore joins the engine with `variables`, `estimate`, `propose`, and
-`confirm` — iteration and point queries, nothing more. That minimum is what
-keeps hash maps, PATCHes, succinct archives and device-resident structures all
+Five of the seven need an implementation: `variables`, `estimate`, `propose`,
+`confirm`, and `satisfied`. The other two have defaults: `influence` defaults to
+"every variable I touch except this one", and `cardinality` reports `estimate`
+for both counts, which is right for any source whose candidates are its rows
+(sets, ranges, constants). `satisfied` has no default because returning `true`
+when every variable is bound lets a dead `or!` arm leak values through a
+sibling clause. A new data source therefore joins the engine with iteration,
+point checks, and consistency checks — nothing more. That minimum is what keeps
+hash maps, PATCHes, succinct archives and device-resident structures all
 admissible; a seek or leapfrog requirement would disqualify half of them.
 
 Composition is by two constraints rather than by an algebra:

@@ -94,6 +94,13 @@ where
             }
         }
     }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding.get(self.variable.index).is_none_or(|v| {
+            TryFromInline::try_from_inline(Inline::<S>::as_transmute_raw(v))
+                .is_ok_and(|key: K| self.map.contains_key(&key))
+        })
+    }
 }
 
 impl<'a, S: InlineEncoding, K, V> ContainsConstraint<'a, S> for &'a HashMap<K, V>

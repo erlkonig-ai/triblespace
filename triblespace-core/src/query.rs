@@ -870,13 +870,13 @@ impl BindingStore {
 ///
 /// # Implementing a custom constraint
 ///
-/// A new constraint only needs to implement [`variables`](Constraint::variables),
-/// [`estimate`](Constraint::estimate), [`propose`](Constraint::propose), and
-/// [`confirm`](Constraint::confirm). Override [`satisfied`](Constraint::satisfied)
-/// when the constraint can detect unsatisfiability before the engine asks
-/// about individual variables (e.g. a fully-bound triple lookup that found
-/// no match). Override [`influence`](Constraint::influence) when binding one
-/// variable changes the estimates for a non-obvious set of others.
+/// A new constraint must implement [`variables`](Constraint::variables),
+/// [`estimate`](Constraint::estimate), [`propose`](Constraint::propose),
+/// [`confirm`](Constraint::confirm), and [`satisfied`](Constraint::satisfied).
+/// Override [`cardinality`](Constraint::cardinality) when a variable's row
+/// count differs from its distinct value count, and
+/// [`influence`](Constraint::influence) when binding one variable changes the
+/// estimates for a non-obvious set of others.
 pub trait Constraint<'a> {
     /// Returns the set of variables this constraint touches.
     ///
@@ -972,22 +972,26 @@ pub trait Constraint<'a> {
     /// Returns whether this constraint is consistent with the current
     /// `binding`.
     ///
-    /// The default implementation returns `true`. Override this when the
-    /// constraint can cheaply detect that no solution exists — for example,
-    /// a `TribleSetConstraint`
-    /// whose entity, attribute, and value are all bound but the triple is
-    /// absent from the dataset.
+    /// While at least one of this constraint's variables is unbound,
+    /// `satisfied` may answer an optimistic `true`. Once every variable in
+    /// [`variables`](Self::variables) is bound, the answer **must be exact**:
+    /// `true` if and only if the bound values satisfy this constraint (the
+    /// same predicate [`confirm`](Self::confirm) enforces).
+    ///
+    /// Exactness when fully bound is a soundness requirement, not an
+    /// optimisation: [`Query::new`](crate::query::Query::new) settles
+    /// zero-variable constraints with one `satisfied` call up front, and
+    /// [`UnionConstraint`](crate::query::unionconstraint::UnionConstraint)
+    /// relies on `satisfied` to skip dead variants in both `propose` and
+    /// `confirm`, preventing values from a dead arm from leaking through a
+    /// sibling clause.
     ///
     /// Composite constraints propagate this check to their children:
     /// [`IntersectionConstraint`](crate::query::intersectionconstraint::IntersectionConstraint)
     /// requires *all* children to be satisfied, while
     /// [`UnionConstraint`](crate::query::unionconstraint::UnionConstraint)
-    /// requires *at least one*. The union uses this to skip dead variants
-    /// in propose and confirm, preventing values from a satisfied variant
-    /// from leaking through a dead one.
-    fn satisfied(&self, _binding: &Binding) -> bool {
-        true
-    }
+    /// requires *at least one*.
+    fn satisfied(&self, binding: &Binding) -> bool;
 
     /// Returns the set of variables whose estimates may change when
     /// `variable` is bound or unbound.
@@ -2928,6 +2932,10 @@ mod tests {
                 _candidates: &mut Candidates<'_>,
             ) {
             }
+
+            fn satisfied(&self, _binding: &Binding) -> bool {
+                true
+            }
         }
 
         impl<'a> Constraint<'a> for OneToOne {
@@ -2961,6 +2969,10 @@ mod tests {
                 _frontier: &Frontier<'_>,
                 _candidates: &mut Candidates<'_>,
             ) {
+            }
+
+            fn satisfied(&self, _binding: &Binding) -> bool {
+                true
             }
         }
 
@@ -3054,6 +3066,10 @@ mod tests {
                 _frontier: &Frontier<'_>,
                 _candidates: &mut Candidates<'_>,
             ) {
+            }
+
+            fn satisfied(&self, _binding: &Binding) -> bool {
+                true
             }
         }
 

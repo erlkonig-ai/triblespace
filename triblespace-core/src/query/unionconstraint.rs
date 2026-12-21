@@ -297,6 +297,10 @@ mod tests {
             _candidates: &mut Candidates<'_>,
         ) {
         }
+
+        fn satisfied(&self, binding: &Binding) -> bool {
+            binding.get(0).is_none_or(|v| *v == self.value)
+        }
     }
 
     #[test]

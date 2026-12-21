@@ -55,6 +55,9 @@ impl<'a> Constraint<'a> for Flat {
             c.retain(|x| self.values.contains(x));
         }
     }
+    fn satisfied(&self, b: &Binding) -> bool {
+        b.get(self.variable).is_none_or(|x| self.values.contains(x))
+    }
 }
 
 /// The violation. Has an opinion about variable 1 only when variable 0 is
@@ -83,6 +86,12 @@ impl<'a> Constraint<'a> for OnlyWhenAnchorOdd {
     fn confirm(&self, v: VariableId, _f: &Frontier<'_>, c: &mut Candidates<'_>) {
         if v == 1 {
             c.retain(|x| x[31] == 7);
+        }
+    }
+    fn satisfied(&self, b: &Binding) -> bool {
+        match (b.get(0), b.get(1)) {
+            (Some(a), Some(x)) if a[31] % 2 == 1 => x[31] == 7,
+            _ => true,
         }
     }
 }

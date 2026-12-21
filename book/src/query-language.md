@@ -477,7 +477,7 @@ The example wraps an external `HashSet` so it can be queried directly.  A
 `TriblePattern` implementation follows the same shape: create a constraint
 type that reads from your backing store and return it from `pattern`.  The query
 engine drives both traits through `Constraint`, so any data source that speaks
-the protocol can participate in `find!`. Four methods are required:
+the protocol can participate in `find!`. Five methods are required:
 
 | Method | Role |
 |---|---|
@@ -485,6 +485,7 @@ the protocol can participate in `find!`. Four methods are required:
 | `estimate` | Quote a candidate count for one variable under the current binding, or `None` if the variable is not yours. |
 | `propose` | Append candidate values for a variable to the proposal buffer, for every binding in the frontier. |
 | `confirm` | Kill candidates proposed by someone else that violate this constraint under their own binding. |
+| `satisfied` | Report whether the current binding is still consistent with this constraint (exact once every variable it touches is bound). |
 
 `propose` and `confirm` take a `Frontier` — a batch of parent bindings, of
 which a single binding is the width-1 case. Loop over `Frontier::rows`, calling
@@ -492,9 +493,9 @@ which a single binding is the width-1 case. Loop over `Frontier::rows`, calling
 ignore the parent tags if your verdict does not depend on the binding, or walk
 the region with `Candidates::for_each_parent` if it does.
 
-Two more methods have defaults you can override: `satisfied` (defaulting to
-`true`) and `influence` (defaulting to "every variable I touch except this
-one").
+Two more methods have defaults you can override: `cardinality` (defaulting to
+`estimate` for both counts) and `influence` (defaulting to "every variable I
+touch except this one").
 
 The rules a custom constraint has to respect are short:
 
