@@ -5172,11 +5172,22 @@ impl crate::collection::covered::RecordDelta for PileFileSnapshot {
         PileFileSnapshot::keyed_record_collections(self, before)
     }
 
+    fn keyed_seed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+        PileFileSnapshot::keyed_seed_record_collections(self, before)
+    }
+
     fn keyed_replay_evidence(
         &self,
         collection: CollectionHandle,
     ) -> Result<crate::collection::covered::KeyedReplayEvidence, ReadError> {
         PileFileSnapshot::keyed_replay_evidence(self, collection)
+    }
+
+    fn keyed_seed_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedSeedEvidence, ReadError> {
+        PileFileSnapshot::keyed_seed_evidence(self, collection)
     }
 
     fn keyed_replay_delta(
@@ -5185,6 +5196,14 @@ impl crate::collection::covered::RecordDelta for PileFileSnapshot {
         collection: CollectionHandle,
     ) -> Option<Result<crate::collection::covered::KeyedReplayEvidence, ReadError>> {
         PileFileSnapshot::keyed_replay_delta(self, before, collection)
+    }
+
+    fn keyed_seed_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<crate::collection::covered::KeyedSeedEvidence, ReadError>> {
+        PileFileSnapshot::keyed_seed_delta(self, before, collection)
     }
 
     fn keyed_proofs_for(
@@ -5196,6 +5215,10 @@ impl crate::collection::covered::RecordDelta for PileFileSnapshot {
 
     fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
         PileFileSnapshot::changed_blob_handles(self, before)
+    }
+
+    fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
+        Some(!self.capability_proofs.shares_root(&before.capability_proofs))
     }
 
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {

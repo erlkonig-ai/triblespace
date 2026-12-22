@@ -2127,3 +2127,370 @@ fn incremental_keyed_settle_matches_fresh_reopen_across_merges_commits_proofs_an
     drop(idx_reopened);
     reopened.close().unwrap();
 }
+
+#[test]
+fn held_index_skips_unrelated_blobs_and_local_merges_and_wakes_on_delta_and_awaited_proof_blobs() {
+    use crate::blob::encodings::UnknownBlob;
+    use crate::blob::{BlobEncoding, TryFromBlob};
+    use crate::collection::covered::{KeyedReplayEvidence, KeyedSeedEvidence, RecordDelta};
+    use crate::collection::held::HeldIndex;
+    use crate::collection::{CollectionRead, CollectionRecord, CollectionRecordSelector};
+    use crate::repo::pile::PileFileSnapshot;
+    use crate::repo::{
+        BlobStoreGet, BlobStoreList, CapabilityProofRead, StoreChanges, StoreDependencies,
+        StoreSnapshot,
+    };
+    use anybytes::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Counts {
+        full_replay: AtomicUsize,
+        full_seed: AtomicUsize,
+        delta_seed: AtomicUsize,
+        proofs_only: AtomicUsize,
+        legacy_proofs: AtomicUsize,
+    }
+
+    impl Counts {
+        fn reset(&self) {
+            self.full_replay.store(0, Ordering::SeqCst);
+            self.full_seed.store(0, Ordering::SeqCst);
+            self.delta_seed.store(0, Ordering::SeqCst);
+            self.proofs_only.store(0, Ordering::SeqCst);
+            self.legacy_proofs.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct CountingPileSnap {
+        inner: PileFileSnapshot,
+        counts: Arc<Counts>,
+    }
+
+    impl StoreSnapshot for CountingPileSnap {
+        fn changes_since(&self, previous: &Self) -> StoreChanges {
+            self.inner.changes_since(&previous.inner)
+        }
+
+        fn changes_for(&self, previous: &Self, deps: &StoreDependencies) -> StoreChanges {
+            self.inner.changes_for(&previous.inner, deps)
+        }
+    }
+
+    impl BlobStoreGet for CountingPileSnap {
+        type GetError<E: std::error::Error + Send + Sync + 'static> =
+            <PileFileSnapshot as BlobStoreGet>::GetError<E>;
+
+        fn get<T, S>(
+            &self,
+            handle: Inline<Handle<S>>,
+        ) -> Result<T, Self::GetError<<T as TryFromBlob<S>>::Error>>
+        where
+            S: BlobEncoding + 'static,
+            T: TryFromBlob<S>,
+            Handle<S>: crate::inline::InlineEncoding,
+        {
+            self.inner.get(handle)
+        }
+    }
+
+    impl BlobStoreList for CountingPileSnap {
+        type Iter<'a> = <PileFileSnapshot as BlobStoreList>::Iter<'a>;
+        type Err = <PileFileSnapshot as BlobStoreList>::Err;
+
+        fn blobs<'a>(&'a self) -> Self::Iter<'a> {
+            self.inner.blobs()
+        }
+
+        fn contains_blob<S>(&self, handle: Inline<Handle<S>>) -> Result<bool, Self::Err>
+        where
+            S: BlobEncoding + 'static,
+            Handle<S>: crate::inline::InlineEncoding,
+        {
+            self.inner.contains_blob(handle)
+        }
+
+        fn blobs_diff<'a>(&'a self, old: &Self) -> Self::Iter<'a> {
+            self.inner.blobs_diff(&old.inner)
+        }
+    }
+
+    impl CollectionRead for CountingPileSnap {
+        type RecordsError = <PileFileSnapshot as CollectionRead>::RecordsError;
+        type RecordIter<'a> = <PileFileSnapshot as CollectionRead>::RecordIter<'a>;
+
+        fn records<'a>(&'a self) -> Result<Self::RecordIter<'a>, Self::RecordsError> {
+            self.inner.records()
+        }
+
+        fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
+            self.inner.collections()
+        }
+
+        fn select_records(
+            &self,
+            selectors: &BTreeSet<CollectionRecordSelector>,
+        ) -> Result<Vec<CollectionRecord>, Self::RecordsError> {
+            self.inner.select_records(selectors)
+        }
+    }
+
+    impl CapabilityProofRead for CountingPileSnap {
+        type ProofsError = <PileFileSnapshot as CapabilityProofRead>::ProofsError;
+        type ProofIter<'a> = <PileFileSnapshot as CapabilityProofRead>::ProofIter<'a>;
+
+        fn proofs<'a>(&'a self) -> Result<Self::ProofIter<'a>, Self::ProofsError> {
+            self.counts.legacy_proofs.fetch_add(1, Ordering::SeqCst);
+            self.inner.proofs()
+        }
+    }
+
+    impl RecordDelta for CountingPileSnap {
+        fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
+            self.inner
+                .for_each_record_since(since.map(|s| &s.inner), each)
+        }
+
+        fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+            self.inner
+                .keyed_replay_collections(before.map(|b| &b.inner))
+        }
+
+        fn keyed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+            self.inner.keyed_record_collections(&before.inner)
+        }
+
+        fn keyed_seed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+            self.inner.keyed_seed_record_collections(&before.inner)
+        }
+
+        fn keyed_replay_evidence(
+            &self,
+            collection: CollectionHandle,
+        ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
+            self.counts.full_replay.fetch_add(1, Ordering::SeqCst);
+            self.inner.keyed_replay_evidence(collection)
+        }
+
+        fn keyed_seed_evidence(
+            &self,
+            collection: CollectionHandle,
+        ) -> Result<KeyedSeedEvidence, Self::RecordsError> {
+            self.counts.full_seed.fetch_add(1, Ordering::SeqCst);
+            self.inner.keyed_seed_evidence(collection)
+        }
+
+        fn keyed_replay_delta(
+            &self,
+            before: &Self,
+            collection: CollectionHandle,
+        ) -> Option<Result<KeyedReplayEvidence, Self::RecordsError>> {
+            self.inner.keyed_replay_delta(&before.inner, collection)
+        }
+
+        fn keyed_seed_delta(
+            &self,
+            before: &Self,
+            collection: CollectionHandle,
+        ) -> Option<Result<KeyedSeedEvidence, Self::RecordsError>> {
+            self.counts.delta_seed.fetch_add(1, Ordering::SeqCst);
+            self.inner.keyed_seed_delta(&before.inner, collection)
+        }
+
+        fn keyed_proofs_for(
+            &self,
+            collection: CollectionHandle,
+        ) -> Option<Result<Vec<KeyedCapabilityProof>, Self::RecordsError>> {
+            self.counts.proofs_only.fetch_add(1, Ordering::SeqCst);
+            self.inner.keyed_proofs_for(collection)
+        }
+
+        fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+            self.inner.changed_blob_handles(&before.inner)
+        }
+
+        fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
+            self.inner.legacy_proofs_changed(&before.inner)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held-keyed-incremental.pile");
+    std::fs::File::create(&path).unwrap();
+
+    let root = Signer::ml_dsa_44_from_seed(&[81; 32]).unwrap();
+    let delegate = Signer::ml_dsa_44_from_seed(&[82; 32]).unwrap();
+    let root_key = root.public_key().get_handle();
+
+    let mut pile = super::super::Pile::open_as_keyed(&path, root_key).unwrap();
+    let col_a = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "held-keyed-a",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [root.public_key()],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let col_b = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "held-keyed-b",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [root.public_key()],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let mut data_handles = Vec::new();
+    for i in 0..MERGE_INPUTS {
+        let c = pile
+            .commit_keyed(
+                col_a,
+                &root,
+                entity! { metadata::name: format!("a{i}") },
+            )
+            .unwrap();
+        data_handles.push(c.data());
+    }
+    pile.commit_keyed(col_b, &root, entity! { metadata::name: "b0" })
+        .unwrap();
+    pile.flush().unwrap();
+
+    let counts = Arc::new(Counts::default());
+    let held: Arc<HeldIndex<CountingPileSnap>> = Arc::new(HeldIndex::default());
+    held.track([col_a.handle(), col_b.handle()]);
+    assert!(held.drive());
+    let mut work = held.work();
+
+    let observe_and_drain = |pile: &mut super::super::Pile,
+                             held: &HeldIndex<CountingPileSnap>,
+                             work: &mut crate::collection::held::HeldWork,
+                             counts: &Arc<Counts>| {
+        let snap = CountingPileSnap {
+            inner: SnapshotSource::snapshot(&mut **pile).unwrap(),
+            counts: counts.clone(),
+        };
+        let _ = held.observe(&snap, true);
+        assert!(work.run_until_idle());
+        held.observe(&snap, true)
+    };
+
+    // Initial build settles both collections once using seed-only evidence (never full replay).
+    let v0 = observe_and_drain(&mut pile, &held, &mut work, &counts);
+    assert!(v0.held(col_a.handle()).is_some());
+    assert!(v0.held(col_b.handle()).is_some());
+    assert_eq!(counts.full_replay.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.full_seed.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.legacy_proofs.load(Ordering::SeqCst), 1);
+
+    // 1. Unrelated blob write wakes ZERO collections and does ZERO proof/claim work.
+    counts.reset();
+    pile.put::<UnknownBlob, _>(Blob::new(Bytes::from_source(b"unrelated-held-blob".to_vec())))
+        .unwrap();
+    let snap = CountingPileSnap {
+        inner: SnapshotSource::snapshot(&mut *pile).unwrap(),
+        counts: counts.clone(),
+    };
+    let _ = held.observe(&snap, true);
+    assert!(work.run_until_idle());
+    assert_eq!(counts.full_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.delta_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.proofs_only.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.legacy_proofs.load(Ordering::SeqCst), 0);
+
+    // 2. Local keyed MERGE on col_a wakes ZERO collections.
+    counts.reset();
+    let inputs: [CollectionData; MERGE_INPUTS] =
+        std::array::from_fn(|j| CollectionData::new(data_handles[j].raw));
+    let merged_h = pile
+        .put::<SimpleArchive, _>(TribleSet::new().to_blob())
+        .unwrap();
+    pile.merge_keyed(
+        &root,
+        col_a.handle(),
+        inputs,
+        CollectionData::new(merged_h.raw),
+    )
+    .unwrap();
+    let snap_after_merge = CountingPileSnap {
+        inner: SnapshotSource::snapshot(&mut *pile).unwrap(),
+        counts: counts.clone(),
+    };
+    let _ = held.observe(&snap_after_merge, true);
+    assert!(work.run_until_idle());
+    assert_eq!(counts.full_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.delta_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.proofs_only.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.legacy_proofs.load(Ordering::SeqCst), 0);
+
+    // 3. One new keyed COMMIT on col_a runs exactly 1 keyed_seed_delta (0 full_seed, 0 legacy).
+    counts.reset();
+    let c2 = pile
+        .commit_keyed(col_a, &root, entity! { metadata::name: "a2" })
+        .unwrap();
+    let v2 = observe_and_drain(&mut pile, &held, &mut work, &counts);
+    assert_eq!(counts.full_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.delta_seed.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.proofs_only.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.legacy_proofs.load(Ordering::SeqCst), 0);
+    assert!(v2.held(col_a.handle()).unwrap().has_prefix(&c2.data().raw));
+
+    // 4. Keyed PROOF on col_b whose detached signature blob has NOT arrived yet:
+    //    - initial delta sees proof fail verify_signatures, records awaited sig blob,
+    //    - another unrelated blob wakes NOTHING,
+    //    - landing the awaited sig blob wakes ONLY col_b via keyed_proofs_for (0 full_seed)
+    //      and adds both proof key and sig blobs to held(col_b).
+    pile.put::<SigningPublicKey, _>(delegate.public_key())
+        .unwrap();
+    let (proof_b, proof_b_sig) = KeyedCapabilityProof::new(
+        col_b.handle().into(),
+        &root,
+        write_capability(),
+        delegate.public_key().get_handle(),
+    )
+    .unwrap();
+    let sig_raw = proof_b_sig.get_handle().raw;
+    let del_key_raw = delegate.public_key().get_handle().raw;
+    (*pile).append_successor_body(proof_b.as_bytes()).unwrap();
+
+    counts.reset();
+    let v3 = observe_and_drain(&mut pile, &held, &mut work, &counts);
+    assert_eq!(counts.full_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.delta_seed.load(Ordering::SeqCst), 1);
+    assert!(!v3.held(col_b.handle()).unwrap().has_prefix(&sig_raw));
+
+    // Unrelated blob while col_b awaits sig_raw still wakes NOTHING.
+    counts.reset();
+    pile.put::<UnknownBlob, _>(Blob::new(Bytes::from_source(
+        b"unrelated-while-awaiting-proof-blob".to_vec(),
+    )))
+    .unwrap();
+    let snap_unrel = CountingPileSnap {
+        inner: SnapshotSource::snapshot(&mut *pile).unwrap(),
+        counts: counts.clone(),
+    };
+    let _ = held.observe(&snap_unrel, true);
+    assert!(work.run_until_idle());
+    assert_eq!(counts.delta_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.proofs_only.load(Ordering::SeqCst), 0);
+
+    // Landing the awaited signature blob wakes col_b and admits its proof seeds.
+    counts.reset();
+    pile.put::<SigningSignature, _>(proof_b_sig).unwrap();
+    let v4 = observe_and_drain(&mut pile, &held, &mut work, &counts);
+    assert_eq!(counts.full_seed.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.proofs_only.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.legacy_proofs.load(Ordering::SeqCst), 0);
+    let held_b = v4.held(col_b.handle()).unwrap();
+    assert!(held_b.has_prefix(&sig_raw));
+    assert!(held_b.has_prefix(&del_key_raw));
+
+    drop((v0, v2, v3, v4, snap, snap_after_merge, snap_unrel, held, work));
+    pile.close().unwrap();
+}

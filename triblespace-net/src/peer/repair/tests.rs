@@ -408,3 +408,90 @@ fn a_blob_no_neighbour_holds_is_tried_once() {
     drop(snapshot);
     peer.close().unwrap();
 }
+
+/// `RepairingSnapshot` must forward all incremental keyed `RecordDelta` methods
+/// so `Covered<Repairing<Pile>>` and `HeldIndex<RepairingSnapshot<PileFileSnapshot>>`
+/// never fall back to full-collection re-settlement on live peers.
+#[test]
+fn repairing_snapshot_forwards_incremental_keyed_record_delta_methods() {
+    use super::Repairing;
+    use tempfile::NamedTempFile;
+    use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace_core::collection::covered::RecordDelta;
+    use triblespace_core::collection::descriptor;
+    use triblespace_core::collection::successor::quorum_binding;
+    use triblespace_core::collection::{CollectionStoreExt, ACTION_WRITE};
+    use triblespace_core::prelude::entity;
+    use triblespace_core::repo::pile::Pile;
+    use triblespace_core::repo::{BlobStorePut, KeyedCommitStore, SnapshotSource};
+    use triblespace_core::signing::Signer;
+
+    let file = NamedTempFile::new().unwrap();
+    let root = Signer::ml_dsa_44_from_seed(&[91; 32]).unwrap();
+    let mut pile = Pile::open_as_keyed(file.path(), root.public_key().get_handle()).unwrap();
+    let col = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "repair-delta-forward",
+            quorum_binding(
+                entity! { triblespace_core::capability::capability_action: ACTION_WRITE },
+                [root.public_key()],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    pile.commit_keyed(col, &root, entity! { triblespace_core::metadata::name: "c0" })
+        .unwrap();
+    pile.flush().unwrap();
+    pile.close().unwrap();
+
+    let mut repairing = Repairing::new(
+        triblespace_core::repo::pile::PileFile::open(file.path()).unwrap(),
+    );
+    let before = repairing.snapshot().unwrap();
+
+    // Unrelated blob write: keyed_record_collections & keyed_seed_record_collections
+    // must return Some(empty), and changed_blob_handles must report the blob.
+    let extra = blob(b"unrelated-repair-delta-blob".to_vec());
+    let extra_raw = extra.get_handle().raw;
+    repairing.put::<UnknownBlob, _>(extra).unwrap();
+    let after_blob = repairing.snapshot().unwrap();
+    assert_eq!(after_blob.keyed_record_collections(&before), Some(vec![]));
+    assert_eq!(
+        after_blob.keyed_seed_record_collections(&before),
+        Some(vec![])
+    );
+    let changed = after_blob
+        .changed_blob_handles(&before)
+        .expect("changed_blob_handles must forward");
+    assert!(changed.contains(&extra_raw));
+
+    // Keyed commit: seed record collections, delta, and proofs_for must all forward.
+    let mut pile2 = Pile::open_as_keyed(file.path(), root.public_key().get_handle()).unwrap();
+    pile2
+        .commit_keyed(col, &root, entity! { triblespace_core::metadata::name: "c1" })
+        .unwrap();
+    pile2.flush().unwrap();
+    pile2.close().unwrap();
+    repairing.refresh().unwrap();
+    let after_commit = repairing.snapshot().unwrap();
+    assert_eq!(
+        after_commit.keyed_seed_record_collections(&after_blob),
+        Some(vec![col.handle()])
+    );
+    let (delta_claims, delta_proofs) = after_commit
+        .keyed_seed_delta(&after_blob, col.handle())
+        .expect("keyed_seed_delta must forward")
+        .unwrap();
+    assert_eq!(delta_claims.len(), 1);
+    assert!(delta_proofs.is_empty());
+    let (replay_claims, _, _, _) = after_commit
+        .keyed_replay_delta(&after_blob, col.handle())
+        .expect("keyed_replay_delta must forward")
+        .unwrap();
+    assert_eq!(replay_claims.len(), 1);
+    assert!(after_commit.keyed_proofs_for(col.handle()).is_some());
+    assert_eq!(after_commit.legacy_proofs_changed(&after_blob), Some(false));
+    drop((before, after_blob, after_commit));
+    repairing.close().unwrap();
+}

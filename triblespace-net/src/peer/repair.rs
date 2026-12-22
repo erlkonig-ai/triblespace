@@ -350,12 +350,70 @@ impl<T: RecordDelta> RecordDelta for RepairingSnapshot<T> {
             .keyed_replay_collections(before.map(|before| &before.0))
     }
 
+    fn keyed_record_collections(
+        &self,
+        before: &Self,
+    ) -> Option<Vec<triblespace_core::collection::CollectionHandle>> {
+        self.0.keyed_record_collections(&before.0)
+    }
+
+    fn keyed_seed_record_collections(
+        &self,
+        before: &Self,
+    ) -> Option<Vec<triblespace_core::collection::CollectionHandle>> {
+        self.0.keyed_seed_record_collections(&before.0)
+    }
+
     fn keyed_replay_evidence(
         &self,
         collection: triblespace_core::collection::CollectionHandle,
     ) -> Result<triblespace_core::collection::covered::KeyedReplayEvidence, Self::RecordsError>
     {
         self.0.keyed_replay_evidence(collection)
+    }
+
+    fn keyed_seed_evidence(
+        &self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<triblespace_core::collection::covered::KeyedSeedEvidence, Self::RecordsError> {
+        self.0.keyed_seed_evidence(collection)
+    }
+
+    fn keyed_replay_delta(
+        &self,
+        before: &Self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Option<
+        Result<triblespace_core::collection::covered::KeyedReplayEvidence, Self::RecordsError>,
+    > {
+        self.0.keyed_replay_delta(&before.0, collection)
+    }
+
+    fn keyed_seed_delta(
+        &self,
+        before: &Self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Option<
+        Result<triblespace_core::collection::covered::KeyedSeedEvidence, Self::RecordsError>,
+    > {
+        self.0.keyed_seed_delta(&before.0, collection)
+    }
+
+    fn keyed_proofs_for(
+        &self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Option<
+        Result<Vec<triblespace_core::capability::keyed::KeyedCapabilityProof>, Self::RecordsError>,
+    > {
+        self.0.keyed_proofs_for(collection)
+    }
+
+    fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+        self.0.changed_blob_handles(&before.0)
+    }
+
+    fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
+        self.0.legacy_proofs_changed(&before.0)
     }
 }
 

@@ -429,6 +429,23 @@ struct State<T> {
     unknown: Pairs,
     /// Settled collections whose proofs the driver is to judge.
     unjudged: Judgements,
+    /// Settled collections whose keyed COMMIT/DERIVE claims have been folded
+    /// through `keyed_claims_at`.
+    keyed_claims_judged: Handles,
+    /// Snapshot watermark up to which every collection in `keyed_claims_judged`
+    /// has had its keyed COMMIT/DERIVE claims folded into `seeds`.
+    keyed_claims_at: Option<T>,
+    /// Settled collections whose keyed capability proofs need a full re-check
+    /// (freshly settled, descriptor arrived, or an awaited proof blob changed).
+    keyed_proof_recheck: Handles,
+    /// Settled collections whose legacy Ed25519 proofs need scanning.
+    legacy_proof_recheck: Handles,
+    /// `blob || collection`: detached key/signature blobs named by a keyed
+    /// proof whose verification failed; woken when any such blob changes.
+    awaited_proof_blobs: Pairs,
+    /// `collection || blob`: reverse index of `awaited_proof_blobs` for O(k)
+    /// cleanup when a collection's proofs are re-checked.
+    awaited_by_collection: Pairs,
     /// Settled collections whose first closure is whole and whose proofs are
     /// judged: their held sets are published.
     built: Handles,
@@ -474,6 +491,12 @@ impl<T> Default for HeldIndex<T> {
             frontier: Frontier::new(),
             unknown: Pairs::new(),
             unjudged: Judgements::new(),
+            keyed_claims_judged: Handles::new(),
+            keyed_claims_at: None,
+            keyed_proof_recheck: Handles::new(),
+            legacy_proof_recheck: Handles::new(),
+            awaited_proof_blobs: Pairs::new(),
+            awaited_by_collection: Pairs::new(),
             built: Handles::new(),
             candidates: Pairs::new(),
             turn: None,
@@ -568,13 +591,21 @@ fn seeds_of(record: &CollectionRecord) -> Option<Vec<Raw>> {
     }
 }
 
-/// Seeds read by the driver (proofs and keyed records), and absent descriptors.
+/// Seeds read by the driver (proofs and keyed records), absent descriptors,
+/// and detached proof blobs awaited for re-verification.
 struct ProofSeeds {
     seeds: Vec<(CollectionHandle, Raw)>,
     /// Collection descriptors that are not resident: their arrival lets a
     /// proof over that collection be judged. One that is resident and cannot
     /// be read judges nothing, and nothing arrives to judge it again.
     unrouted: Vec<Raw>,
+    /// Collections for which all keyed proofs were checked (replacing prior
+    /// awaited proof blobs); collections absent from this set only checked
+    /// newly arrived delta proofs (merging awaited proof blobs).
+    full_keyed_proof_checked: BTreeSet<Raw>,
+    /// `(collection, blob)` pairs referenced by keyed proofs whose signature
+    /// verification failed; woken if the blob arrives or is repaired.
+    awaited_proof_blobs: Vec<(Raw, Raw)>,
 }
 
 /// Capability definitions named by the proofs each of `collections` keeps as
@@ -584,10 +615,16 @@ struct ProofSeeds {
 fn proof_seeds<T: HeldSource>(
     snapshot: &T,
     collections: &BTreeSet<CollectionHandle>,
+    delta_base: Option<&T>,
+    already_judged: &BTreeSet<CollectionHandle>,
+    check_legacy: &BTreeSet<CollectionHandle>,
+    check_keyed_proofs: &BTreeSet<CollectionHandle>,
 ) -> Result<ProofSeeds, ()> {
     let mut found = ProofSeeds {
         seeds: Vec::new(),
         unrouted: Vec::new(),
+        full_keyed_proof_checked: BTreeSet::new(),
+        awaited_proof_blobs: Vec::new(),
     };
     if collections.is_empty() {
         return Ok(found);
@@ -596,34 +633,59 @@ fn proof_seeds<T: HeldSource>(
     // when a proof first names their collection. One not resident yet judges
     // nothing until it arrives.
     let mut descriptors: BTreeMap<CollectionHandle, Option<TribleSet>> = BTreeMap::new();
-    for proof in snapshot.proofs().map_err(|_| ())? {
-        let proof = proof.map_err(|_| ())?;
-        // Only the proof's own resource can keep it, when that resource is a
-        // tracked collection; the predicate decides.
-        let collection: CollectionHandle = Inline::new(proof.resource().into_bytes());
-        if !collections.contains(&collection) {
-            continue;
-        }
-        let descriptor = descriptors.entry(collection).or_insert_with(|| {
-            let facts = snapshot.get::<TribleSet, SimpleArchive>(collection).ok();
-            if facts.is_none() && !snapshot.contains_blob(collection).unwrap_or(false) {
-                found.unrouted.push(collection.raw);
+    if !check_legacy.is_empty() {
+        for proof in snapshot.proofs().map_err(|_| ())? {
+            let proof = proof.map_err(|_| ())?;
+            // Only the proof's own resource can keep it, when that resource is a
+            // tracked collection; the predicate decides.
+            let collection: CollectionHandle = Inline::new(proof.resource().into_bytes());
+            if !check_legacy.contains(&collection) {
+                continue;
             }
-            facts
-        });
-        let Some(descriptor) = descriptor else {
-            continue;
-        };
-        if validate_proof_evidence(collection, descriptor, &proof).is_ok() {
-            for handle in proof.blob_references() {
-                found.seeds.push((collection, handle.raw));
+            let descriptor = descriptors.entry(collection).or_insert_with(|| {
+                let facts = snapshot.get::<TribleSet, SimpleArchive>(collection).ok();
+                if facts.is_none() && !snapshot.contains_blob(collection).unwrap_or(false) {
+                    found.unrouted.push(collection.raw);
+                }
+                facts
+            });
+            let Some(descriptor) = descriptor else {
+                continue;
+            };
+            if validate_proof_evidence(collection, descriptor, &proof).is_ok() {
+                for handle in proof.blob_references() {
+                    found.seeds.push((collection, handle.raw));
+                }
             }
         }
     }
     for &collection in collections {
         // Keyed ATTACH and MERGE are a host's local maintenance, like legacy
         // ATTACH and MERGE: their records seed nothing.
-        let (claims, proofs, _, _) = snapshot.keyed_replay_evidence(collection).map_err(|_| ())?;
+        let need_full_proofs = check_keyed_proofs.contains(&collection);
+        let delta = if already_judged.contains(&collection) {
+            delta_base.and_then(|base| snapshot.keyed_seed_delta(base, collection))
+        } else {
+            None
+        };
+        let (claims, proofs, full_proofs_checked) = if let Some(delta_res) = delta {
+            let (delta_claims, delta_proofs) = delta_res.map_err(|_| ())?;
+            if need_full_proofs {
+                if let Some(proofs_res) = snapshot.keyed_proofs_for(collection) {
+                    (delta_claims, proofs_res.map_err(|_| ())?, true)
+                } else {
+                    let (all_claims, all_proofs) =
+                        snapshot.keyed_seed_evidence(collection).map_err(|_| ())?;
+                    (all_claims, all_proofs, true)
+                }
+            } else {
+                (delta_claims, delta_proofs, false)
+            }
+        } else {
+            let (all_claims, all_proofs) =
+                snapshot.keyed_seed_evidence(collection).map_err(|_| ())?;
+            (all_claims, all_proofs, true)
+        };
         // A claim's dependencies belong to raw inventory before admission,
         // just like legacy COMMITs. No blob is read while observing the store.
         for claim in claims {
@@ -632,6 +694,9 @@ fn proof_seeds<T: HeldSource>(
                     .blob_references()
                     .map(|handle| (collection, handle.raw)),
             );
+        }
+        if full_proofs_checked {
+            found.full_keyed_proof_checked.insert(collection.raw);
         }
         if proofs.is_empty() {
             continue;
@@ -650,15 +715,20 @@ fn proof_seeds<T: HeldSource>(
         for proof in proofs {
             // Evidence for C must name C and start at one of its roots.
             // A valid individual share is retained without requiring quorum.
-            if proof.resource() == collection.into()
-                && roots.contains(&proof.root())
-                && proof.verify_signatures(snapshot).is_ok()
-            {
-                found.seeds.extend(
-                    proof
-                        .blob_references()
-                        .map(|handle| (collection, handle.raw)),
-                );
+            if proof.resource() == collection.into() && roots.contains(&proof.root()) {
+                if proof.verify_signatures(snapshot).is_ok() {
+                    found.seeds.extend(
+                        proof
+                            .blob_references()
+                            .map(|handle| (collection, handle.raw)),
+                    );
+                } else {
+                    for handle in proof.blob_references() {
+                        found
+                            .awaited_proof_blobs
+                            .push((collection.raw, handle.raw));
+                    }
+                }
             }
         }
     }
@@ -691,8 +761,31 @@ impl<T> State<T> {
         self.unknown = Pairs::new();
         self.built = Handles::new();
         self.unjudged = Judgements::new();
+        self.keyed_claims_judged = Handles::new();
+        self.keyed_claims_at = None;
+        self.keyed_proof_recheck = Handles::new();
+        self.legacy_proof_recheck = Handles::new();
+        self.awaited_proof_blobs = Pairs::new();
+        self.awaited_by_collection = Pairs::new();
         self.turn = None;
         self.epoch += 1;
+    }
+
+    fn clear_awaited_proof_blobs(&mut self, collection: &Raw) {
+        let blobs = related(&self.awaited_by_collection, collection);
+        for blob in blobs {
+            self.awaited_by_collection
+                .remove(&pair(collection, &blob));
+            self.awaited_proof_blobs
+                .remove(&pair(&blob, collection));
+        }
+    }
+
+    fn record_awaited_proof_blob(&mut self, collection: &Raw, blob: &Raw) {
+        self.awaited_by_collection
+            .insert(&Entry::new(&pair(collection, blob)));
+        self.awaited_proof_blobs
+            .insert(&Entry::new(&pair(blob, collection)));
     }
 
     /// Hand out the held sets of every built collection. A building
@@ -901,6 +994,7 @@ impl<T: HeldSource> State<T> {
         &mut self,
         judged: &BTreeSet<CollectionHandle>,
         read_at: u64,
+        snapshot: T,
         found: Result<ProofSeeds, ()>,
     ) {
         let woken = |state: &Self, collection: &Raw| {
@@ -913,13 +1007,21 @@ impl<T: HeldSource> State<T> {
             Ok(found) => {
                 for collection in judged {
                     let raw = &collection.raw;
+                    if found.full_keyed_proof_checked.contains(raw) && !woken(self, raw) {
+                        self.clear_awaited_proof_blobs(raw);
+                    }
                     if woken(self, raw) {
                         continue;
                     }
                     if !found.unrouted.contains(raw) {
                         self.unjudged.remove(raw);
+                        self.legacy_proof_recheck.remove(raw);
+                        self.keyed_proof_recheck.remove(raw);
                         continue;
                     }
+                    // Descriptor was missing while proofs waited: keep both
+                    // proof rechecks armed until the descriptor arrives.
+                    self.keyed_proof_recheck.insert(&Entry::new(raw));
                     // Not resident when judged; arrived since, or awaited.
                     let arrived = self.fed_count != read_at
                         && self
@@ -933,6 +1035,11 @@ impl<T: HeldSource> State<T> {
                     };
                     self.unjudged.replace(&Entry::with_value(raw, from));
                 }
+                for (collection, blob) in found.awaited_proof_blobs {
+                    if self.held.get(&collection).is_some() {
+                        self.record_awaited_proof_blob(&collection, &blob);
+                    }
+                }
                 let at = self.fed_count;
                 for (collection, seed) in found.seeds {
                     let key = pair(&collection.raw, &seed);
@@ -941,6 +1048,23 @@ impl<T: HeldSource> State<T> {
                     }
                     self.seeds.insert(&Entry::new(&key));
                     self.reach(&collection.raw, seed, at);
+                }
+                // Advance the keyed claim delta watermark only when every
+                // previously judged collection outside `judged` had no pending
+                // pre-`read_at` judgement skipped.
+                let all_covered = !self.keyed_claims_judged.iter().any(|c| {
+                    !judged.contains(&Inline::new(*c))
+                        && self
+                            .unjudged
+                            .get(c)
+                            .is_some_and(|from| *from <= read_at)
+                });
+                if all_covered {
+                    for collection in judged {
+                        self.keyed_claims_judged
+                            .insert(&Entry::new(&collection.raw));
+                    }
+                    self.keyed_claims_at = Some(snapshot);
                 }
             }
             // Judged again after the next observation.
@@ -1000,14 +1124,58 @@ impl<T: HeldSource> HeldIndex<T> {
         let at = state.fed_count + 1;
 
         if let Some(fed) = state.fed.take() {
-            // The keyed frame index reports exact changed resources, including
-            // proof-only resources and arrivals of detached signing material.
-            // Let the driver read their bodies outside the held lock.
-            for collection in now.keyed_replay_collections(Some(&fed)) {
-                if state.held.get(&collection.raw).is_some() {
-                    state
-                        .unjudged
-                        .replace(&Entry::with_value(&collection.raw, at));
+            // Wake settled collections whose keyed seed-bearing records
+            // (COMMIT, DERIVE, proof) changed, or whose awaited detached proof
+            // blobs arrived/repaired. Unrelated blob writes and local keyed
+            // ATTACH/MERGE records wake nothing.
+            if let Some(record_changed) = now.keyed_seed_record_collections(&fed) {
+                for collection in record_changed {
+                    if state.held.get(&collection.raw).is_some() {
+                        state
+                            .unjudged
+                            .replace(&Entry::with_value(&collection.raw, at));
+                    }
+                }
+                if changes.contains(StoreChanges::BLOBS) && !state.awaited_proof_blobs.is_empty() {
+                    if let Some(changed_blobs) = now.changed_blob_handles(&fed) {
+                        for raw in changed_blobs {
+                            if state.awaited_proof_blobs.has_prefix(&raw) {
+                                for collection in related(&state.awaited_proof_blobs, &raw) {
+                                    if state.held.get(&collection).is_some() {
+                                        state.unjudged.replace(&Entry::with_value(&collection, at));
+                                        state
+                                            .keyed_proof_recheck
+                                            .insert(&Entry::new(&collection));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let waiting: Vec<Raw> = state
+                            .awaited_proof_blobs
+                            .iter()
+                            .map(|entry| split(entry).1)
+                            .collect();
+                        for collection in waiting {
+                            if state.held.get(&collection).is_some() {
+                                state.unjudged.replace(&Entry::with_value(&collection, at));
+                                state
+                                    .keyed_proof_recheck
+                                    .insert(&Entry::new(&collection));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for collection in now.keyed_replay_collections(Some(&fed)) {
+                    if state.held.get(&collection.raw).is_some() {
+                        state
+                            .unjudged
+                            .replace(&Entry::with_value(&collection.raw, at));
+                        state
+                            .keyed_proof_recheck
+                            .insert(&Entry::new(&collection.raw));
+                    }
                 }
             }
             if changes.contains(StoreChanges::COLLECTION_RECORDS) {
@@ -1057,14 +1225,22 @@ impl<T: HeldSource> HeldIndex<T> {
                     }
                     if state.unjudged.get(&raw) == Some(&AWAITING_DESCRIPTOR) {
                         state.unjudged.replace(&Entry::with_value(&raw, at));
+                        state.legacy_proof_recheck.insert(&Entry::new(&raw));
+                        state.keyed_proof_recheck.insert(&Entry::new(&raw));
                     }
                 }
             }
-            if changes.contains(StoreChanges::CAPABILITY_PROOFS) {
+            if now
+                .legacy_proofs_changed(&fed)
+                .unwrap_or_else(|| changes.contains(StoreChanges::CAPABILITY_PROOFS))
+            {
                 // Scratch: every settled collection.
                 let settled: Vec<Raw> = state.held.iter().copied().collect();
                 for collection in settled {
                     state.unjudged.replace(&Entry::with_value(&collection, at));
+                    state
+                        .legacy_proof_recheck
+                        .insert(&Entry::new(&collection));
                 }
             }
         }
@@ -1106,6 +1282,8 @@ impl<T: HeldSource> HeldIndex<T> {
                         .held
                         .replace(&Entry::with_value(&raw, HeldBlobs::new()));
                     state.unjudged.replace(&Entry::with_value(&raw, at));
+                    state.legacy_proof_recheck.insert(&Entry::new(&raw));
+                    state.keyed_proof_recheck.insert(&Entry::new(&raw));
                     // The difference from empty: every root -- every seed
                     // known, a proof's judged before a reset included, and
                     // every peer report.
@@ -1205,15 +1383,43 @@ impl<T: HeldSource + Send> Drive for HeldIndex<T> {
             .collect();
         if let (false, Some(snapshot)) = (judging.is_empty(), state.fed.clone()) {
             let (read_at, epoch) = (state.fed_count, state.epoch);
+            let delta_base = state.keyed_claims_at.clone();
+            let already_judged: BTreeSet<CollectionHandle> = judging
+                .iter()
+                .copied()
+                .filter(|c| state.keyed_claims_judged.get(&c.raw).is_some())
+                .collect();
+            let check_legacy: BTreeSet<CollectionHandle> = judging
+                .iter()
+                .copied()
+                .filter(|c| state.legacy_proof_recheck.get(&c.raw).is_some())
+                .collect();
+            let check_keyed_proofs: BTreeSet<CollectionHandle> = judging
+                .iter()
+                .copied()
+                .filter(|c| {
+                    state.keyed_proof_recheck.get(&c.raw).is_some()
+                        || !already_judged.contains(c)
+                })
+                .collect();
             drop(state);
-            let found = proof_seeds(&snapshot, &judging);
-            drop(snapshot);
+            let found = proof_seeds(
+                &snapshot,
+                &judging,
+                delta_base.as_ref(),
+                &already_judged,
+                &check_legacy,
+                &check_keyed_proofs,
+            );
+            drop(delta_base);
             state = self.lock_driver();
             if state.epoch == epoch {
-                state.apply_judgement(&judging, read_at, found);
+                state.apply_judgement(&judging, read_at, snapshot, found);
                 for collection in &judging {
                     publish |= state.retire(&collection.raw);
                 }
+            } else {
+                drop(snapshot);
             }
             // The judgement is this call's first step.
             pause();

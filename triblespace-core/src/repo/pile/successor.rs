@@ -557,6 +557,29 @@ impl PileFileSnapshot {
         &self,
         before: &Self,
     ) -> Option<Vec<CollectionHandle>> {
+        self.keyed_record_collections_for_kinds(before, &KeyedFrameKind::ALL)
+    }
+
+    /// Resources whose seed-bearing keyed frames (COMMIT, DERIVE, proof) differ
+    /// from `before`'s, ignoring local ATTACH and MERGE maintenance frames and
+    /// blob residency.
+    pub(super) fn keyed_seed_record_collections(
+        &self,
+        before: &Self,
+    ) -> Option<Vec<CollectionHandle>> {
+        const SEED_KINDS: [KeyedFrameKind; 3] = [
+            KeyedFrameKind::Commit,
+            KeyedFrameKind::Derive,
+            KeyedFrameKind::Proof,
+        ];
+        self.keyed_record_collections_for_kinds(before, &SEED_KINDS)
+    }
+
+    fn keyed_record_collections_for_kinds(
+        &self,
+        before: &Self,
+        kinds: &[KeyedFrameKind],
+    ) -> Option<Vec<CollectionHandle>> {
         if !Arc::ptr_eq(&self.record_origin, &before.record_origin) {
             return None;
         }
@@ -567,14 +590,14 @@ impl PileFileSnapshot {
         // Scratch for this observation: a resource changed in either.
         let mut resources = BTreeSet::new();
         for frames in [&self.keyed_frames, &before.keyed_frames] {
-            for kind in KeyedFrameKind::ALL {
+            for &kind in kinds {
                 frames.infixes(&[kind as u8], |resource: &[u8; 32]| {
                     resources.insert(*resource);
                 });
             }
         }
         for resource in resources {
-            let changed = KeyedFrameKind::ALL.into_iter().any(|kind| {
+            let changed = kinds.iter().any(|&kind| {
                 !self
                     .keyed_frames
                     .shares_prefix(&before.keyed_frames, &kind.prefix(&resource))
@@ -624,6 +647,15 @@ impl PileFileSnapshot {
         Ok((claims, proofs, attaches, merges))
     }
 
+    pub(super) fn keyed_seed_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedSeedEvidence, ReadError> {
+        let claims = crate::repo::KeyedCommitRead::keyed_foundations(self, collection)?;
+        let proofs = self.keyed_proofs(collection.into())?;
+        Ok((claims, proofs))
+    }
+
     pub(super) fn keyed_replay_delta(
         &self,
         before: &Self,
@@ -668,6 +700,41 @@ impl PileFileSnapshot {
                 KeyedMerge::from_bytes_trusted,
             )?;
             Ok((claims, proofs, attaches, merges))
+        })())
+    }
+
+    pub(super) fn keyed_seed_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<crate::collection::covered::KeyedSeedEvidence, ReadError>> {
+        if !Arc::ptr_eq(&self.record_origin, &before.record_origin) {
+            return None;
+        }
+        if self.keyed_frames.shares_root(&before.keyed_frames) {
+            return Some(Ok(Default::default()));
+        }
+        let diff = self.keyed_frames.difference(&before.keyed_frames);
+        Some((|| {
+            let mut claims = Vec::new();
+            for commit in self.read_keyed_records_in(
+                &diff,
+                KeyedFrameKind::Commit,
+                collection,
+                KeyedCommit::from_bytes_trusted,
+            )? {
+                claims.push(KeyedFoundation::Commit(commit));
+            }
+            for derive in self.read_keyed_records_in(
+                &diff,
+                KeyedFrameKind::Derive,
+                collection,
+                KeyedDerive::from_bytes_trusted,
+            )? {
+                claims.push(KeyedFoundation::Derive(derive));
+            }
+            let proofs = self.keyed_proofs_in(&diff, collection.into())?;
+            Ok((claims, proofs))
         })())
     }
 

@@ -64,6 +64,10 @@ pub type KeyedReplayEvidence = (
     Vec<KeyedMerge>,
 );
 
+/// Keyed claims and proof candidates for held-set seeding (omitting host-local
+/// keyed ATTACH and MERGE records, which seed nothing).
+pub type KeyedSeedEvidence = (Vec<KeyedFoundation>, Vec<KeyedCapabilityProof>);
+
 /// What a snapshot exposes so the index can be fed by difference.
 pub trait RecordDelta: CollectionRead {
     /// Offer every collection record `self` holds that `since` did not -- all
@@ -99,6 +103,14 @@ pub trait RecordDelta: CollectionRead {
         None
     }
 
+    /// Keyed resources whose seed-bearing records -- COMMIT, DERIVE or proof
+    /// frames, excluding host-local ATTACH and MERGE frames -- differ from
+    /// `before`'s, ignoring blob residency. Defaults to
+    /// [`Self::keyed_record_collections`].
+    fn keyed_seed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+        self.keyed_record_collections(before)
+    }
+
     /// Scoped claims and proofs for successor WRITE decisions and held
     /// inventory. Proofs can precede every claim. Backends without keyed
     /// evidence have nothing to offer.
@@ -107,6 +119,16 @@ pub trait RecordDelta: CollectionRead {
         _collection: CollectionHandle,
     ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
         Ok(Default::default())
+    }
+
+    /// Keyed foundation claims and capability proofs for `collection`, omitting
+    /// local ATTACH and MERGE records. Defaults to [`Self::keyed_replay_evidence`].
+    fn keyed_seed_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<KeyedSeedEvidence, Self::RecordsError> {
+        let (claims, proofs, _, _) = self.keyed_replay_evidence(collection)?;
+        Ok((claims, proofs))
     }
 
     /// Keyed records appended to `collection` since `before` when `self` is an
@@ -118,6 +140,18 @@ pub trait RecordDelta: CollectionRead {
         _collection: CollectionHandle,
     ) -> Option<Result<KeyedReplayEvidence, Self::RecordsError>> {
         None
+    }
+
+    /// Keyed foundation claims and capability proofs appended to `collection`
+    /// since `before`, omitting local ATTACH and MERGE records. Defaults to
+    /// [`Self::keyed_replay_delta`].
+    fn keyed_seed_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<KeyedSeedEvidence, Self::RecordsError>> {
+        self.keyed_replay_delta(before, collection)
+            .map(|res| res.map(|(claims, proofs, _, _)| (claims, proofs)))
     }
 
     /// Resident keyed capability proofs for `collection` alone, when the store
@@ -135,6 +169,14 @@ pub trait RecordDelta: CollectionRead {
     /// the store tracks append-only blob deltas. `None` falls back to checking
     /// each awaited blob through [`StoreSnapshot::changes_for`].
     fn changed_blob_handles(&self, _before: &Self) -> Option<Vec<[u8; 32]>> {
+        None
+    }
+
+    /// Whether legacy (Ed25519) capability proofs changed since `before`,
+    /// separate from keyed ML-DSA-44 proofs reported per collection by
+    /// [`Self::keyed_seed_record_collections`]. `None` falls back to
+    /// [`StoreChanges::CAPABILITY_PROOFS`].
+    fn legacy_proofs_changed(&self, _before: &Self) -> Option<bool> {
         None
     }
 }
@@ -1471,11 +1513,22 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
         self.inner.keyed_record_collections(&before.inner)
     }
 
+    fn keyed_seed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+        self.inner.keyed_seed_record_collections(&before.inner)
+    }
+
     fn keyed_replay_evidence(
         &self,
         collection: CollectionHandle,
     ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
         self.inner.keyed_replay_evidence(collection)
+    }
+
+    fn keyed_seed_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<KeyedSeedEvidence, Self::RecordsError> {
+        self.inner.keyed_seed_evidence(collection)
     }
 
     fn keyed_replay_delta(
@@ -1484,6 +1537,14 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
         collection: CollectionHandle,
     ) -> Option<Result<KeyedReplayEvidence, Self::RecordsError>> {
         self.inner.keyed_replay_delta(&before.inner, collection)
+    }
+
+    fn keyed_seed_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<KeyedSeedEvidence, Self::RecordsError>> {
+        self.inner.keyed_seed_delta(&before.inner, collection)
     }
 
     fn keyed_proofs_for(
@@ -1495,6 +1556,10 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
 
     fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
         self.inner.changed_blob_handles(&before.inner)
+    }
+
+    fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
+        self.inner.legacy_proofs_changed(&before.inner)
     }
 }
 
