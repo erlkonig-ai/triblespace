@@ -28,6 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 crate::key_segmentation!(Segments, 65, [1, 32, 32]);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static KEYED_BODY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 crate::key_schema!(FrameSchema, Segments, 65, [0, 1, 2]);
 
 /// Exact frame identity below the kind and resource. Values locate immutable
@@ -469,6 +474,8 @@ impl PileFileSnapshot {
         let mut result = Ok(());
         frames.infixes(&prefix, |digest: &[u8; 32]| {
             if result.is_ok() {
+                #[cfg(test)]
+                KEYED_BODY_VISITS.with(|count| count.set(count.get() + 1));
                 let &(offset, len) = frames
                     .get(&kind.key(resource, digest))
                     .expect("the index located this exact frame");
@@ -842,6 +849,45 @@ impl crate::repo::KeyedCommitRead for PileFileSnapshot {
             .collect();
         claims.sort_unstable_by_key(KeyedFoundation::fingerprint);
         Ok(claims)
+    }
+
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: CollectionHandle,
+    ) -> Result<crate::repo::KeyedFoundationChanges, ReadError> {
+        use crate::repo::KeyedFoundationChanges;
+        if !Arc::ptr_eq(&self.record_origin, &previous.record_origin)
+            || self.covered_len < previous.covered_len
+        {
+            return Ok(KeyedFoundationChanges::Rebuild);
+        }
+        if !self.keyed_foundations_changed(previous, collection) {
+            return Ok(KeyedFoundationChanges::Append(Vec::new()));
+        }
+        let diff = self.keyed_frames.difference(&previous.keyed_frames);
+        let mut claims: Vec<_> = self
+            .read_keyed_records_in(
+                &diff,
+                KeyedFrameKind::Commit,
+                collection,
+                KeyedCommit::from_bytes_trusted,
+            )?
+            .into_iter()
+            .map(KeyedFoundation::Commit)
+            .chain(
+                self.read_keyed_records_in(
+                    &diff,
+                    KeyedFrameKind::Derive,
+                    collection,
+                    KeyedDerive::from_bytes_trusted,
+                )?
+                .into_iter()
+                .map(KeyedFoundation::Derive),
+            )
+            .collect();
+        claims.sort_unstable_by_key(KeyedFoundation::fingerprint);
+        Ok(KeyedFoundationChanges::Append(claims))
     }
 
     fn keyed_foundation_collections(&self) -> Result<Vec<CollectionHandle>, ReadError> {

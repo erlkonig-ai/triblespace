@@ -371,6 +371,14 @@ impl<R: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCo
         self.inner.keyed_foundations(collection)
     }
 
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<triblespace_core::repo::KeyedFoundationChanges, Self::KeyedCommitsError> {
+        self.inner.keyed_foundation_changes(&previous.inner, collection)
+    }
+
     fn keyed_foundation_collections(
         &self,
     ) -> Result<Vec<triblespace_core::collection::CollectionHandle>, Self::KeyedCommitsError> {

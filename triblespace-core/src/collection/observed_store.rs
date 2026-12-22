@@ -514,6 +514,20 @@ impl<R: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for ObservedS
         self.inner.keyed_foundations(collection)
     }
 
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: super::CollectionHandle,
+    ) -> Result<crate::repo::KeyedFoundationChanges, Self::KeyedCommitsError> {
+        self.tracker
+            .lock()
+            .expect("store dependency tracker is not poisoned")
+            .records
+            .insert(super::CollectionRecordSelector::Foundations(collection));
+        self.inner
+            .keyed_foundation_changes(&previous.inner, collection)
+    }
+
     fn keyed_foundation_collections(
         &self,
     ) -> Result<Vec<super::CollectionHandle>, Self::KeyedCommitsError> {

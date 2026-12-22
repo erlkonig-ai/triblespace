@@ -332,6 +332,39 @@ impl crate::repo::KeyedCommitRead for MemoryStoreSnapshot {
             .collect())
     }
 
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<crate::repo::KeyedFoundationChanges, Self::KeyedCommitsError> {
+        use crate::repo::KeyedFoundationChanges;
+        if self
+            .keyed_foundations
+            .shares_prefix(&previous.keyed_foundations, &collection.raw)
+        {
+            return Ok(KeyedFoundationChanges::Append(Vec::new()));
+        }
+        let added: Vec<_> = self
+            .keyed_foundations
+            .difference(&previous.keyed_foundations)
+            .iter_entries_ordered()
+            .filter(|(key, _)| key[..INLINE_LEN] == collection.raw)
+            .map(|(_, claim)| *claim)
+            .collect();
+        let removed: Vec<_> = previous
+            .keyed_foundations
+            .difference(&self.keyed_foundations)
+            .iter_entries_ordered()
+            .filter(|(key, _)| key[..INLINE_LEN] == collection.raw)
+            .map(|(_, claim)| *claim)
+            .collect();
+        if removed.is_empty() {
+            Ok(KeyedFoundationChanges::Append(added))
+        } else {
+            Ok(KeyedFoundationChanges::Delta { added, removed })
+        }
+    }
+
     fn keyed_foundation_collections(
         &self,
     ) -> Result<Vec<crate::collection::CollectionHandle>, Self::KeyedCommitsError> {

@@ -517,13 +517,18 @@ impl<R> StoreSnapshot<R> {
                 (Some(before), Some(prior))
                     if relevant.contains(StoreChanges::COLLECTION_RECORDS) =>
                 {
+                    let before_observed = ObservedStore::new(before.clone());
                     Some(
                         update_collection_record_patch(
                             &observed,
-                            &ObservedStore::new(before.clone()),
+                            &before_observed,
                             prior.repair.records(),
                         )?
-                        .with_keyed_foundations(&observed)?,
+                        .update_keyed_foundations(
+                            &observed,
+                            &before_observed,
+                            prior.repair.records(),
+                        )?,
                     )
                 }
                 _ => None,

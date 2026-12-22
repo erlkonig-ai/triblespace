@@ -21,7 +21,7 @@ use triblespace_core::collection::{
     CollectionRecordSelector, RecordDecodeError, RecordViewChanges, EncodedCommit, EncodedDerive,
 };
 use triblespace_core::patch::{Blake3Merkle, Entry as PatchEntry, IdentitySchema, PATCH};
-use triblespace_core::repo::KeyedCommitRead;
+use triblespace_core::repo::{KeyedCommitRead, KeyedFoundationChanges};
 
 use crate::patch_repair::PatchSummary;
 
@@ -102,6 +102,91 @@ impl CollectionRecordPatch {
                 None => self.keyed.insert(&PatchEntry::with_value(&key, claim)),
             }
         }
+        Ok(self)
+    }
+
+    /// Advance the keyed foundations of this PATCH from `prior` using
+    /// `current.keyed_foundation_changes(previous, ...)`, falling back to
+    /// [`Self::with_keyed_foundations`] when origins are incomparable or the
+    /// store reports [`KeyedFoundationChanges::Rebuild`].
+    ///
+    /// Takes `prior` explicitly so that even when legacy
+    /// [`update_collection_record_patch`] rebuilt an empty `keyed` tree on
+    /// `RecordViewChanges::Rebuild`, unchanged keyed claims from `prior` are
+    /// preserved across an incremental keyed delta.
+    pub fn update_keyed_foundations<R: KeyedCommitRead>(
+        mut self,
+        current: &R,
+        previous: &R,
+        prior: &Self,
+    ) -> Result<Self, CollectionRecordPatchError<R::KeyedCommitsError>> {
+        if prior.collection != self.collection {
+            return Err(CollectionRecordPatchError::Evidence(
+                CollectionDeltaError::WrongCollection,
+            ));
+        }
+        let changes = current
+            .keyed_foundation_changes(previous, self.collection)
+            .map_err(CollectionRecordPatchError::Store)?;
+        let (added, removed) = match changes {
+            KeyedFoundationChanges::Append(added) => (added, Vec::new()),
+            KeyedFoundationChanges::Delta { added, removed } => (added, removed),
+            KeyedFoundationChanges::Rebuild => {
+                self.keyed = prior.keyed.clone();
+                return self.with_keyed_foundations(current);
+            }
+        };
+        let mut next = prior.keyed.clone();
+        if !removed.is_empty() {
+            let mut removals = PATCH::<32, IdentitySchema, KeyedFoundation, Blake3Merkle>::new();
+            for claim in removed {
+                if claim.collection() != self.collection {
+                    return Err(CollectionRecordPatchError::Evidence(
+                        CollectionDeltaError::WrongCollection,
+                    ));
+                }
+                let key = claim.fingerprint().raw();
+                if let Some(existing) = next.get(&key) {
+                    if *existing != claim {
+                        return Err(CollectionRecordPatchError::Evidence(
+                            CollectionDeltaError::FingerprintCollision(claim.fingerprint()),
+                        ));
+                    }
+                    removals.insert(&PatchEntry::with_value(&key, claim));
+                }
+            }
+            next = next.difference(&removals);
+        }
+        if !added.is_empty() {
+            let mut additions = PATCH::<32, IdentitySchema, KeyedFoundation, Blake3Merkle>::new();
+            for claim in added {
+                if claim.collection() != self.collection {
+                    return Err(CollectionRecordPatchError::Evidence(
+                        CollectionDeltaError::WrongCollection,
+                    ));
+                }
+                let key = claim.fingerprint().raw();
+                if let Some(existing) = next.get(&key) {
+                    if *existing != claim {
+                        return Err(CollectionRecordPatchError::Evidence(
+                            CollectionDeltaError::FingerprintCollision(claim.fingerprint()),
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(existing) = additions.get(&key) {
+                    if *existing != claim {
+                        return Err(CollectionRecordPatchError::Evidence(
+                            CollectionDeltaError::FingerprintCollision(claim.fingerprint()),
+                        ));
+                    }
+                    continue;
+                }
+                additions.insert(&PatchEntry::with_value(&key, claim));
+            }
+            next.union(additions);
+        }
+        self.keyed = next;
         Ok(self)
     }
 
@@ -701,5 +786,200 @@ mod tests {
         );
         assert_eq!(store.selections.get(), 1);
         assert_eq!(store.global_enumerations.get(), 0);
+    }
+
+    #[test]
+    fn update_keyed_foundations_is_incremental_and_preserves_prior_on_legacy_rebuild() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use triblespace_core::collection::{KeyedCommit, KeyedFoundation, RecordViewChanges};
+        use triblespace_core::repo::{KeyedFoundationChanges, ObservedStore};
+        use triblespace_core::signing::Signer;
+
+        #[derive(Clone)]
+        struct MockKeyedStore {
+            expected: CollectionHandle,
+            claims: Vec<KeyedFoundation>,
+            legacy_rebuild: bool,
+            next_changes: KeyedFoundationChanges,
+            full_reads: Arc<AtomicUsize>,
+            delta_reads: Arc<AtomicUsize>,
+        }
+
+        impl CollectionRead for MockKeyedStore {
+            type RecordsError = Infallible;
+            type RecordIter<'a> = std::vec::IntoIter<Result<CollectionRecord, Infallible>>;
+
+            fn records<'a>(&'a self) -> Result<Self::RecordIter<'a>, Self::RecordsError> {
+                Ok(Vec::new().into_iter())
+            }
+
+            fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
+                Ok(vec![self.expected])
+            }
+
+            fn select_records(
+                &self,
+                _selectors: &BTreeSet<CollectionRecordSelector>,
+            ) -> Result<Vec<CollectionRecord>, Self::RecordsError> {
+                Ok(Vec::new())
+            }
+
+            fn select_record_view_changes(
+                &self,
+                _previous: &Self,
+                _selectors: &BTreeSet<CollectionRecordSelector>,
+            ) -> Result<RecordViewChanges, Self::RecordsError> {
+                if self.legacy_rebuild {
+                    Ok(RecordViewChanges::Rebuild)
+                } else {
+                    Ok(RecordViewChanges::Append(Vec::new()))
+                }
+            }
+        }
+
+        impl KeyedCommitRead for MockKeyedStore {
+            type KeyedCommitsError = Infallible;
+
+            fn keyed_foundations(
+                &self,
+                _collection: CollectionHandle,
+            ) -> Result<Vec<KeyedFoundation>, Self::KeyedCommitsError> {
+                self.full_reads.fetch_add(1, Ordering::Relaxed);
+                Ok(self.claims.clone())
+            }
+
+            fn keyed_foundation_changes(
+                &self,
+                _previous: &Self,
+                _collection: CollectionHandle,
+            ) -> Result<KeyedFoundationChanges, Self::KeyedCommitsError> {
+                self.delta_reads.fetch_add(1, Ordering::Relaxed);
+                Ok(self.next_changes.clone())
+            }
+
+            fn keyed_foundation_collections(
+                &self,
+            ) -> Result<Vec<CollectionHandle>, Self::KeyedCommitsError> {
+                Ok(vec![self.expected])
+            }
+        }
+
+        let expected = collection(7);
+        let wrong = collection(8);
+        let signer = Signer::ml_dsa_44_from_seed(&[211; 32]).unwrap();
+        let make = |c: CollectionHandle, b: u8| {
+            let (commit, _, _) = KeyedCommit::sign(
+                &signer,
+                c,
+                Inline::new([b; 32]),
+                Inline::new([b.wrapping_add(1); 32]),
+            )
+            .unwrap();
+            KeyedFoundation::Commit(commit)
+        };
+        let k1 = make(expected, 1);
+        let k2 = make(expected, 2);
+        let k3 = make(expected, 3);
+        let k4 = make(expected, 4);
+        let k5 = make(expected, 5);
+        let k_wrong = make(wrong, 9);
+
+        let full_reads = Arc::new(AtomicUsize::new(0));
+        let delta_reads = Arc::new(AtomicUsize::new(0));
+        let before = MockKeyedStore {
+            expected,
+            claims: vec![k1, k2],
+            legacy_rebuild: false,
+            next_changes: KeyedFoundationChanges::Append(Vec::new()),
+            full_reads: full_reads.clone(),
+            delta_reads: delta_reads.clone(),
+        };
+        let prior = collection_record_patch(&before, expected)
+            .unwrap()
+            .with_keyed_foundations(&before)
+            .unwrap();
+        assert_eq!(full_reads.swap(0, Ordering::Relaxed), 1);
+
+        // 1. Legacy Rebuild returns an empty keyed tree, yet incremental keyed
+        // Append([k3]) preserves prior {k1, k2} and adds k3 without calling
+        // full keyed_foundations().
+        let after_rebuild_legacy = MockKeyedStore {
+            claims: vec![k1, k2, k3],
+            legacy_rebuild: true,
+            next_changes: KeyedFoundationChanges::Append(vec![k3]),
+            ..before.clone()
+        };
+        let obs_after = ObservedStore::new(after_rebuild_legacy.clone());
+        let obs_before = ObservedStore::new(before.clone());
+        let step1 = update_collection_record_patch(&obs_after, &obs_before, &prior)
+            .unwrap()
+            .update_keyed_foundations(&obs_after, &obs_before, &prior)
+            .unwrap();
+        assert_eq!(full_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(delta_reads.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(step1.keyed().len(), 3);
+        for k in [k1, k2, k3] {
+            assert_eq!(step1.keyed().get(&k.fingerprint().raw()), Some(&k));
+        }
+        assert!(
+            obs_after
+                .dependencies()
+                .records
+                .contains(&CollectionRecordSelector::Foundations(expected))
+        );
+
+        // 2. Delta { added: [k4], removed: [k1] } removes k1 and adds k4 with 0 full reads.
+        let after_delta = MockKeyedStore {
+            claims: vec![k2, k3, k4],
+            legacy_rebuild: false,
+            next_changes: KeyedFoundationChanges::Delta {
+                added: vec![k4],
+                removed: vec![k1],
+            },
+            ..before.clone()
+        };
+        let step2 = update_collection_record_patch(&after_delta, &after_rebuild_legacy, &step1)
+            .unwrap()
+            .update_keyed_foundations(&after_delta, &after_rebuild_legacy, &step1)
+            .unwrap();
+        assert_eq!(full_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(delta_reads.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(step2.keyed().len(), 3);
+        assert!(step2.keyed().get(&k1.fingerprint().raw()).is_none());
+        for k in [k2, k3, k4] {
+            assert_eq!(step2.keyed().get(&k.fingerprint().raw()), Some(&k));
+        }
+
+        // 3. KeyedFoundationChanges::Rebuild falls back to keyed_foundations()
+        // and drops removed claims cleanly.
+        let after_fallback = MockKeyedStore {
+            claims: vec![k2, k5],
+            legacy_rebuild: true,
+            next_changes: KeyedFoundationChanges::Rebuild,
+            ..before.clone()
+        };
+        let step3 = update_collection_record_patch(&after_fallback, &after_delta, &step2)
+            .unwrap()
+            .update_keyed_foundations(&after_fallback, &after_delta, &step2)
+            .unwrap();
+        assert_eq!(full_reads.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(delta_reads.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(step3.keyed().len(), 2);
+        for k in [k2, k5] {
+            assert_eq!(step3.keyed().get(&k.fingerprint().raw()), Some(&k));
+        }
+
+        // 4. WrongCollection in added is rejected.
+        let bad = MockKeyedStore {
+            next_changes: KeyedFoundationChanges::Append(vec![k_wrong]),
+            ..before.clone()
+        };
+        assert!(matches!(
+            step3.clone().update_keyed_foundations(&bad, &after_fallback, &step3),
+            Err(CollectionRecordPatchError::Evidence(
+                CollectionDeltaError::WrongCollection
+            ))
+        ));
     }
 }

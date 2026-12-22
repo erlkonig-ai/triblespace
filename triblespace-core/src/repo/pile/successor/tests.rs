@@ -2881,6 +2881,14 @@ fn covered_changes_for_is_o1_on_settled_keyed_collection_across_many_unrelated_b
         ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError> {
             self.inner.keyed_foundations(collection)
         }
+        fn keyed_foundation_changes(
+            &self,
+            previous: &Self,
+            collection: CollectionHandle,
+        ) -> Result<crate::repo::KeyedFoundationChanges, Self::KeyedCommitsError> {
+            self.inner
+                .keyed_foundation_changes(&previous.inner, collection)
+        }
         fn keyed_foundation_collections(
             &self,
         ) -> Result<Vec<CollectionHandle>, Self::KeyedCommitsError> {
@@ -3118,4 +3126,116 @@ fn covered_changes_for_is_o1_on_settled_keyed_collection_across_many_unrelated_b
 
     drop((settled_snap, later_snap, after_commit, awaiting_snap, repaired_snap));
     covered.into_inner().pile.close().unwrap();
+}
+
+#[test]
+fn keyed_foundation_changes_decodes_only_new_frames_and_rebuilds_across_origins() {
+    use crate::collection::{
+        CollectionRecordSelector, KeyedCommit, KeyedDerive, KeyedFoundation, SourceLocator,
+    };
+    use crate::repo::{KeyedCommitRead, KeyedFoundationChanges, ObservedStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-delta.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = Signer::ml_dsa_44_from_seed(&[171; 32]).unwrap();
+    let col = CollectionHandle::new([0xA1; 32]);
+    let other = CollectionHandle::new([0xB2; 32]);
+
+    let mut pile = PileFile::open(&path).unwrap();
+    for i in 0..10u8 {
+        let (commit, _, _) = KeyedCommit::sign(
+            &signer,
+            col,
+            Inline::new([i.wrapping_add(1); 32]),
+            Inline::new([i.wrapping_add(20); 32]),
+        )
+        .unwrap();
+        pile.append_successor_body(&commit.to_bytes()).unwrap();
+    }
+    for i in 0..2u8 {
+        let (derive, _, _) = KeyedDerive::sign(
+            &signer,
+            col,
+            SourceLocator::from_raw([i.wrapping_add(40); 32]),
+            Inline::new([i.wrapping_add(50); 32]),
+        )
+        .unwrap();
+        pile.append_successor_body(&derive.to_bytes()).unwrap();
+    }
+    let before = pile.snapshot().unwrap();
+
+    // Unrelated collection commit: zero body visits for `col`, and ObservedStore
+    // still records Foundations(col) on an empty delta.
+    let (other_commit, _, _) = KeyedCommit::sign(
+        &signer,
+        other,
+        Inline::new([0x90; 32]),
+        Inline::new([0x91; 32]),
+    )
+    .unwrap();
+    pile.append_successor_body(&other_commit.to_bytes())
+        .unwrap();
+    let after_other = pile.snapshot().unwrap();
+
+    super::KEYED_BODY_VISITS.with(|c| c.set(0));
+    let observed_now = ObservedStore::new(after_other.clone());
+    let observed_before = ObservedStore::new(before.clone());
+    let unchanged = observed_now
+        .keyed_foundation_changes(&observed_before, col)
+        .unwrap();
+    assert_eq!(unchanged, KeyedFoundationChanges::Append(Vec::new()));
+    assert_eq!(
+        super::KEYED_BODY_VISITS.with(|c| c.get()),
+        0,
+        "unrelated collection commit must decode zero keyed frames"
+    );
+    assert!(
+        observed_now
+            .dependencies()
+            .records
+            .contains(&CollectionRecordSelector::Foundations(col)),
+        "ObservedStore must record Foundations(col) even on an empty delta"
+    );
+
+    // Appending one new keyed commit on `col` decodes ONLY that 1 frame,
+    // never any of the 12 earlier frames.
+    let (new_commit, _, _) = KeyedCommit::sign(
+        &signer,
+        col,
+        Inline::new([0xF1; 32]),
+        Inline::new([0xF2; 32]),
+    )
+    .unwrap();
+    pile.append_successor_body(&new_commit.to_bytes()).unwrap();
+    let after_col = pile.snapshot().unwrap();
+
+    super::KEYED_BODY_VISITS.with(|c| c.set(0));
+    let appended = after_col
+        .keyed_foundation_changes(&after_other, col)
+        .unwrap();
+    assert_eq!(
+        appended,
+        KeyedFoundationChanges::Append(vec![KeyedFoundation::Commit(new_commit)])
+    );
+    assert_eq!(
+        super::KEYED_BODY_VISITS.with(|c| c.get()),
+        1,
+        "single keyed commit append must decode only the 1 new frame, not all 13"
+    );
+
+    // Reopened pile has a distinct record_origin and must request Rebuild
+    // without touching frame bodies.
+    let mut reopened = PileFile::open(&path).unwrap();
+    let reopened_snap = reopened.snapshot().unwrap();
+    super::KEYED_BODY_VISITS.with(|c| c.set(0));
+    let rebuilt = reopened_snap
+        .keyed_foundation_changes(&after_col, col)
+        .unwrap();
+    assert_eq!(rebuilt, KeyedFoundationChanges::Rebuild);
+    assert_eq!(super::KEYED_BODY_VISITS.with(|c| c.get()), 0);
+
+    drop((before, after_other, after_col, reopened_snap));
+    reopened.close().unwrap();
+    pile.close().unwrap();
 }

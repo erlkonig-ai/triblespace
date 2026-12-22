@@ -1880,6 +1880,15 @@ impl<T: crate::repo::KeyedCommitRead> crate::repo::KeyedCommitRead for CoveredSn
         self.inner.keyed_foundations(collection)
     }
 
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: CollectionHandle,
+    ) -> Result<crate::repo::KeyedFoundationChanges, Self::KeyedCommitsError> {
+        self.inner
+            .keyed_foundation_changes(&previous.inner, collection)
+    }
+
     fn keyed_foundation_collections(&self) -> Result<Vec<CollectionHandle>, Self::KeyedCommitsError> {
         self.inner.keyed_foundation_collections()
     }

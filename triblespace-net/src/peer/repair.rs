@@ -604,6 +604,14 @@ impl<T: triblespace_core::repo::KeyedCommitRead> triblespace_core::repo::KeyedCo
         self.0.keyed_foundations(collection)
     }
 
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<triblespace_core::repo::KeyedFoundationChanges, Self::KeyedCommitsError> {
+        self.0.keyed_foundation_changes(&previous.0, collection)
+    }
+
     fn keyed_foundation_collections(
         &self,
     ) -> Result<Vec<triblespace_core::collection::CollectionHandle>, Self::KeyedCommitsError> {

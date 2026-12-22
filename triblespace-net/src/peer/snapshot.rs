@@ -559,6 +559,15 @@ where
         self.frozen.keyed_foundations(collection)
     }
 
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Result<triblespace_core::repo::KeyedFoundationChanges, Self::KeyedCommitsError> {
+        self.frozen
+            .keyed_foundation_changes(&previous.frozen, collection)
+    }
+
     fn keyed_foundation_collections(
         &self,
     ) -> Result<Vec<triblespace_core::collection::CollectionHandle>, Self::KeyedCommitsError> {

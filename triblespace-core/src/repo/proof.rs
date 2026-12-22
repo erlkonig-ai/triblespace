@@ -141,6 +141,22 @@ impl<S: KeyedProofStore + ?Sized> KeyedProofStore for &mut S {
     }
 }
 
+/// Change in one collection's stored keyed foundations between two snapshots.
+///
+/// Mirrors [`crate::collection::RecordViewChanges`]: an append-only store on
+/// the same physical origin reports only newly appended claims; a store that
+/// can lose claims reports an exact two-sided delta; incomparable origins or
+/// unspecialized stores ask the caller to rebuild from [`KeyedCommitRead::keyed_foundations`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeyedFoundationChanges {
+    Append(Vec<crate::collection::KeyedFoundation>),
+    Delta {
+        added: Vec<crate::collection::KeyedFoundation>,
+        removed: Vec<crate::collection::KeyedFoundation>,
+    },
+    Rebuild,
+}
+
 /// Read the keyed foundation claims an immutable observation holds for one exact
 /// collection. Holding a claim is not admitting it: admission verifies the
 /// signature and the WRITE quorum against resident evidence.
@@ -153,6 +169,18 @@ pub trait KeyedCommitRead {
         &self,
         collection: crate::collection::CollectionHandle,
     ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError>;
+
+    /// Keyed foundation claims added or removed for `collection` since
+    /// `previous`. Backends that cannot cheaply prove a delta return
+    /// [`KeyedFoundationChanges::Rebuild`], so callers fall back to a full read.
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<KeyedFoundationChanges, Self::KeyedCommitsError> {
+        let _ = (previous, collection);
+        Ok(KeyedFoundationChanges::Rebuild)
+    }
 
     /// Every collection at least one stored keyed foundation (COMMIT or DERIVE)
     /// names, each once, in ascending handle order. Naming is not trust;
@@ -185,6 +213,14 @@ impl<R: KeyedCommitRead + ?Sized> KeyedCommitRead for &R {
         collection: crate::collection::CollectionHandle,
     ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError> {
         (**self).keyed_foundations(collection)
+    }
+
+    fn keyed_foundation_changes(
+        &self,
+        previous: &Self,
+        collection: crate::collection::CollectionHandle,
+    ) -> Result<KeyedFoundationChanges, Self::KeyedCommitsError> {
+        (**self).keyed_foundation_changes(*previous, collection)
     }
 
     fn keyed_foundation_collections(
