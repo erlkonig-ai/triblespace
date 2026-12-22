@@ -903,14 +903,39 @@ pub fn run_adopted_exact(
         );
         return Ok(());
     }
-    let missing = report_adopted(&snapshot, &sources, target, list)?;
-    if missing > 0 {
-        bail!(
-            "{missing} content pair(s) are held by a source and absent from the target. The \
-             carry is incomplete; `trible pile collection adopt --into {} --siblings` carries \
-             them forward",
-            handle_hex(target)
-        );
+    let outcome = report_adopted(&snapshot, &sources, target, list)?;
+    if !outcome.is_complete() {
+        let unresolved = outcome.unresolved_source();
+        if outcome.missing > 0 && unresolved > 0 {
+            bail!(
+                "{} content pair(s) are held by a source and absent from the target, and \
+                 {unresolved} keyed source claim(s) could not be resolved ({} awaiting detached \
+                 key/signature blobs, {} undecided writer admission). Carry the missing pair(s) \
+                 forward with `trible pile collection adopt --into {} --siblings` and wait for \
+                 missing source blobs/proofs to finish syncing before concluding completeness",
+                outcome.missing,
+                outcome.source_unavailable,
+                outcome.source_undecided,
+                handle_hex(target)
+            );
+        } else if outcome.missing > 0 {
+            bail!(
+                "{} content pair(s) are held by a source and absent from the target. The \
+                 carry is incomplete; `trible pile collection adopt --into {} --siblings` carries \
+                 them forward",
+                outcome.missing,
+                handle_hex(target)
+            );
+        } else {
+            bail!(
+                "0 admitted content pair(s) are known missing from the target, but {unresolved} \
+                 keyed source claim(s) could not be resolved ({} awaiting detached key/signature \
+                 blobs, {} undecided writer admission). Completeness cannot be proved until \
+                 source evidence finishes syncing",
+                outcome.source_unavailable,
+                outcome.source_undecided
+            );
+        }
     }
     Ok(())
 }
@@ -928,15 +953,17 @@ pub fn run_adopted_plan(pile: &mut Pile, plan: &Path, list: bool) -> Result<()> 
     let groups = groups_of_plan(&snapshot, &rows, plan)?;
     let mut incomplete = 0usize;
     let mut total_missing = 0usize;
+    let mut total_unresolved = 0usize;
     let mut unreadable = 0usize;
     for (index, group) in groups.iter().enumerate() {
         if index > 0 {
             println!();
         }
         println!("target: {}", label(&snapshot, group.target));
-        let missing = report_adopted(&snapshot, &group.sources, group.target, list)?;
-        incomplete += usize::from(missing > 0);
-        total_missing += missing;
+        let outcome = report_adopted(&snapshot, &group.sources, group.target, list)?;
+        incomplete += usize::from(!outcome.is_complete());
+        total_missing += outcome.missing;
+        total_unresolved += outcome.unresolved_source();
         unreadable += group
             .sources
             .iter()
@@ -946,7 +973,8 @@ pub fn run_adopted_plan(pile: &mut Pile, plan: &Path, list: bool) -> Result<()> 
     println!();
     println!(
         "plan total: {} target(s), {incomplete} incomplete, {total_missing} content pair(s) \
-         missing, {unreadable} source(s) with an unreadable policy",
+         missing, {total_unresolved} unresolved keyed source claim(s), {unreadable} source(s) \
+         with an unreadable policy",
         groups.len()
     );
     if incomplete > 0 || unreadable > 0 {
@@ -955,14 +983,31 @@ pub fn run_adopted_plan(pile: &mut Pile, plan: &Path, list: bool) -> Result<()> 
     Ok(())
 }
 
-/// Report one target against its sources, and return how many admitted content
-/// pairs it does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdoptedOutcome {
+    missing: usize,
+    source_unavailable: usize,
+    source_undecided: usize,
+}
+
+impl AdoptedOutcome {
+    fn unresolved_source(&self) -> usize {
+        self.source_unavailable + self.source_undecided
+    }
+
+    fn is_complete(&self) -> bool {
+        self.missing == 0 && self.unresolved_source() == 0
+    }
+}
+
+/// Report one target against its sources, returning missing admitted pairs
+/// separately from unresolved keyed source evidence.
 fn report_adopted(
     snapshot: &PileSnapshot,
     sources: &[CollectionHandle],
     target: CollectionHandle,
     list: bool,
-) -> Result<usize> {
+) -> Result<AdoptedOutcome> {
     // Keyed claims are held content too: a keyed successor holds nothing else.
     let survey = migration::survey_keyed(snapshot, sources, target, None)
         .map_err(|error| anyhow!("survey collection records: {error}"))?;
@@ -1077,15 +1122,19 @@ fn report_adopted(
             source_undecided.len()
         );
     }
-    let unresolved = missing_admitted.len() + source_unavailable + source_undecided.len();
-    if unresolved == 0 {
+    let outcome = AdoptedOutcome {
+        missing: missing_admitted.len(),
+        source_unavailable,
+        source_undecided: source_undecided.len(),
+    };
+    if outcome.is_complete() {
         println!(
             "complete: all {} content pair(s) these {} source(s) admit are committed to the target",
             survey.carried(Scope::Admitted).len(),
             survey.sources().len()
         );
     }
-    Ok(unresolved)
+    Ok(outcome)
 }
 
 /// How many collections hold commits under a name this build cannot read.
@@ -1128,5 +1177,111 @@ mod tests {
     #[test]
     fn an_empty_plan_is_refused_rather_than_silently_doing_nothing() {
         assert!(parse_plan("# nothing here\n").is_err());
+    }
+
+    #[test]
+    fn adopted_exact_distinguishes_unresolved_keyed_signature_from_missing_pair() {
+        use triblespace_core::capability::{capability_action, policy};
+        use triblespace_core::collection::records::{self, KeyedCommit};
+        use triblespace_core::collection::successor::quorum_binding;
+        use triblespace_core::collection::{
+            ACTION_READ, ACTION_WRITE, CollectionStoreExt, KeyedCommitStoreExt,
+        };
+        use triblespace_core::id::genid;
+        use triblespace_core::inline::encodings::hash::Handle;
+        use triblespace_core::metadata::{self, MetaDescribe};
+        use triblespace_core::prelude::entity;
+        use triblespace_core::repo::{BlobStorePut, KeyedCommitStore, StorageFlush};
+        use triblespace_core::trible::TribleSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adopt-diagnostic.pile");
+        std::fs::File::create(&path).unwrap();
+        let mut pile = Pile::open(&path).unwrap();
+        let signer = Signer::ml_dsa_44_from_seed(&[0x5A; 32]).unwrap();
+        let bindings = quorum_binding(
+            entity! { capability_action: ACTION_READ },
+            [signer.public_key()],
+            1,
+        )
+        .unwrap()
+            + quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [signer.public_key()],
+                1,
+            )
+            .unwrap();
+        let src: Collection<SimpleArchive> = pile
+            .register_collection(entity! {
+                metadata::tag: records::KIND_COLLECTION_DESCRIPTOR,
+                records::collection_name: "notes-old",
+                policy::resource_policy*: bindings.clone(),
+                records::collection_representation*: <SimpleArchive as MetaDescribe>::describe(),
+            })
+            .unwrap();
+        let dst: Collection<SimpleArchive> = pile
+            .register_collection(entity! {
+                metadata::tag: records::KIND_COLLECTION_DESCRIPTOR,
+                records::collection_name: "notes-new",
+                policy::resource_policy*: bindings,
+                records::collection_representation*: <SimpleArchive as MetaDescribe>::describe(),
+            })
+            .unwrap();
+
+        // Both source and target hold the exact same content pair cleanly.
+        let tag = *genid();
+        let data_h = pile
+            .put::<SimpleArchive, _>(entity! { metadata::tag: tag }.facts().clone())
+            .unwrap();
+        let meta_h = pile.put::<SimpleArchive, _>(TribleSet::new()).unwrap();
+        let data_hash = Handle::<SimpleArchive>::to_hash(data_h);
+        pile.commit_keyed_fragment(src, &signer, entity! { metadata::tag: tag })
+            .unwrap();
+        let snap = pile.snapshot().unwrap();
+        let survey = migration::survey_keyed(
+            &snap,
+            &[src.handle()],
+            dst.handle(),
+            Some(signer.public_key().get_handle()),
+        )
+        .unwrap();
+        let net_new = survey.net_new(Scope::Admitted);
+        assert_eq!(net_new.len(), 1);
+        drop(snap);
+        for &(d, m) in &net_new {
+            let (commit, pk, sig) = KeyedCommit::sign(&signer, dst.handle(), d, m).unwrap();
+            pile.put::<triblespace_core::signing::SigningPublicKey, _>(pk)
+                .unwrap();
+            pile.put::<triblespace_core::signing::SigningSignature, _>(sig)
+                .unwrap();
+            pile.insert_keyed_commit(&commit).unwrap();
+        }
+
+        // Now append a second keyed commit on the source whose detached signature
+        // blob is missing. The target already holds the pair (missing == 0), so
+        // completeness fails ONLY on the 1 unresolved keyed source claim.
+        let (unverified, _pk, _withheld_sig) =
+            KeyedCommit::sign(&signer, src.handle(), data_hash, meta_h).unwrap();
+        pile.insert_keyed_commit(&unverified).unwrap();
+        pile.flush().unwrap();
+
+        let err = run_adopted_exact(
+            &mut pile,
+            &handle_hex(dst.handle()),
+            &[handle_hex(src.handle())],
+            false,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("0 admitted content pair(s) are known missing")
+                && msg.contains("1 keyed source claim(s) could not be resolved"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("absent from the target") && !msg.contains("trible pile collection adopt"),
+            "must not blame absent pairs or suggest a carry when missing == 0: {msg}"
+        );
+        pile.close().unwrap();
     }
 }
