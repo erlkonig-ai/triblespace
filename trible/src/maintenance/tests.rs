@@ -2211,3 +2211,194 @@ async fn non_partial_targets_run_before_partial_backlog_and_between_partial_hops
     drop(driver);
     pile.close().unwrap();
 }
+
+/// A fresh handle that turns `Partial` during the pass (even when it publishes
+/// and dirties its own watched source) or fails (`retry_on_pass`) must NOT be
+/// re-run between subsequent `Partial` backlog hops.
+#[tokio::test]
+async fn mid_pass_recheck_skips_newly_partial_and_failing_fresh_handles() {
+    use std::sync::Mutex;
+    use triblespace::macros::entity;
+    use triblespace_core::collection::{CollectionRealizationError, DerivedMapping, Maintenance};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("partial-recheck-filter.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[83; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+
+    let src_p1 = pile.collection("filter-p1", policy.clone()).unwrap();
+    let p1 = pile.derive_with(src_p1, CopyNodes, policy.clone()).unwrap();
+    let src_p2 = pile.collection("filter-p2", policy.clone()).unwrap();
+    let p2 = pile.derive_with(src_p2, CopyNodes, policy.clone()).unwrap();
+    let src_newly = pile.collection("filter-newly", policy.clone()).unwrap();
+    let newly_partial = pile.derive_with(src_newly, CopyNodes, policy.clone()).unwrap();
+    let src_fail = pile.collection("filter-fail", policy.clone()).unwrap();
+    let failing = pile.derive_with(src_fail, CopyNodes, policy.clone()).unwrap();
+
+    struct FilterRegistration {
+        inner: DerivedMapping<CopyNodes>,
+        established: BTreeSet<CollectionHandle>,
+        newly_partial: CollectionHandle,
+        newly_src: Collection<SimpleArchive>,
+        failing: CollectionHandle,
+        fail_src: Collection<SimpleArchive>,
+        pass_two: std::sync::atomic::AtomicBool,
+        counts: Mutex<BTreeMap<CollectionHandle, usize>>,
+    }
+
+    impl Mappings for FilterRegistration {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.inner.runs(algorithm)
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            _snapshot: &R,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+        ) -> Result<usize, CollectionRealizationError> {
+            Ok(1)
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            _pile: &'a mut S,
+            _snapshot: &S::Snapshot,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+            _signer: &'a SigningKey,
+        ) -> Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            panic!("filter registration uses maintain_limited")
+        }
+
+        fn maintain_limited<'a, S>(
+            &'a self,
+            pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            handle: CollectionHandle,
+            _algorithm: Id,
+            signer: &'a SigningKey,
+            _budget: Budget,
+        ) -> impl std::future::Future<
+            Output = Result<(S::Snapshot, Progress), CollectionRealizationError>,
+        > + Send
+               + 'a
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            let is_pass_two = self.pass_two.load(std::sync::atomic::Ordering::SeqCst);
+            if is_pass_two {
+                *self.counts.lock().unwrap().entry(handle).or_insert(0) += 1;
+            }
+            if handle == self.newly_partial {
+                let _ = snapshot.select_records(&BTreeSet::from([
+                    CollectionRecordSelector::Collection(self.newly_src.handle()),
+                ]));
+            } else if handle == self.failing {
+                let _ = snapshot.select_records(&BTreeSet::from([
+                    CollectionRecordSelector::Collection(self.fail_src.handle()),
+                ]));
+            }
+            let outcome = if self.established.contains(&handle) {
+                Ok((snapshot.clone(), Progress::Partial))
+            } else if handle == self.newly_partial && is_pass_two {
+                // Dirty `newly_src` AND return `Partial`: `needs_work` would
+                // return true without the `Complete` filter, so the test fails
+                // if the filter is absent.
+                pile.commit(
+                    self.newly_src,
+                    signer,
+                    entity! { metadata::supersedes: &triblespace_core::id::genid() },
+                )
+                .unwrap();
+                Ok((snapshot.clone(), Progress::Partial))
+            } else if handle == self.failing && is_pass_two {
+                Err(CollectionRealizationError::Derive {
+                    input: triblespace_core::inline::Inline::new([0u8; 32]),
+                    reason: "intentional fresh-handle failure".into(),
+                })
+            } else {
+                Ok((snapshot.clone(), Progress::Complete))
+            };
+            async move { outcome }
+        }
+    }
+
+    let mut driver = Driver::new(
+        [
+            Target::Handle(p1.handle()),
+            Target::Handle(p2.handle()),
+            Target::Handle(newly_partial.handle()),
+            Target::Handle(failing.handle()),
+        ],
+        false,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap()
+    .with_registered(FilterRegistration {
+        inner: DerivedMapping::new(COPY_NODES),
+        established: BTreeSet::from([p1.handle(), p2.handle()]),
+        newly_partial: newly_partial.handle(),
+        newly_src: src_newly,
+        failing: failing.handle(),
+        fail_src: src_fail,
+        pass_two: std::sync::atomic::AtomicBool::new(false),
+        counts: Mutex::new(BTreeMap::new()),
+    });
+
+    // Pass 1: p1 and p2 become established Partial backlogs; newly_partial and
+    // failing observe their sources and finish Complete so both start Pass 2
+    // in the fresh tier.
+    driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Dirty both fresh handles' observed sources so both genuinely run in
+    // Pass 2's fresh tier, where newly_partial turns Partial and failing errs.
+    pile.commit(
+        src_newly,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    pile.commit(
+        src_fail,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    driver
+        .registered()
+        .1
+        .pass_two
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pass = driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pass.failures, 1);
+    let counts = driver.registered().1.counts.lock().unwrap().clone();
+    assert_eq!(
+        counts.get(&newly_partial.handle()).copied(),
+        Some(1),
+        "newly-Partial writer must run only once, not re-run between p1 and p2"
+    );
+    assert_eq!(
+        counts.get(&failing.handle()).copied(),
+        Some(1),
+        "failing fresh handle must not retry between p1 and p2"
+    );
+    assert_eq!(counts.get(&p1.handle()).copied(), Some(1));
+    assert_eq!(counts.get(&p2.handle()).copied(), Some(1));
+
+    drop(driver);
+    pile.close().unwrap();
+}

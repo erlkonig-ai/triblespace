@@ -1343,7 +1343,14 @@ async fn maintenance_pass_inner<
         if recheck_fresh && !fresh_handles.is_empty() {
             if let Ok(current) = pile.snapshot() {
                 for &handle in &fresh_handles {
-                    if state.needs_work(handle, &current) {
+                    // Only re-check handles that are currently settled (`Complete`
+                    // and not retrying an error): a fresh target that turned
+                    // `Partial` (or a `Partial` dependency visited via one, or a
+                    // failing handle) must not re-run between other `Partial` hops.
+                    let eligible = state.hops.get(&handle).is_some_and(|hop| {
+                        hop.progress == Progress::Complete && !hop.retry_on_pass
+                    });
+                    if eligible && state.needs_work(handle, &current) {
                         handles_to_run.push(handle);
                     }
                 }
