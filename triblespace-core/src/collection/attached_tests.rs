@@ -1950,7 +1950,11 @@ fn bounded_maintenance_descends_an_oversized_merge_and_advances_large_leaves() {
 /// lengths come back with them.
 fn two_merges_over_attached_leaves(
     name: &str,
-) -> (MemoryRepo, Collection<SuccinctArchiveBlob>, Vec<(CollectionData, u64)>) {
+) -> (
+    MemoryRepo,
+    Collection<SuccinctArchiveBlob>,
+    Vec<(CollectionData, u64)>,
+) {
     let (mut store, root, attached) = succinct_root(name);
     let mut foundations = Vec::new();
     for batch in 0..2u8 {
@@ -2404,4 +2408,19 @@ fn a_derived_registration_finds_and_maintains_what_the_records_name() {
         ().pending(&snapshot, copy.handle(), COPY_ALGORITHM)
             .is_err()
     );
+}
+
+/// The pure attachment handle is the handle `attach` registers, so a reader
+/// can ask about an attachment (for example whether this node maintains it)
+/// without writing its descriptor.
+#[test]
+fn attachment_handle_to_read_is_the_registered_handle() {
+    let mut store = MemoryRepo::default();
+    let parent = store
+        .collection("attachment handle to read", policy())
+        .unwrap();
+    let predicted =
+        super::descriptor::attachment_handle_to_read(parent.handle(), &simple_to_succinct());
+    let attached = store.attach(parent, simple_to_succinct()).unwrap();
+    assert_eq!(predicted, attached.handle());
 }

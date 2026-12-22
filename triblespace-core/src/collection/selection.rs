@@ -96,8 +96,8 @@ use super::{
 mod keyed;
 pub use keyed::{
     keyed_config_descriptor, keyed_config_facts, keyed_config_handle, keyed_sync_addresses,
-    sync_endpoint_key, write_keyed_sync_addresses, write_keyed_sync_selection,
-    KeyedSelectionWriteError,
+    sync_endpoint_key, write_keyed_maintenance_selection, write_keyed_sync_addresses,
+    write_keyed_sync_selection, KeyedSelectionWriteError,
 };
 
 /// The name of every pile's own configuration collection.
@@ -176,6 +176,25 @@ attributes! {
     /// Anchor minted with `trible genid` on 2026-10-06:
     /// `55C20BF071C57CAA74D0481ED4C3077A`.
     "55C20BF071C57CAA74D0481ED4C3077A" as pub sync_address: SocketAddress;
+    /// The attached collection whose maintenance selection this state is a
+    /// version of: the handle of the attached target, as
+    /// [`descriptor::attachment_handle_to_read`] derives it.
+    ///
+    /// The anchor of the maintenance register, the twin of
+    /// [`sync_collection`]. A node that unselects a target does not build or
+    /// extend it; every other reading leaves maintenance as it was.
+    ///
+    /// Anchor minted with `trible genid` on 2026-12-22:
+    /// `D16C428358FBFC6233F4D969518DE845`.
+    "D16C428358FBFC6233F4D969518DE845" as pub maintain_collection: Handle<SimpleArchive>;
+    /// Whether this state selects its attached collection for maintenance on
+    /// this node.
+    ///
+    /// Unselecting is a state, not an absence, as for [`sync_selected`].
+    ///
+    /// Anchor minted with `trible genid` on 2026-12-22:
+    /// `EB52A56DC35CF0C241D6AB7A169D7C25`.
+    "EB52A56DC35CF0C241D6AB7A169D7C25" as pub maintain_selected: Boolean;
 }
 
 /// What the decodable heads of one collection's register say.
@@ -213,7 +232,51 @@ where
         )
     )
     .collect();
+    selection_of_heads(heads)
+}
 
+/// The maintenance selection `facts` holds for the attached collection
+/// `target`.
+///
+/// The twin of [`sync_selection`] over [`maintain_collection`] and
+/// [`maintain_selected`], read the same way: heads only, undecodable heads
+/// skipped, disagreement reported as [`Selection::Conflicted`].
+pub fn maintenance_selection<P>(facts: &P, target: CollectionHandle) -> Selection
+where
+    P: TriblePattern + Sync,
+{
+    let order = ObservationOrder::new(facts, metadata::supersedes.id());
+    let heads: Vec<(Id, bool)> = find!(
+        (state: Id, selected: bool),
+        and!(
+            pattern!(facts, [{ ?state @
+                maintain_collection: target,
+                maintain_selected: ?selected,
+            }]),
+            maximal(state, &order),
+        )
+    )
+    .collect();
+    selection_of_heads(heads)
+}
+
+/// Whether this node declines to maintain `target`.
+///
+/// True when the decodable heads unselect it, or disagree about it: a
+/// conflict can only exist because someone wrote a decline, and a node
+/// that is unsure whether it may spend the space does not spend it.
+/// A register nobody wrote declines nothing.
+pub fn declines_maintenance<P>(facts: &P, target: CollectionHandle) -> bool
+where
+    P: TriblePattern + Sync,
+{
+    matches!(
+        maintenance_selection(facts, target),
+        Selection::Unselected | Selection::Conflicted(_)
+    )
+}
+
+fn selection_of_heads(heads: Vec<(Id, bool)>) -> Selection {
     if heads.is_empty() {
         Selection::Unset
     } else if heads.iter().all(|(_, selected)| *selected) {

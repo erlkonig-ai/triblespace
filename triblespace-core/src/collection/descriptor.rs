@@ -55,7 +55,7 @@ use super::records::{
     collection_source, mapping_algorithm as mapping_algorithm_attribute, mapping_reads_attached,
     CollectionHandle, RecordDecodeError, KIND_COLLECTION_DESCRIPTOR, KIND_COLLECTION_MAPPING,
 };
-use super::{read_capability, write_capability, CollectionEncoding, DeriveMapping, AttachMapping};
+use super::{read_capability, write_capability, AttachMapping, CollectionEncoding, DeriveMapping};
 
 /// Store one descriptor archive and every blob carried by its self-contained
 /// Fragment, returning the canonical descriptor handle.
@@ -176,6 +176,24 @@ pub fn root_handle_to_read(name: &str, policy: CollectionPolicy) -> CollectionHa
         naming::<crate::blob::encodings::simplearchive::SimpleArchive>(name, policy)
             .facts()
             .clone(),
+    )
+    .get_handle()
+}
+
+/// The handle the attached collection of `mapping` over `parent` has, without
+/// registering it.
+///
+/// The attachment twin of [`root_handle_to_read`]: an attached descriptor has
+/// no policy, so its identity is a function of the parent's handle and the
+/// mapping alone, the same on every host. Use it to ask about an attachment
+/// (for example whether this node maintains it) without writing anything;
+/// registering it still goes through `attach`, which stores the descriptor.
+pub fn attachment_handle_to_read<M>(parent: CollectionHandle, mapping: &M) -> CollectionHandle
+where
+    M: AttachMapping,
+{
+    crate::blob::IntoBlob::<crate::blob::encodings::simplearchive::SimpleArchive>::to_blob(
+        attaching_with(parent, mapping).facts().clone(),
     )
     .get_handle()
 }
@@ -563,7 +581,9 @@ pub(crate) fn admission_policies_with_missing<R: BlobStoreGet>(
             missing.push(handle);
             continue;
         };
-        if exists!(pattern!(&definition, [{ _?definition @ crate::capability::capability_action: action }])) {
+        if exists!(
+            pattern!(&definition, [{ _?definition @ crate::capability::capability_action: action }])
+        ) {
             policies.push(policy);
         }
     }
@@ -1006,10 +1026,8 @@ mod policy_tests {
         use crate::repo::memoryrepo::MemoryRepo;
 
         let key = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]).verifying_key();
-        let policy = CollectionPolicy::new(
-            AdmissionPolicy::direct(key),
-            AdmissionPolicy::direct(key),
-        );
+        let policy =
+            CollectionPolicy::new(AdmissionPolicy::direct(key), AdmissionPolicy::direct(key));
 
         let mut store = MemoryRepo::default();
         let registered = store
@@ -1031,16 +1049,17 @@ mod policy_tests {
     fn a_derived_root_handle_differs_with_the_key_and_with_the_name() {
         let one = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]).verifying_key();
         let two = ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]).verifying_key();
-        let policy_of = |key| CollectionPolicy::new(
-            AdmissionPolicy::direct(key),
-            AdmissionPolicy::direct(key),
-        );
+        let policy_of =
+            |key| CollectionPolicy::new(AdmissionPolicy::direct(key), AdmissionPolicy::direct(key));
 
         let a = super::root_handle_to_read("self-config", policy_of(one));
         let b = super::root_handle_to_read("self-config", policy_of(two));
         let c = super::root_handle_to_read("other-config", policy_of(one));
 
-        assert_ne!(a, b, "a different signing key must give a different collection");
+        assert_ne!(
+            a, b,
+            "a different signing key must give a different collection"
+        );
         assert_ne!(a, c, "a different name must give a different collection");
     }
 
@@ -1238,7 +1257,8 @@ mod grant_gossip_tests {
     fn governed() -> (SigningKey, Fragment, CollectionHandle) {
         let root = SigningKey::from_bytes(&[0x74; 32]);
         let direct = AdmissionPolicy::direct(root.verifying_key());
-        let descriptor = naming::<SimpleArchive>("audited", CollectionPolicy::new(direct.clone(), direct));
+        let descriptor =
+            naming::<SimpleArchive>("audited", CollectionPolicy::new(direct.clone(), direct));
         let mut blobs = Fragment::empty();
         let collection = blobs.put::<SimpleArchive, _>(descriptor.facts().clone());
         (root, descriptor, collection)

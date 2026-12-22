@@ -4,7 +4,9 @@ use crate::capability::keyed::Principal;
 use crate::capability::policy::{admission_invoke_threshold, capability_handle, resource_policy};
 use crate::capability::{CapabilityHandle, QuorumOutcome};
 use crate::collection::descriptor;
-use crate::collection::selection::{sync_selection, Selection};
+use crate::collection::selection::{
+    declines_maintenance, maintenance_selection, sync_selection, Selection,
+};
 use crate::collection::successor::{
     admission_key_root, decide_authenticated_peer, ml_dsa_44_quorum_roots, KIND_ML_DSA_44_QUORUM,
 };
@@ -293,4 +295,82 @@ fn keyed_config_read_and_write_refuse_another_key() {
         );
         assert_eq!(decide(&mut theirs, own_handle, action), QuorumOutcome::Met);
     }
+}
+
+/// A maintenance decline is its own register: it reads back after a reopen,
+/// a register nobody wrote declines nothing, re-selecting lifts it, and it
+/// never answers for the same handle's sync selection or for another target.
+#[test]
+fn keyed_maintenance_selection_is_its_own_register() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut pile) = fresh_pile(dir.path(), "maintenance.pile");
+    let key = pq(1);
+    let config = register(&mut pile, &key);
+
+    let facts = read_back(&mut pile, &key);
+    assert_eq!(maintenance_selection(&facts, handle(1)), Selection::Unset);
+    assert!(
+        !declines_maintenance(&facts, handle(1)),
+        "the default is to maintain"
+    );
+
+    write_keyed_sync_selection(&mut pile, config, &key, handle(1), true).unwrap();
+    write_keyed_maintenance_selection(&mut pile, config, &key, handle(1), false).unwrap();
+    write_keyed_maintenance_selection(&mut pile, config, &key, handle(2), false).unwrap();
+    write_keyed_maintenance_selection(&mut pile, config, &key, handle(2), true).unwrap();
+    pile.close().unwrap();
+
+    let mut pile = Pile::open(&path).unwrap();
+    let facts = read_back(&mut pile, &key);
+    assert_eq!(
+        maintenance_selection(&facts, handle(1)),
+        Selection::Unselected
+    );
+    assert!(declines_maintenance(&facts, handle(1)));
+    assert_eq!(
+        sync_selection(&facts, handle(1)),
+        Selection::Selected,
+        "declining maintenance does not unselect sync"
+    );
+    assert_eq!(
+        maintenance_selection(&facts, handle(2)),
+        Selection::Selected
+    );
+    assert!(
+        !declines_maintenance(&facts, handle(2)),
+        "a later select lifts the decline"
+    );
+    assert!(
+        !declines_maintenance(&facts, handle(3)),
+        "one target's decline is not another's"
+    );
+}
+
+/// Disagreeing maintenance heads read as a conflict, and a conflict declines:
+/// it can only exist because someone wrote a decline.
+#[test]
+fn a_conflicted_maintenance_selection_declines() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut pile) = fresh_pile(dir.path(), "maintenance-conflict.pile");
+    let key = pq(1);
+    let config = register(&mut pile, &key);
+    let mut heads = BTreeSet::new();
+    for selected in [true, false] {
+        let id = genid();
+        heads.insert(id.id);
+        let state = entity! { ExclusiveId::force_ref(&id.id) @
+            maintain_collection: handle(1),
+            maintain_selected: selected,
+        };
+        pile.commit_keyed(config, &key, state).unwrap();
+    }
+    pile.close().unwrap();
+
+    let mut pile = Pile::open(&path).unwrap();
+    let facts = read_back(&mut pile, &key);
+    assert_eq!(
+        maintenance_selection(&facts, handle(1)),
+        Selection::Conflicted(heads)
+    );
+    assert!(declines_maintenance(&facts, handle(1)));
 }
