@@ -14,9 +14,10 @@ use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug, warn};
 
 mod dnssd;
+mod mesh;
 
 use super::{Alpn, Conn, Harness, Incoming, PeerId, Transport};
-use crate::host::PeerConfig;
+use crate::host::{MeshPeerConfig, PeerConfig};
 
 /// Capacity for the inbound-connection channel. Inbound connection forwarding
 /// fails closed when this queue is full so
@@ -77,12 +78,22 @@ impl IrohTransport {
 }
 
 /// Owner of everything that must not drop while the node runs.
+/// Head-start given to ordinary direct/LAN/shared-relay `Endpoint::connect`
+/// before launching parallel `iroh-mesh` `FIND_PEERS` / `Rendezvous` fallback.
+/// Fast local and shared-relay dials complete well inside this window with
+/// zero mesh packets sent; mismatched-relay or no-mDNS cold dials do not wait
+/// for a full QUIC idle timeout.
+const MESH_FALLBACK_HEAD_START: std::time::Duration = std::time::Duration::from_millis(150);
+
 struct Anchors {
     _router: iroh::protocol::Router,
     /// Runtime that owns the endpoint and router. Outbound handshakes are
     /// spawned here so cancelling a caller does not drop iroh's `Connecting`
     /// future before endpoint shutdown has observed and closed it.
     _runtime: tokio::runtime::Handle,
+    /// Optional peer-layer mesh (`iroh-mesh` + `Rendezvous`) mounted beside
+    /// OS DNS-SD and configured relays.
+    mesh: Option<Arc<mesh::MeshState>>,
 }
 
 #[derive(Clone)]
@@ -158,25 +169,113 @@ impl Transport for IrohTransport {
         anyhow::ensure!(alpn == crate::protocol::PILE_SYNC_ALPN, "unsupported sync protocol");
         // A peer id is a key handle, dialled as one: never read as a key.
         let id = EndpointId::from_raw(peer);
-        let ep = self.ep.clone();
-        let connect = self._alive._runtime.spawn(async move {
-            debug!(target: "triblespace_net::handoff", peer = %id, "iroh outbound connection started");
-            let result = ep.connect(id, alpn).await;
-            match &result {
-                Ok(connection) => debug!(
-                    target: "triblespace_net::handoff",
-                    peer = %id,
-                    connection = connection.stable_id(),
-                    "iroh outbound connection registered"
-                ),
-                Err(error) => debug!(target: "triblespace_net::handoff", peer = %id, %error, "iroh outbound connection failed"),
+        let conn = if let Some(mesh) = self._alive.mesh.clone() {
+            let (direct_tx, mut direct_rx) = tokio::sync::oneshot::channel();
+            let ep = self.ep.clone();
+            self._alive._runtime.spawn(async move {
+                debug!(target: "triblespace_net::handoff", peer = %id, "iroh outbound connection started");
+                let result = ep.connect(id, alpn).await;
+                match &result {
+                    Ok(connection) => debug!(
+                        target: "triblespace_net::handoff",
+                        peer = %id,
+                        connection = connection.stable_id(),
+                        "iroh outbound connection registered"
+                    ),
+                    Err(error) => debug!(target: "triblespace_net::handoff", peer = %id, %error, "iroh outbound connection failed"),
+                }
+                if let Err(Ok(superseded)) = direct_tx.send(result) {
+                    superseded.close(0u32.into(), b"superseded");
+                }
+            });
+
+            // Give direct/LAN/shared-relay a short head-start so local dials
+            // send zero mesh packets.
+            let direct_err = match tokio::time::timeout(MESH_FALLBACK_HEAD_START, &mut direct_rx).await {
+                Ok(Ok(Ok(conn))) => Some(Ok(conn)),
+                Ok(Ok(Err(err))) => Some(Err(anyhow::anyhow!("connect: {err}"))),
+                Ok(Err(_)) => Some(Err(anyhow::anyhow!("connect task closed"))),
+                Err(_) => None,
+            };
+
+            match direct_err {
+                Some(Ok(conn)) => conn,
+                direct_early => {
+                    let (mesh_tx, mesh_rx) = tokio::sync::oneshot::channel();
+                    self._alive._runtime.spawn(async move {
+                        let result = mesh.dial_fallback(id, alpn).await;
+                        if let Err(Ok(superseded)) = mesh_tx.send(result) {
+                            superseded.close(0u32.into(), b"superseded");
+                        }
+                    });
+                    if let Some(Err(d_err)) = direct_early {
+                        match mesh_rx.await {
+                            Ok(Ok(conn)) => conn,
+                            Ok(Err(m_err)) => anyhow::bail!("{d_err}; mesh fallback: {m_err}"),
+                            Err(_) => anyhow::bail!("{d_err}; mesh fallback task closed"),
+                        }
+                    } else {
+                        tokio::pin!(mesh_rx);
+                        let mut direct_done: Option<anyhow::Error> = None;
+                        let mut mesh_done: Option<String> = None;
+                        loop {
+                            tokio::select! {
+                                res = &mut direct_rx, if direct_done.is_none() => match res {
+                                    Ok(Ok(conn)) => break conn,
+                                    Ok(Err(err)) => {
+                                        direct_done = Some(anyhow::anyhow!("connect: {err}"));
+                                        if let Some(m_err) = mesh_done.take() {
+                                            anyhow::bail!("{}; mesh fallback: {m_err}", direct_done.unwrap());
+                                        }
+                                    }
+                                    Err(_) => {
+                                        direct_done = Some(anyhow::anyhow!("connect task closed"));
+                                        if let Some(m_err) = mesh_done.take() {
+                                            anyhow::bail!("{}; mesh fallback: {m_err}", direct_done.unwrap());
+                                        }
+                                    }
+                                },
+                                res = &mut mesh_rx, if mesh_done.is_none() => match res {
+                                    Ok(Ok(conn)) => break conn,
+                                    Ok(Err(err)) => {
+                                        mesh_done = Some(err.to_string());
+                                        if let Some(d_err) = direct_done.take() {
+                                            anyhow::bail!("{d_err}; mesh fallback: {}", mesh_done.unwrap());
+                                        }
+                                    }
+                                    Err(_) => {
+                                        mesh_done = Some("task closed".to_string());
+                                        if let Some(d_err) = direct_done.take() {
+                                            anyhow::bail!("{d_err}; mesh fallback: {}", mesh_done.unwrap());
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
             }
-            result
-        });
-        let conn = connect
-            .await
-            .map_err(|e| anyhow::anyhow!("connect task: {e}"))?
-            .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+        } else {
+            let ep = self.ep.clone();
+            let connect = self._alive._runtime.spawn(async move {
+                debug!(target: "triblespace_net::handoff", peer = %id, "iroh outbound connection started");
+                let result = ep.connect(id, alpn).await;
+                match &result {
+                    Ok(connection) => debug!(
+                        target: "triblespace_net::handoff",
+                        peer = %id,
+                        connection = connection.stable_id(),
+                        "iroh outbound connection registered"
+                    ),
+                    Err(error) => debug!(target: "triblespace_net::handoff", peer = %id, %error, "iroh outbound connection failed"),
+                }
+                result
+            });
+            connect
+                .await
+                .map_err(|e| anyhow::anyhow!("connect task: {e}"))?
+                .map_err(|e| anyhow::anyhow!("connect: {e}"))?
+        };
         if !supported_peer(&conn) {
             conn.close(UNSUPPORTED_IDENTITY.into(), b"unsupported sync identity");
             anyhow::bail!(
@@ -226,6 +325,9 @@ impl Transport for IrohTransport {
     }
 
     async fn shutdown(&self) {
+        if let Some(mesh) = &self._alive.mesh {
+            mesh.stop();
+        }
         // The router owns the endpoint accept loop and performs the required
         // ordering: stop protocol handlers, cancel accepts, then await
         // Endpoint::close. Closing the endpoint directly while the router is
@@ -495,7 +597,7 @@ pub async fn bind(
             .map_err(|error| anyhow::anyhow!("iroh bind address {addr}: {error}"))?;
     }
     let ep = bind_n0_endpoint(builder, &config.relays).await?;
-    Ok(bind_with_endpoint(ep).await)
+    Ok(bind_with_endpoint_and_mesh(ep, config.mesh.as_ref()).await)
 }
 
 /// Wire the protocol forwarder and router over an already-bound endpoint, then
@@ -506,6 +608,15 @@ pub async fn bind(
 /// tests that wire two real `Peer`s over a virtual transport (no relays,
 /// no DNS), the way the real-transport integration tests do.
 pub async fn bind_with_endpoint(ep: iroh::Endpoint) -> Harness<IrohTransport> {
+    bind_with_endpoint_and_mesh(ep, None).await
+}
+
+/// Like [`bind_with_endpoint`], optionally attaching `iroh-mesh` (`Mesh` +
+/// `Rendezvous` + `MeshLookup`) to the endpoint and its router.
+pub async fn bind_with_endpoint_and_mesh(
+    ep: iroh::Endpoint,
+    mesh_cfg: Option<&MeshPeerConfig>,
+) -> Harness<IrohTransport> {
     use iroh::protocol::Router;
 
     let mut router_builder = Router::builder(ep.clone());
@@ -523,6 +634,14 @@ pub async fn bind_with_endpoint(ep: iroh::Endpoint) -> Harness<IrohTransport> {
         );
     }
 
+    let mesh = if let Some(cfg) = mesh_cfg {
+        let (state, rb) = mesh::MeshState::attach(&ep, router_builder, cfg);
+        router_builder = rb;
+        Some(state)
+    } else {
+        None
+    };
+
     let router = router_builder.spawn();
 
     let transport = IrohTransport {
@@ -530,6 +649,7 @@ pub async fn bind_with_endpoint(ep: iroh::Endpoint) -> Harness<IrohTransport> {
         _alive: Arc::new(Anchors {
             _router: router,
             _runtime: tokio::runtime::Handle::current(),
+            mesh,
         }),
     };
 
@@ -1231,5 +1351,317 @@ mod tests {
 
         dialler.transport.shutdown().await;
         listener.transport.shutdown().await;
+    }
+
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn invite_of(t: &IrohTransport) -> iroh_mesh::Invite {
+        iroh_mesh::Invite {
+            id: t.endpoint().id(),
+            addrs: t.endpoint().bound_sockets(),
+        }
+    }
+
+    async fn loopback_with_relays_and_mesh(
+        byte: u8,
+        relays: &[iroh::RelayUrl],
+        mesh_cfg: Option<&MeshPeerConfig>,
+    ) -> Harness<IrohTransport> {
+        let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .crypto_provider(transport_crypto_provider())
+            .identity(ml(byte))
+            .relay_mode(relay_mode(relays))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .clear_address_lookup()
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap();
+        let ep = bind_n0_endpoint(builder, relays).await.unwrap();
+        bind_with_endpoint_and_mesh(ep, mesh_cfg).await
+    }
+
+    /// Two fresh ML-DSA-44 peers with zero relays, zero OS DNS-SD (loopback
+    /// bind), and zero `learn()` calls discover each other via a shared
+    /// `iroh-mesh` seed (`INTRODUCE` + `FIND_PEERS`) and establish a direct
+    /// `PILE_SYNC_ALPN` connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mesh_find_peers_connects_two_peers_without_relays_or_learn() {
+        let seed_cfg = MeshPeerConfig {
+            seeds: Vec::new(),
+            scope: iroh_mesh::Scope::Loopback,
+            accept_introductions: true,
+            accept_registrations: false,
+        };
+        let seed = loopback_with_relays_and_mesh(0x71, &[], Some(&seed_cfg)).await;
+        let client_cfg = MeshPeerConfig {
+            seeds: vec![invite_of(&seed.transport)],
+            scope: iroh_mesh::Scope::Loopback,
+            accept_introductions: false,
+            accept_registrations: false,
+        };
+        let mut listener = loopback_with_relays_and_mesh(0x72, &[], Some(&client_cfg)).await;
+        let dialler = loopback_with_relays_and_mesh(0x73, &[], Some(&client_cfg)).await;
+
+        wait_until("seed verifies both peers via INTRODUCE", || {
+            seed.transport
+                ._alive
+                .mesh
+                .as_ref()
+                .unwrap()
+                .verified_len()
+                >= 2
+        })
+        .await;
+
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            dialler
+                .transport
+                .dial(listener.transport.local_id(), PILE_SYNC_ALPN),
+        )
+        .await
+        .expect("mesh FIND_PEERS dial within deadline")
+        .expect("mesh FIND_PEERS dial succeeds without relays or learn");
+        assert_eq!(conn.remote_id(), listener.transport.local_id());
+        assert_eq!(conn.0.remote_scheme(), IdentityScheme::MlDsa44);
+        assert_eq!(
+            negotiated_group(&conn.0),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        let paths = conn.0.paths();
+        assert!(paths.iter().any(|p| p.is_ip()), "{paths:?}");
+        assert!(paths.iter().all(|p| p.is_ip()), "{paths:?}");
+
+        let accepted = tokio::time::timeout(Duration::from_secs(10), listener.incoming.recv())
+            .await
+            .expect("accepted within deadline")
+            .expect("listener receives inbound connection");
+        assert_eq!(accepted.conn.remote_id(), dialler.transport.local_id());
+
+        dialler.transport.shutdown().await;
+        listener.transport.shutdown().await;
+        seed.transport.shutdown().await;
+    }
+
+    /// When `INTRODUCE` is unavailable (modeling a NATted peer that cannot be
+    /// dialled back cold), `IrohTransport::dial` falls through `FIND_PEERS` to
+    /// zero-forwarding `Rendezvous::connect_via` and opens a direct
+    /// `PILE_SYNC_ALPN` connection with zero relays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mesh_rendezvous_connects_two_peers_without_mesh_table_or_relays() {
+        let seed_cfg = MeshPeerConfig {
+            seeds: Vec::new(),
+            scope: iroh_mesh::Scope::Loopback,
+            accept_introductions: false,
+            accept_registrations: true,
+        };
+        let seed = loopback_with_relays_and_mesh(0x74, &[], Some(&seed_cfg)).await;
+        let client_cfg = MeshPeerConfig {
+            seeds: vec![invite_of(&seed.transport)],
+            scope: iroh_mesh::Scope::Loopback,
+            accept_introductions: false,
+            accept_registrations: false,
+        };
+        let mut listener = loopback_with_relays_and_mesh(0x75, &[], Some(&client_cfg)).await;
+        let dialler = loopback_with_relays_and_mesh(0x76, &[], Some(&client_cfg)).await;
+
+        wait_until("seed holds both rendezvous registrations", || {
+            seed.transport
+                ._alive
+                .mesh
+                .as_ref()
+                .unwrap()
+                .registered_len()
+                >= 2
+        })
+        .await;
+        assert_eq!(
+            seed.transport._alive.mesh.as_ref().unwrap().verified_len(),
+            0,
+            "FIND_PEERS table must stay empty so Rendezvous carries the introduction"
+        );
+
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            dialler
+                .transport
+                .dial(listener.transport.local_id(), PILE_SYNC_ALPN),
+        )
+        .await
+        .expect("mesh rendezvous dial within deadline")
+        .expect("mesh rendezvous dial succeeds without relays or FIND_PEERS entries");
+        assert_eq!(conn.remote_id(), listener.transport.local_id());
+        assert_eq!(conn.0.remote_scheme(), IdentityScheme::MlDsa44);
+        assert_eq!(
+            negotiated_group(&conn.0),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        let paths = conn.0.paths();
+        assert!(paths.iter().any(|p| p.is_ip()), "{paths:?}");
+        assert!(paths.iter().all(|p| p.is_ip()), "{paths:?}");
+
+        let accepted = tokio::time::timeout(Duration::from_secs(10), listener.incoming.recv())
+            .await
+            .expect("accepted within deadline")
+            .expect("listener receives inbound connection");
+        assert_eq!(accepted.conn.remote_id(), dialler.transport.local_id());
+
+        dialler.transport.shutdown().await;
+        listener.transport.shutdown().await;
+        seed.transport.shutdown().await;
+    }
+
+    /// Astra's cold cross-relay case (9d1db0cc note 4e287ed0): dialler knows
+    /// only relay A, listener is homed only on relay B, local OS DNS-SD is off
+    /// (loopback bind), and zero `learn()` calls are made. A negative control
+    /// without the mesh cannot reach the listener; with a shared mesh seed, the
+    /// mesh supplies the direct route promptly without waiting for relay A to
+    /// time out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mesh_bridges_mismatched_home_relays_when_local_discovery_is_off() {
+        let (_map_a, relay_a, _srv_a) = iroh::test_utils::run_relay_server().await.unwrap();
+        let (_map_b, relay_b, _srv_b) = iroh::test_utils::run_relay_server().await.unwrap();
+
+        let seed_cfg = MeshPeerConfig {
+            seeds: Vec::new(),
+            scope: iroh_mesh::Scope::Loopback,
+            accept_introductions: true,
+            accept_registrations: false,
+        };
+        let seed = loopback_with_relays_and_mesh(0x77, &[], Some(&seed_cfg)).await;
+        let client_cfg = MeshPeerConfig {
+            seeds: vec![invite_of(&seed.transport)],
+            scope: iroh_mesh::Scope::Loopback,
+            accept_introductions: false,
+            accept_registrations: false,
+        };
+
+        // Listener homed ONLY on relay B, plus mesh seed.
+        let mut listener =
+            loopback_with_relays_and_mesh(0x78, &[relay_b.clone()], Some(&client_cfg)).await;
+        // Negative control: dialler configured ONLY with relay A and NO mesh.
+        let nomesh_dialler = loopback_with_relays_and_mesh(0x79, &[relay_a.clone()], None).await;
+        // Mesh-enabled dialler: configured ONLY with relay A, plus mesh seed.
+        let mesh_dialler =
+            loopback_with_relays_and_mesh(0x7a, &[relay_a.clone()], Some(&client_cfg)).await;
+
+        tokio::time::timeout(Duration::from_secs(10), listener.transport.endpoint().online())
+            .await
+            .expect("listener online on relay B");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            nomesh_dialler.transport.endpoint().online(),
+        )
+        .await
+        .expect("nomesh dialler online on relay A");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            mesh_dialler.transport.endpoint().online(),
+        )
+        .await
+        .expect("mesh dialler online on relay A");
+
+        wait_until("seed verifies listener", || {
+            seed.transport
+                ._alive
+                .mesh
+                .as_ref()
+                .unwrap()
+                .verified_len()
+                >= 2
+        })
+        .await;
+
+        // Negative control: without the mesh, relay A cannot reach a peer homed
+        // only on relay B.
+        let control = tokio::time::timeout(
+            Duration::from_secs(2),
+            nomesh_dialler
+                .transport
+                .dial(listener.transport.local_id(), PILE_SYNC_ALPN),
+        )
+        .await;
+        assert!(
+            !matches!(control, Ok(Ok(_))),
+            "without mesh, relay A must not reach listener homed only on relay B"
+        );
+
+        // Positive arm: with the shared mesh seed, the dialler on relay A
+        // reaches the listener homed on relay B over a direct IP path.
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            mesh_dialler
+                .transport
+                .dial(listener.transport.local_id(), PILE_SYNC_ALPN),
+        )
+        .await
+        .expect("mesh-bridged cross-relay dial within deadline")
+        .expect("mesh bridges mismatched relays");
+        assert_eq!(conn.remote_id(), listener.transport.local_id());
+        assert_eq!(conn.0.remote_scheme(), IdentityScheme::MlDsa44);
+        assert_eq!(
+            negotiated_group(&conn.0),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        let paths = conn.0.paths();
+        assert!(
+            paths.iter().any(|p| p.is_ip()),
+            "expected direct IP path supplied by mesh, got {paths:?}"
+        );
+
+        let accepted = tokio::time::timeout(Duration::from_secs(10), listener.incoming.recv())
+            .await
+            .expect("accepted within deadline")
+            .expect("listener accepts mesh-bridged connection");
+        assert_eq!(accepted.conn.remote_id(), mesh_dialler.transport.local_id());
+
+        nomesh_dialler.transport.shutdown().await;
+        mesh_dialler.transport.shutdown().await;
+        listener.transport.shutdown().await;
+        seed.transport.shutdown().await;
+    }
+
+    /// Naming this node's own invite in `seeds` is ignored cleanly without
+    /// self-dialling or hanging shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mesh_seed_self_invite_is_ignored_and_shutdown_is_clean() {
+        let ep = loopback(0x7b).await;
+        let self_invite = iroh_mesh::Invite {
+            id: ep.id(),
+            addrs: ep.bound_sockets(),
+        };
+        let cfg = MeshPeerConfig {
+            seeds: vec![self_invite],
+            scope: iroh_mesh::Scope::Loopback,
+            accept_introductions: true,
+            accept_registrations: true,
+        };
+        let harness = bind_with_endpoint_and_mesh(ep, Some(&cfg)).await;
+        assert_eq!(
+            harness.transport._alive.mesh.as_ref().unwrap().verified_len(),
+            0
+        );
+        assert_eq!(
+            harness
+                .transport
+                ._alive
+                .mesh
+                .as_ref()
+                .unwrap()
+                .registered_len(),
+            0
+        );
+        tokio::time::timeout(Duration::from_secs(5), harness.transport.shutdown())
+            .await
+            .expect("clean shutdown with self-invite");
     }
 }

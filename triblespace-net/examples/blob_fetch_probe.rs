@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
         provider_publication_budget: Some(0),
         bind: None,
         relays: Vec::new(),
+        mesh: None,
     };
     // Own the production host task so endpoint shutdown can be awaited. The
     // Peer acquisition path is unchanged; there is no direct-GET fallback.

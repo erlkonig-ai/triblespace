@@ -83,7 +83,50 @@ pub(crate) type ActiveCollections = PATCH<32, IdentitySchema>;
 ///
 /// How a collection tree is walked is not configured either: the directions
 /// decide it (cached RIBLT both ways, Prefix one way; see the `walk` module).
-#[derive(Clone)]
+/// Peer-layer mesh configuration (`iroh-mesh`, below TribleSpace).
+///
+/// Knows only endpoint handles and socket addresses — never piles,
+/// collections, or sync authority. When set on [`PeerConfig::mesh`], the
+/// transport attaches `MeshLookup` beside OS DNS-SD and configured relays,
+/// mounts `MESH_ALPN` and `RENDEZVOUS_ALPN` on the existing router, keeps
+/// introductions and rendezvous registrations fresh against `seeds`, and
+/// falls back through `Mesh::reach` (`FIND_PEERS`) and
+/// `Rendezvous::connect_via` (zero-forwarding NAT punch) when ordinary
+/// direct or relay dialing does not connect quickly.
+#[derive(Clone, Debug)]
+pub struct MeshPeerConfig {
+    /// Seed / introducer invites (`<64-hex-handle>@<ip:port>[,...]`).
+    pub seeds: Vec<iroh_mesh::Invite>,
+    /// Address realm admitted for referrals, introductions and punches.
+    pub scope: iroh_mesh::Scope,
+    /// Whether this node accepts `INTRODUCE` dial-backs from other peers.
+    pub accept_introductions: bool,
+    /// Whether this node holds `Rendezvous` registrations for other peers.
+    pub accept_registrations: bool,
+}
+
+impl Default for MeshPeerConfig {
+    fn default() -> Self {
+        Self {
+            seeds: Vec::new(),
+            scope: iroh_mesh::Scope::Global,
+            accept_introductions: false,
+            accept_registrations: false,
+        }
+    }
+}
+
+impl MeshPeerConfig {
+    /// Ordinary client configuration using `seeds` on the global internet.
+    pub fn with_seeds(seeds: Vec<iroh_mesh::Invite>) -> Self {
+        Self {
+            seeds,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct PeerConfig {
     /// This pile's sync daemon. A process whose pile names no peer reaches
     /// the DHT through it. Its first lookup dials the daemon's endpoint
@@ -113,6 +156,10 @@ pub struct PeerConfig {
     /// An internet-facing node needs at least one: without a relay it has no
     /// relayed path and no QUIC address discovery.
     pub relays: Vec<iroh_base::RelayUrl>,
+    /// Optional peer-layer mesh discovery and zero-forwarding NAT rendezvous
+    /// (`iroh-mesh`). `None` leaves the mesh off: no mesh lookup, no seed
+    /// keepers, and no mesh ALPN handlers.
+    pub mesh: Option<MeshPeerConfig>,
 }
 
 /// The key under which a pile's sync configuration and selection live.

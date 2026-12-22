@@ -816,6 +816,7 @@ fn sync_peer_config(
         provider_publication_budget,
         bind,
         relays,
+        mesh: None,
     }
 }
 
@@ -1703,6 +1704,7 @@ mod tests {
                 // One loopback socket on a port the system picks.
                 bind: Some("127.0.0.1:0".parse().unwrap()),
                 relays: Vec::new(),
+                mesh: None,
             },
         )
         .unwrap();
@@ -1748,6 +1750,7 @@ mod tests {
                 provider_publication_budget: Some(0),
                 bind: None,
                 relays: Vec::new(),
+                mesh: None,
             },
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1818,6 +1821,7 @@ mod tests {
             provider_publication_budget: Some(0),
             bind: Some("127.0.0.1:0".parse().unwrap()),
             relays: Vec::new(),
+            mesh: None,
         };
 
         // The neighbour: the valid bytes, a commit naming them, and where it

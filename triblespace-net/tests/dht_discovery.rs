@@ -71,6 +71,7 @@ async fn bring_up(
         provider_publication_budget,
         bind: None,
         relays: Vec::new(),
+        mesh: None,
     };
     let harness = triblespace_net::transport::iroh::bind_with_endpoint(endpoint).await;
     let (sender, receiver, wiring) = host::wire(id, authority.verifying_key());

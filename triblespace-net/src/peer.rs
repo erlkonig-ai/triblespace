@@ -39,7 +39,8 @@ use crate::landing::Land;
 use crate::protocol::RawHash;
 use crate::reconcile::{ReconcileStats, Reconciler, ReplicationMode};
 
-pub use crate::host::PeerConfig;
+pub use crate::host::{MeshPeerConfig, PeerConfig};
+pub use iroh_mesh::{Invite as MeshInvite, Scope as MeshScope};
 
 mod snapshot;
 pub use snapshot::{PeerGetError, PeerSnapshot};
@@ -1727,6 +1728,7 @@ mod tests {
             provider_publication_budget: Some(0),
             bind: None,
             relays: Vec::new(),
+            mesh: None,
         }
     }
 

@@ -127,6 +127,7 @@ fn bring_up(
             provider_publication_budget: Some(0),
             bind: None,
             relays: Vec::new(),
+            mesh: None,
         },
         wiring,
     ));

@@ -387,6 +387,7 @@ async fn two_keyed_authority_peers_sync_with_zero_ed25519_keys() {
             provider_publication_budget: Some(0),
             bind: None,
             relays: Vec::new(),
+            mesh: None,
         },
         wiring_a,
     ));
@@ -404,6 +405,7 @@ async fn two_keyed_authority_peers_sync_with_zero_ed25519_keys() {
             provider_publication_budget: Some(0),
             bind: None,
             relays: Vec::new(),
+            mesh: None,
         },
         wiring_b,
     ));
@@ -789,6 +791,7 @@ async fn keyed_derive_from_successor_source_replicates_to_cold_holder_and_reject
             provider_publication_budget: Some(0),
             bind: None,
             relays: Vec::new(),
+            mesh: None,
         },
         wiring_a,
     ));
@@ -806,6 +809,7 @@ async fn keyed_derive_from_successor_source_replicates_to_cold_holder_and_reject
             provider_publication_budget: Some(0),
             bind: None,
             relays: Vec::new(),
+            mesh: None,
         },
         wiring_b,
     ));

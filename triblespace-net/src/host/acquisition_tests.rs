@@ -1667,6 +1667,7 @@ async fn zero_announcement_budget_still_answers_resident_self_hints() {
                     provider_publication_budget: Some(0),
                     bind: None,
                     relays: Vec::new(),
+                    mesh: None,
                 },
                 wiring,
             ));

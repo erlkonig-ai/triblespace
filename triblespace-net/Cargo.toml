@@ -10,6 +10,7 @@ repository = "https://github.com/triblespace/triblespace-net"
 triblespace-core = { version = "0.47.1", path = "../triblespace-core", default-features = false }
 iroh = { version = "1.0", features = ["platform-verifier"] }
 iroh-base = "1.0"
+iroh-mesh = { git = "https://github.com/erlkonig-ai/iroh", rev = "41293408a2ffa13220481ce68cbda3ae8df2af7e", default-features = false }
 hex-literal = "1.0.0"
 # Source builds apply the tested 10ab7b32 root patch to this exact version.
 # Registry consumers intentionally receive upstream 0.19.1 without that patch.
