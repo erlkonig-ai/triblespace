@@ -498,7 +498,6 @@ struct Episode {
 pub struct Recorder {
     node_id: Id,
     node: Fragment,
-    node_published: bool,
     session: Id,
     episodes: PATCH<SUBJECT_KEY_LEN, IdentitySchema, Episode>,
 }
@@ -592,7 +591,6 @@ impl Recorder {
         Self {
             node_id,
             node,
-            node_published: false,
             session: genid().forget(),
             episodes: PATCH::new(),
         }
@@ -606,21 +604,22 @@ impl Recorder {
         Self {
             node_id,
             node,
-            node_published: false,
             session: genid().forget(),
             episodes: PATCH::new(),
         }
     }
 
     /// Record that the most recently constructed heartbeat fragment was durably
-    /// committed to the destination collection. Already-committed episodes and
-    /// the observer node entity are then referenced by ID alone on later
-    /// heartbeats instead of re-emitting all of their attributes every minute.
+    /// committed to the destination collection. Already-committed unchanged
+    /// episodes are then referenced by ID alone on later heartbeats instead of
+    /// re-emitting all of their attributes every minute. The single-trible
+    /// observer node entity (`self.node`) stays inline on every heartbeat so a
+    /// peer that receives a later report before an earlier one can still
+    /// identify the observer's endpoint without waiting for older commits.
     ///
     /// Call this only after the commit succeeds; if a commit fails, leave it
     /// uncalled so the next heartbeat re-emits the unpublished facts.
     pub fn confirm_published(&mut self) {
-        self.node_published = true;
         let unpublished: Vec<(SubjectKey, Episode)> = self
             .episodes
             .iter_entries_ordered()
@@ -753,14 +752,9 @@ impl Recorder {
                 }
             }
         }
-        let node = if self.node_published {
-            Fragment::new([self.node_id], triblespace_core::trible::TribleSet::new())
-        } else {
-            self.node.clone()
-        };
         Ok(entity! {
             metadata::tag: &KIND_REPORT,
-            attrs::node*: node,
+            attrs::node*: self.node.clone(),
             attrs::session: &self.session,
             metadata::created_at: created,
             attrs::condition*: current,
@@ -1494,6 +1488,39 @@ mod tests {
             d2.facts().len(),
             f2.facts().len()
         );
+        // Reading ONLY the later delta heartbeat (before union with d1) must
+        // still resolve the observer node's endpoint so partial-sync consumers
+        // never drop the observer.
+        let d2_endpoints: Vec<VerifyingKey> = find!(
+            ep: VerifyingKey,
+            pattern!(d2.facts(), [
+                { _?report @ metadata::tag: &KIND_REPORT, attrs::node: _?node },
+                { _?node @ attrs::endpoint: ?ep },
+            ])
+        )
+        .collect();
+        assert_eq!(d2_endpoints, vec![endpoint]);
+
+        // Verify the same later-only endpoint visibility for keyed recorders.
+        let keyed_principal = Principal::new([0xA5; 32]);
+        let mut keyed_rec = Recorder::new_keyed(keyed_principal);
+        let _k1 = keyed_rec
+            .record_measurements(at, measurements_at(1))
+            .unwrap();
+        keyed_rec.confirm_published();
+        let k2 = keyed_rec
+            .record_measurements(at + 60.0, measurements_at(1))
+            .unwrap();
+        let k2_principals: Vec<Principal> = find!(
+            key: Principal,
+            pattern!(k2.facts(), [
+                { _?report @ metadata::tag: &KIND_REPORT, attrs::node: _?node },
+                { _?node @ attrs::endpoint_key: ?key },
+            ])
+        )
+        .collect();
+        assert_eq!(k2_principals, vec![keyed_principal]);
+
         let mut full_union = f1.facts().clone();
         full_union += f2.facts().clone();
         let mut delta_union = d1.facts().clone();
