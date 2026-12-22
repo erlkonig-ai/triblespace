@@ -645,6 +645,8 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
         let mut total_net_new = 0usize;
         let mut total_missing = 0usize;
         let mut unadmitted_total = 0usize;
+        let mut source_unavailable_total = 0usize;
+        let mut source_undecided_total = 0usize;
         let mut cross_name = Vec::new();
         let mut inadmissible = Vec::new();
         let mut undecidable = Vec::new();
@@ -665,6 +667,8 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
                 Admission::Unknown(_) => undecidable.push(group.target),
             }
             unadmitted_total += survey.unadmitted().len();
+            source_unavailable_total += survey.source_unavailable();
+            source_undecided_total += survey.source_undecided().len();
             surveys.push((survey, signer_admitted));
         }
 
@@ -762,6 +766,13 @@ pub fn run_adopt(args: AdoptArgs) -> Result<()> {
                     inadmissible.len()
                 );
             }
+        }
+        if source_unavailable_total > 0 || source_undecided_total > 0 {
+            bail!(
+                "source evidence is incomplete ({source_unavailable_total} keyed commit(s) \
+                 awaiting key/signature blobs, {source_undecided_total} pair(s) with undecided \
+                 writer admission). Nothing was signed; finish syncing evidence and re-run"
+            );
         }
         if unadmitted_total > 0 && !args.carry_unadmitted && !args.skip_unadmitted {
             bail!(
@@ -1056,14 +1067,25 @@ fn report_adopted(
             missing_unadmitted.len()
         );
     }
-    if missing_admitted.is_empty() {
+    let source_unavailable = survey.source_unavailable();
+    let source_undecided = survey.source_undecided();
+    if source_unavailable > 0 || !source_undecided.is_empty() {
+        println!(
+            "  INCOMPLETE SOURCE EVIDENCE: {source_unavailable} keyed commit(s) awaiting \
+             key/signature blobs, {} pair(s) with undecided writer admission. Cannot prove \
+             completeness until source evidence finishes syncing.",
+            source_undecided.len()
+        );
+    }
+    let unresolved = missing_admitted.len() + source_unavailable + source_undecided.len();
+    if unresolved == 0 {
         println!(
             "complete: all {} content pair(s) these {} source(s) admit are committed to the target",
             survey.carried(Scope::Admitted).len(),
             survey.sources().len()
         );
     }
-    Ok(missing_admitted.len())
+    Ok(unresolved)
 }
 
 /// How many collections hold commits under a name this build cannot read.

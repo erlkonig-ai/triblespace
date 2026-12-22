@@ -59,16 +59,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use crate::blob::encodings::simplearchive::SimpleArchive;
+use crate::capability::{CapabilityResource, QuorumOutcome};
 use crate::inline::encodings::hash::Handle;
 use crate::inline::Inline;
 use crate::repo::pile::{PileFile, SuccessorWriteError};
 use crate::repo::{
-    BlobStoreGet, BlobStoreMeta, CapabilityProofRead, KeyedCommitRead, StoreSnapshot,
+    BlobStoreGet, BlobStoreMeta, CapabilityProofRead, KeyedCommitRead, KeyedProofRead,
+    StoreSnapshot,
 };
 use crate::signing::{Signer, SigningPublicKey};
+use crate::trible::TribleSet;
 
 use super::discovery::CollectionDiscoveryError;
 use super::records::{CollectionCommit, CollectionRecordFingerprint, KeyedCommitVerificationError};
+use super::successor::decide_keyed_writer;
 use super::{
     Collection, CollectionData, CollectionHandle, CollectionRead, CollectionRecord,
     CollectionRecordSelector, CollectionStore,
@@ -106,10 +110,12 @@ pub struct SourceSurvey {
     handle: CollectionHandle,
     admitted: BTreeSet<CommitPair>,
     unadmitted: BTreeSet<CommitPair>,
+    undecided: BTreeSet<CommitPair>,
     policy_readable: bool,
     authors: usize,
     admitted_authors: usize,
     invalid: usize,
+    unavailable: usize,
     other_records: usize,
 }
 
@@ -130,6 +136,13 @@ impl SourceSurvey {
     /// makes them admitted content of the target, signed by the target's key.
     pub fn unadmitted(&self) -> &BTreeSet<CommitPair> {
         &self.unadmitted
+    }
+
+    /// Keyed content pairs whose signature verified, with no admitted author
+    /// yet and at least one author whose admission could not be decided from
+    /// resident evidence (missing proof or descriptor blobs).
+    pub fn undecided(&self) -> &BTreeSet<CommitPair> {
+        &self.undecided
     }
 
     /// Whether this build could read the source descriptor's WRITE policy.
@@ -158,6 +171,12 @@ impl SourceSurvey {
         self.invalid
     }
 
+    /// Keyed commits in this source whose detached key or signature blob was
+    /// not resident when surveyed.
+    pub fn unavailable_signatures(&self) -> usize {
+        self.unavailable
+    }
+
     /// Records of this source that are not COMMITs.
     ///
     /// MERGE and DERIVE records are equations *about* a collection's own
@@ -170,14 +189,14 @@ impl SourceSurvey {
 
     /// Distinct content pairs committed to this source, admitted or not.
     pub fn pairs(&self) -> usize {
-        self.admitted.len() + self.unadmitted.len()
+        self.admitted.len() + self.unadmitted.len() + self.undecided.len()
     }
 
     /// The content this source offers under `scope`.
     pub fn content(&self, scope: Scope) -> impl Iterator<Item = &CommitPair> {
         let unadmitted = match scope {
             Scope::Admitted => None,
-            Scope::All => Some(self.unadmitted.iter()),
+            Scope::All => Some(self.unadmitted.iter().chain(self.undecided.iter())),
         };
         self.admitted.iter().chain(unadmitted.into_iter().flatten())
     }
@@ -382,6 +401,27 @@ impl MigrationSurvey {
             .flat_map(|source| source.unadmitted().iter())
             .copied()
             .collect()
+    }
+
+    /// Keyed content pairs in the sources whose admission could not be decided
+    /// from resident evidence (and which no other source already admits).
+    pub fn source_undecided(&self) -> BTreeSet<CommitPair> {
+        let admitted: BTreeSet<CommitPair> = self
+            .sources
+            .iter()
+            .flat_map(|source| source.admitted.iter().copied())
+            .collect();
+        self.sources
+            .iter()
+            .flat_map(|source| source.undecided.iter().copied())
+            .filter(|pair| !admitted.contains(pair))
+            .collect()
+    }
+
+    /// Total keyed commits across all sources whose detached key or signature
+    /// blob was not resident when surveyed.
+    pub fn source_unavailable(&self) -> usize {
+        self.sources.iter().map(|source| source.unavailable).sum()
     }
 }
 
@@ -592,10 +632,12 @@ where
             handle: source,
             admitted,
             unadmitted,
+            undecided: BTreeSet::new(),
             policy_readable,
             authors: authors.len(),
             admitted_authors: admitted_authors.len(),
             invalid: invalid.remove(&source).unwrap_or_default(),
+            unavailable: 0,
             other_records: other.remove(&source).unwrap_or_default(),
         });
     }
@@ -659,18 +701,22 @@ impl<R: std::fmt::Debug, K: std::fmt::Display> std::fmt::Display for KeyedSurvey
     }
 }
 
-/// [`survey`], with the target's keyed claims counted as held content.
+/// [`survey`], extended to read keyed ML-DSA-44 claims from BOTH `sources`
+/// and `target`.
 ///
-/// A keyed claim holds its pair when its signature verifies against the key
-/// and signature blobs the snapshot holds; one that does not verify asserts
-/// nothing and is counted with [`MigrationSurvey::target_invalid_signatures`].
-/// A claim whose key or signature blob is not resident is neither: it is
-/// undecided ([`MigrationSurvey::undecided`] when it is the signer's own,
+/// Supports legacy-to-keyed migration AND keyed-to-keyed consolidation (for
+/// example merging several keyed workspace collections into one). A keyed
+/// claim holds its pair when its signature verifies against the key and
+/// signature blobs the snapshot holds; one that does not verify asserts
+/// nothing and is counted with [`SourceSurvey::invalid_signatures`] /
+/// [`MigrationSurvey::target_invalid_signatures`]. A claim whose key or
+/// signature blob is not resident is neither: on a source it is counted in
+/// [`SourceSurvey::unavailable_signatures`], and on the target it is undecided
+/// ([`MigrationSurvey::undecided`] when it is the signer's own,
 /// [`MigrationSurvey::target_unavailable`] otherwise).
 /// Holding is not admission, exactly as for the legacy target records.
 /// `signer` is the adopter's key handle: [`MigrationSurvey::net_new`] is then
 /// what it has not signed yet, and the only pairs a resumed carry may sign.
-/// Sources are read as [`survey`] reads them.
 pub fn survey_keyed<S>(
     snapshot: &S,
     sources: &[CollectionHandle],
@@ -678,12 +724,96 @@ pub fn survey_keyed<S>(
     signer: Option<KeyedSigner>,
 ) -> Result<MigrationSurvey, KeyedSurveyError<S::RecordsError, S::KeyedCommitsError>>
 where
-    S: CollectionRead + StoreSnapshot + BlobStoreGet + CapabilityProofRead + KeyedCommitRead,
+    S: CollectionRead
+        + StoreSnapshot
+        + BlobStoreGet
+        + CapabilityProofRead
+        + KeyedCommitRead
+        + KeyedProofRead<KeyedProofsError = S::KeyedCommitsError>,
 {
     let mut survey = survey(snapshot, sources, target, None).map_err(KeyedSurveyError::Records)?;
     survey.keyed_signer = signer;
+    read_keyed_sources(snapshot, &mut survey).map_err(KeyedSurveyError::KeyedCommits)?;
     read_keyed_target(snapshot, target, &mut survey).map_err(KeyedSurveyError::KeyedCommits)?;
     Ok(survey)
+}
+
+/// Merge keyed COMMIT claims from every source into `survey.sources`.
+fn read_keyed_sources<S>(
+    snapshot: &S,
+    survey: &mut MigrationSurvey,
+) -> Result<(), S::KeyedCommitsError>
+where
+    S: BlobStoreGet + KeyedCommitRead + KeyedProofRead<KeyedProofsError = S::KeyedCommitsError>,
+{
+    for source in &mut survey.sources {
+        let commits = snapshot.keyed_commits(source.handle)?;
+        if commits.is_empty() {
+            continue;
+        }
+        if snapshot
+            .get::<TribleSet, SimpleArchive>(source.handle)
+            .is_ok()
+        {
+            source.policy_readable = true;
+        }
+        let mut keyed_content: BTreeMap<CommitPair, BTreeSet<KeyedSigner>> = BTreeMap::new();
+        for commit in commits {
+            let pair = (commit.data(), commit.metadata());
+            match commit.verify(snapshot) {
+                Ok(()) => {
+                    keyed_content
+                        .entry(pair)
+                        .or_default()
+                        .insert(commit.public_key());
+                }
+                Err(
+                    KeyedCommitVerificationError::KeyUnavailable
+                    | KeyedCommitVerificationError::SignatureUnavailable,
+                ) => {
+                    source.unavailable += 1;
+                }
+                Err(_) => {
+                    source.invalid += 1;
+                }
+            }
+        }
+        let authors: BTreeSet<KeyedSigner> = keyed_content.values().flatten().copied().collect();
+        let proofs = snapshot.keyed_proofs(CapabilityResource::from(source.handle))?;
+        let mut admitted_authors: BTreeSet<KeyedSigner> = BTreeSet::new();
+        let mut undecided_authors: BTreeSet<KeyedSigner> = BTreeSet::new();
+        for &author in &authors {
+            match decide_keyed_writer(snapshot, source.handle, author, &proofs) {
+                QuorumOutcome::Met => {
+                    admitted_authors.insert(author);
+                }
+                QuorumOutcome::Undefined(_) => {
+                    undecided_authors.insert(author);
+                }
+                _ => {}
+            }
+        }
+        source.authors += authors.len();
+        source.admitted_authors += admitted_authors.len();
+        for (pair, asserted_by) in keyed_content {
+            if asserted_by.iter().any(|key| admitted_authors.contains(key)) {
+                source.admitted.insert(pair);
+                source.unadmitted.remove(&pair);
+                source.undecided.remove(&pair);
+            } else if !source.admitted.contains(&pair) {
+                if asserted_by
+                    .iter()
+                    .any(|key| undecided_authors.contains(key))
+                {
+                    source.undecided.insert(pair);
+                    source.unadmitted.remove(&pair);
+                } else if !source.undecided.contains(&pair) {
+                    source.unadmitted.insert(pair);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Count the target's keyed claims into `survey`.

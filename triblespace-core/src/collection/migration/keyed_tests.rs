@@ -555,3 +555,133 @@ fn a_pair_held_only_by_another_signer_keeps_the_adoption_incomplete() {
     assert!(survey.outstanding(Scope::Admitted).is_empty());
     pile.close().unwrap();
 }
+
+/// Keyed-to-keyed multi-source consolidation: `survey_keyed` reads keyed
+/// ML-DSA-44 COMMITs from multiple keyed sources, separates admitted vs
+/// unadmitted vs unavailable-signature claims, carries admitted content from
+/// all sources into one consolidated target, and proves `missing == 0`.
+#[test]
+fn survey_keyed_carries_multi_source_keyed_commits_and_catches_unadmitted_and_missing_evidence() {
+    use crate::capability::keyed::KeyedCapabilityProof;
+    use crate::capability::CapabilityResource;
+    use crate::collection::records::KeyedCommit;
+    use crate::repo::{BlobStorePut, KeyedCommitStore, KeyedProofStore};
+    use crate::signing::{SigningPublicKey, SigningSignature};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyed-to-keyed-adopt.pile");
+    std::fs::File::create(&path).unwrap();
+
+    let root = Signer::ml_dsa_44_from_seed(&[0x31; 32]).unwrap();
+    let delegate = Signer::ml_dsa_44_from_seed(&[0x32; 32]).unwrap();
+    let outsider = Signer::ml_dsa_44_from_seed(&[0x33; 32]).unwrap();
+    let root_key = root.public_key().get_handle();
+
+    let mut pile = Pile::open_as_keyed(&path, root_key).unwrap();
+    let binding = quorum_binding(write_definition(), [root.public_key()], 1).unwrap();
+    let src_goals = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "goals",
+            binding.clone(),
+        ))
+        .unwrap();
+    let src_relations = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "relations",
+            binding.clone(),
+        ))
+        .unwrap();
+    let target = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "work", binding,
+        ))
+        .unwrap();
+
+    // Grant delegate WRITE on src_relations only.
+    pile.put::<SigningPublicKey, _>(delegate.public_key())
+        .unwrap();
+    pile.put::<SigningPublicKey, _>(outsider.public_key())
+        .unwrap();
+    let cap_handle = pile
+        .put::<SimpleArchive, _>(write_definition().facts().clone().to_blob())
+        .unwrap();
+    let (proof, proof_sig) = KeyedCapabilityProof::new(
+        CapabilityResource::from(src_relations.handle()),
+        &root,
+        cap_handle,
+        delegate.public_key().get_handle(),
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(proof_sig).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+
+    let g1 = row(0x11);
+    let g_outsider = row(0x12);
+    let r1 = row(0x21);
+    let r_del = row(0x22);
+    let p_g1 = pair_of(&g1);
+    let p_g_outsider = pair_of(&g_outsider);
+    let p_r1 = pair_of(&r1);
+    let p_r_del = pair_of(&r_del);
+
+    pile.commit_keyed(src_goals, &root, g1).unwrap();
+    pile.commit_keyed(src_goals, &outsider, g_outsider).unwrap();
+    pile.commit_keyed(src_relations, &root, r1).unwrap();
+    pile.commit_keyed(src_relations, &delegate, r_del).unwrap();
+
+    // Also append a keyed commit on src_goals whose signature blob is NOT resident yet.
+    let g_missing = row(0x13);
+    let p_g_missing = pair_of(&g_missing);
+    let (missing_data, missing_meta) =
+        crate::collection::PreparedCollectionCommit::from_fragment(g_missing)
+            .store_dependencies(&mut pile)
+            .unwrap();
+    let (missing_commit, _key_blob, missing_sig) =
+        KeyedCommit::sign(&root, src_goals.handle(), missing_data, missing_meta).unwrap();
+    pile.insert_keyed_commit(&missing_commit).unwrap();
+
+    // Survey before missing_sig arrives: sees 3 admitted pairs, 1 unadmitted, 1 unavailable sig.
+    let sources = [src_goals.handle(), src_relations.handle()];
+    let snap = pile.snapshot().unwrap();
+    let s1 = survey_keyed(&snap, &sources, target.handle(), Some(root_key)).unwrap();
+    assert_eq!(s1.source_unavailable(), 1);
+    assert!(s1.source_undecided().is_empty());
+    assert_eq!(
+        s1.missing(Scope::Admitted),
+        BTreeSet::from([p_g1, p_r1, p_r_del])
+    );
+    assert_eq!(s1.unadmitted(), BTreeSet::from([p_g_outsider]));
+    assert!(s1.sources().iter().all(|s| s.policy_readable()));
+    drop(snap);
+
+    // Land the missing signature blob: now all 4 admitted pairs appear and source_unavailable == 0.
+    pile.put::<SigningSignature, _>(missing_sig).unwrap();
+    let snap = pile.snapshot().unwrap();
+    let s2 = survey_keyed(&snap, &sources, target.handle(), Some(root_key)).unwrap();
+    assert_eq!(s2.source_unavailable(), 0);
+    assert_eq!(
+        s2.net_new(Scope::Admitted),
+        BTreeSet::from([p_g1, p_g_missing, p_r1, p_r_del])
+    );
+    drop(snap);
+
+    // Carry all admitted pairs from both keyed sources into the single target collection.
+    let carried = carry_keyed(
+        &mut pile,
+        target.handle(),
+        &root,
+        &s2.net_new(Scope::Admitted),
+    )
+    .unwrap();
+    assert_eq!(carried, 4);
+
+    // Re-survey proves completeness (0 missing, 0 net_new, 0 outstanding) and idempotency.
+    let snap = pile.snapshot().unwrap();
+    let s3 = survey_keyed(&snap, &sources, target.handle(), Some(root_key)).unwrap();
+    assert!(s3.missing(Scope::Admitted).is_empty());
+    assert!(s3.net_new(Scope::Admitted).is_empty());
+    assert!(s3.outstanding(Scope::Admitted).is_empty());
+    assert_eq!(s3.target_pairs(), 4);
+    drop(snap);
+    pile.close().unwrap();
+}
