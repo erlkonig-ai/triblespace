@@ -1067,6 +1067,7 @@ fn run_sync(
                             peer.store().commit_keyed_fragment(collection, key, fragment)?;
                         }
                     }
+                    recorder.confirm_published();
                     next_health = std::time::Instant::now() + REPORT_EVERY;
                 }
             }

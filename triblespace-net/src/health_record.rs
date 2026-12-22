@@ -480,19 +480,25 @@ fn subject_key(
 
 #[derive(Clone)]
 struct Episode {
+    id: Id,
     state: State,
     alert: bool,
     recovered: bool,
     started_at: Inline<inlineencodings::NsTAIInterval>,
     evidence: Evidence,
-    facts: Fragment,
+    /// Full episode facts until the caller confirms publication via
+    /// [`Recorder::confirm_published`]; `None` once durably committed so
+    /// subsequent unchanged heartbeats emit only the 64-byte `condition` link.
+    facts: Option<Fragment>,
 }
 
 /// Turns a process's own observations into facts. Only unchanged condition
 /// episodes are retained in memory, so periodic heartbeats do not generate a
 /// new Orient alert each time. Nothing is reconstructed into a shadow catalog.
 pub struct Recorder {
+    node_id: Id,
     node: Fragment,
+    node_published: bool,
     session: Id,
     episodes: PATCH<SUBJECT_KEY_LEN, IdentitySchema, Episode>,
 }
@@ -581,8 +587,12 @@ pub fn keyed_writer_is_admitted<S: BlobStoreGet + KeyedProofRead>(
 
 impl Recorder {
     pub fn new(endpoint: VerifyingKey) -> Self {
+        let node = entity! { attrs::endpoint: endpoint };
+        let node_id = node.root().expect("node entity has one root");
         Self {
-            node: entity! { attrs::endpoint: endpoint },
+            node_id,
+            node,
+            node_published: false,
             session: genid().forget(),
             episodes: PATCH::new(),
         }
@@ -591,10 +601,38 @@ impl Recorder {
     /// A recorder whose observer node is identified by its keyed signing-key
     /// handle ([`attrs::endpoint_key`]).
     pub fn new_keyed(endpoint: Principal) -> Self {
+        let node = entity! { attrs::endpoint_key: endpoint };
+        let node_id = node.root().expect("node entity has one root");
         Self {
-            node: entity! { attrs::endpoint_key: endpoint },
+            node_id,
+            node,
+            node_published: false,
             session: genid().forget(),
             episodes: PATCH::new(),
+        }
+    }
+
+    /// Record that the most recently constructed heartbeat fragment was durably
+    /// committed to the destination collection. Already-committed episodes and
+    /// the observer node entity are then referenced by ID alone on later
+    /// heartbeats instead of re-emitting all of their attributes every minute.
+    ///
+    /// Call this only after the commit succeeds; if a commit fails, leave it
+    /// uncalled so the next heartbeat re-emits the unpublished facts.
+    pub fn confirm_published(&mut self) {
+        self.node_published = true;
+        let unpublished: Vec<(SubjectKey, Episode)> = self
+            .episodes
+            .iter_entries_ordered()
+            .filter(|(_, episode)| episode.facts.is_some())
+            .map(|(key, episode)| {
+                let mut settled = episode.clone();
+                settled.facts = None;
+                (*key, settled)
+            })
+            .collect();
+        for (key, settled) in unpublished {
+            self.episodes.replace(&Entry::with_value(&key, settled));
         }
     }
 
@@ -665,35 +703,38 @@ impl Recorder {
                         condition.alert.then_some(KIND_ALERT),
                         recovered.then_some(KIND_RECOVERED),
                     ];
+                    let facts = entity! {
+                        metadata::tag*: tags.into_iter().flatten(),
+                        attrs::node: self.node_id,
+                        attrs::session: &self.session,
+                        attrs::collection?: condition.collection,
+                        attrs::peer?: condition.peer.map(Principal::new),
+                        attrs::state: &condition.state.tag(),
+                        attrs::resident_blobs?: evidence.resident_blobs,
+                        attrs::local_records?: evidence.local_records,
+                        attrs::local_authorizations?: evidence.local_authorizations,
+                        attrs::remote_records?: evidence.remote_records,
+                        attrs::remote_authorizations?: evidence.remote_authorizations,
+                        attrs::publication_keys?: evidence.publication_keys,
+                        attrs::publication_startup_pending?: evidence.publication_startup_pending,
+                        attrs::publication_incremental_pending?: evidence.publication_incremental_pending,
+                        attrs::publication_renewal_remaining?: evidence.publication_renewal_remaining,
+                        attrs::publication_in_flight?: evidence.publication_in_flight,
+                        attrs::publication_attempts?: evidence.publication_attempts,
+                        attrs::publication_acknowledged?: evidence.publication_acknowledged,
+                        attrs::publication_rejected?: evidence.publication_rejected,
+                        attrs::publication_unavailable?: evidence.publication_unavailable,
+                        metadata::started_at: started_at,
+                    };
+                    let id = facts.root().expect("condition entity has one root");
                     Episode {
+                        id,
                         state: condition.state,
                         alert: condition.alert,
                         recovered,
                         started_at,
                         evidence: evidence.clone(),
-                        facts: entity! {
-                            metadata::tag*: tags.into_iter().flatten(),
-                            attrs::node*: self.node.clone(),
-                            attrs::session: &self.session,
-                            attrs::collection?: condition.collection,
-                            attrs::peer?: condition.peer.map(Principal::new),
-                            attrs::state: &condition.state.tag(),
-                            attrs::resident_blobs?: evidence.resident_blobs,
-                            attrs::local_records?: evidence.local_records,
-                            attrs::local_authorizations?: evidence.local_authorizations,
-                            attrs::remote_records?: evidence.remote_records,
-                            attrs::remote_authorizations?: evidence.remote_authorizations,
-                            attrs::publication_keys?: evidence.publication_keys,
-                            attrs::publication_startup_pending?: evidence.publication_startup_pending,
-                            attrs::publication_incremental_pending?: evidence.publication_incremental_pending,
-                            attrs::publication_renewal_remaining?: evidence.publication_renewal_remaining,
-                            attrs::publication_in_flight?: evidence.publication_in_flight,
-                            attrs::publication_attempts?: evidence.publication_attempts,
-                            attrs::publication_acknowledged?: evidence.publication_acknowledged,
-                            attrs::publication_rejected?: evidence.publication_rejected,
-                            attrs::publication_unavailable?: evidence.publication_unavailable,
-                            metadata::started_at: started_at,
-                        },
+                        facts: Some(facts),
                     }
                 }
             };
@@ -702,11 +743,24 @@ impl Recorder {
         self.episodes = next;
         let mut current = Fragment::empty();
         for (_, episode) in self.episodes.iter_entries_ordered() {
-            current += episode.facts.clone();
+            match &episode.facts {
+                Some(facts) => current += facts.clone(),
+                None => {
+                    current += Fragment::new(
+                        [episode.id],
+                        triblespace_core::trible::TribleSet::new(),
+                    );
+                }
+            }
         }
+        let node = if self.node_published {
+            Fragment::new([self.node_id], triblespace_core::trible::TribleSet::new())
+        } else {
+            self.node.clone()
+        };
         Ok(entity! {
             metadata::tag: &KIND_REPORT,
-            attrs::node*: self.node.clone(),
+            attrs::node*: node,
             attrs::session: &self.session,
             metadata::created_at: created,
             attrs::condition*: current,
@@ -1372,5 +1426,99 @@ mod tests {
             started(&recovered, recovered_id),
             started(&changed, changed_id)
         );
+    }
+
+    #[test]
+    fn confirm_published_omits_unchanged_episode_facts_with_identical_union_and_report_id() {
+        let endpoint = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key();
+        let at = Epoch::from_unix_seconds(1_700_000_000.0);
+        let measurements_at = |changed_count: u64| {
+            (0..20u8)
+                .map(|i| {
+                    let mut raw = [0u8; 32];
+                    raw[0] = i + 1;
+                    Measurement {
+                        condition: Condition {
+                            component: Component::Collection,
+                            collection: Some(CollectionHandle::new(raw)),
+                            peer: Some([i + 100; 32]),
+                            state: State::Current,
+                            alert: false,
+                        },
+                        evidence: Evidence {
+                            local_records: Some(if i == 0 { changed_count } else { 42 }),
+                            local_authorizations: Some(3),
+                            remote_records: Some(42),
+                            remote_authorizations: Some(3),
+                            ..Evidence::default()
+                        },
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Reference recorder (never confirms publication -> re-emits full facts every tick).
+        let mut full_rec = Recorder::new(endpoint);
+        let mut delta_rec = Recorder::new(endpoint);
+        // Align sessions so report IDs and unions are directly comparable.
+        delta_rec.session = full_rec.session;
+
+        let f1 = full_rec.record_measurements(at, measurements_at(1)).unwrap();
+        let d1 = delta_rec.record_measurements(at, measurements_at(1)).unwrap();
+        assert_eq!(d1.facts(), f1.facts());
+        assert_eq!(d1.root(), f1.root());
+
+        // Without confirm_published (simulating a failed commit), the next tick
+        // still emits full facts so nothing can dangle.
+        let f_retry = full_rec
+            .record_measurements(at + 30.0, measurements_at(1))
+            .unwrap();
+        let d_retry = delta_rec
+            .record_measurements(at + 30.0, measurements_at(1))
+            .unwrap();
+        assert_eq!(d_retry.facts(), f_retry.facts());
+
+        // After confirming publication, an unchanged tick emits only the report
+        // metadata + one `condition` link per episode (no redundant episode facts).
+        delta_rec.confirm_published();
+        let f2 = full_rec
+            .record_measurements(at + 60.0, measurements_at(1))
+            .unwrap();
+        let d2 = delta_rec
+            .record_measurements(at + 60.0, measurements_at(1))
+            .unwrap();
+        assert_eq!(d2.root(), f2.root());
+        assert!(
+            d2.facts().len() * 5 < f2.facts().len(),
+            "expected >5x fewer tribles on unchanged heartbeat: delta={} full={}",
+            d2.facts().len(),
+            f2.facts().len()
+        );
+        let mut full_union = f1.facts().clone();
+        full_union += f2.facts().clone();
+        let mut delta_union = d1.facts().clone();
+        delta_union += d2.facts().clone();
+        assert_eq!(delta_union, full_union);
+
+        // When 1 of 20 episodes changes, only that 1 episode's facts are emitted
+        // alongside ID references for the 19 unchanged episodes, and the union
+        // stays trible-for-trible identical.
+        delta_rec.confirm_published();
+        let f3 = full_rec
+            .record_measurements(at + 120.0, measurements_at(2))
+            .unwrap();
+        let d3 = delta_rec
+            .record_measurements(at + 120.0, measurements_at(2))
+            .unwrap();
+        assert_eq!(d3.root(), f3.root());
+        assert!(
+            d3.facts().len() * 4 < f3.facts().len(),
+            "expected >4x fewer tribles with 1/20 changed: delta={} full={}",
+            d3.facts().len(),
+            f3.facts().len()
+        );
+        full_union += f3.facts().clone();
+        delta_union += d3.facts().clone();
+        assert_eq!(delta_union, full_union);
     }
 }
