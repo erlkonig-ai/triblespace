@@ -55,7 +55,8 @@ use crate::signing::{Signer, SigningPublicKey};
 use crate::trible::{Fragment, TribleSet};
 
 use super::{
-    sync_address, sync_collection, sync_selected, ConfigReadError, CONFIG_COLLECTION_NAME,
+    maintain_collection, maintain_selected, sync_address, sync_collection, sync_selected,
+    ConfigReadError, CONFIG_COLLECTION_NAME,
 };
 
 attributes! {
@@ -186,6 +187,53 @@ where
     let state = entity! { &genid() @
         sync_collection: collection,
         sync_selected: selected,
+        metadata::supersedes*: heads,
+    };
+    store
+        .commit_keyed_fragment(config, signer, state)
+        .map(|_| ())
+        .map_err(KeyedSelectionWriteError::Commit)
+}
+
+/// Select or unselect the attached collection `target` for maintenance on
+/// this node, in the keyed `config`, superseding every head.
+///
+/// The twin of [`write_keyed_sync_selection`] over
+/// [`super::maintain_collection`]: a fresh id, every head nothing supersedes
+/// superseded, committed as a keyed COMMIT signed by `signer`.
+pub fn write_keyed_maintenance_selection<S>(
+    store: &mut S,
+    config: Collection<SimpleArchive>,
+    signer: &Signer,
+    target: CollectionHandle,
+    selected: bool,
+) -> Result<
+    (),
+    KeyedSelectionWriteError<
+        <S as SnapshotSource>::SnapshotError,
+        <<S as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>,
+        <S as BlobStorePut>::PutError,
+        <S as KeyedCommitStore>::KeyedCommitInsertError,
+    >,
+>
+where
+    S: SnapshotSource + BlobStorePut + KeyedCommitStore,
+    <S as SnapshotSource>::Snapshot: StoreRead,
+{
+    let facts = read_config(store, config)?;
+    let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+    let heads: BTreeSet<Id> = find!(
+        state: Id,
+        and!(
+            pattern!(&facts, [{ ?state @ maintain_collection: target }]),
+            maximal(state, &order),
+        )
+    )
+    .collect();
+
+    let state = entity! { &genid() @
+        maintain_collection: target,
+        maintain_selected: selected,
         metadata::supersedes*: heads,
     };
     store
