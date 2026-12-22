@@ -334,9 +334,77 @@ impl iroh::protocol::ProtocolHandler for ForwardHandler {
 /// relay selection and address publication continue in iroh's background
 /// tasks after this function returns.
 ///
+/// Provenance label for addresses suggested by [`ConfiguredRelayLookup`].
+const CONFIGURED_RELAY_PROVENANCE: &str = "configured-relay";
+
+/// Fallback address lookup that tries this node's configured relays for any
+/// remote endpoint handle, alongside OS DNS-SD and learned direct addresses.
+///
+/// When two peers share a configured relay (for example
+/// `https://bootstrap.erlkonig.ai`) and have no usable local route — no OS
+/// DNS-SD daemon, different networks, or client-isolated Wi-Fi — iroh can
+/// still dial by bare handle through the shared relay and upgrade to a direct
+/// path whenever one becomes reachable.
+#[derive(Clone, Debug)]
+struct ConfiguredRelayLookup {
+    local: EndpointId,
+    relays: Vec<iroh::RelayUrl>,
+}
+
+impl ConfiguredRelayLookup {
+    fn new(local: EndpointId, relays: &[iroh::RelayUrl]) -> Self {
+        let mut deduped = Vec::with_capacity(relays.len());
+        for url in relays {
+            if !deduped.contains(url) {
+                deduped.push(url.clone());
+            }
+        }
+        Self {
+            local,
+            relays: deduped,
+        }
+    }
+}
+
+impl iroh::address_lookup::AddressLookup for ConfiguredRelayLookup {
+    fn publish(&self, _data: &iroh::address_lookup::EndpointData) {}
+
+    fn resolve(
+        &self,
+        id: EndpointId,
+    ) -> Option<
+        futures::stream::BoxStream<
+            'static,
+            Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
+        >,
+    > {
+        if id == self.local || self.relays.is_empty() {
+            return None;
+        }
+        let addr = EndpointAddr::from_parts(
+            id,
+            self.relays
+                .iter()
+                .cloned()
+                .map(iroh_base::TransportAddr::Relay),
+        );
+        let item = iroh::address_lookup::Item::new(
+            iroh::address_lookup::EndpointInfo::from(addr),
+            CONFIGURED_RELAY_PROVENANCE,
+            None,
+        );
+        Some(Box::pin(futures::stream::once(async move { Ok(item) })))
+    }
+}
+
 /// Peers on local networks find this endpoint through the OS DNS-SD daemon
-/// ([`dnssd`]) when it listens on every interface.
-async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<iroh::Endpoint> {
+/// ([`dnssd`]) when it listens on every interface, and peers sharing any
+/// configured relay can dial each other by handle through
+/// [`ConfiguredRelayLookup`] even when no local route exists.
+async fn bind_n0_endpoint(
+    builder: iroh::endpoint::Builder,
+    relays: &[iroh::RelayUrl],
+) -> anyhow::Result<iroh::Endpoint> {
     let ep = builder
         .bind()
         .await
@@ -344,6 +412,9 @@ async fn bind_n0_endpoint(builder: iroh::endpoint::Builder) -> anyhow::Result<ir
 
     if let Ok(lookups) = ep.address_lookup() {
         lookups.add(dnssd::OsDnsSd::start(ep.id(), &ep.bound_sockets()));
+        if !relays.is_empty() {
+            lookups.add(ConfiguredRelayLookup::new(ep.id(), relays));
+        }
     }
     Ok(ep)
 }
@@ -423,7 +494,7 @@ pub async fn bind(
             .bind_addr(addr)
             .map_err(|error| anyhow::anyhow!("iroh bind address {addr}: {error}"))?;
     }
-    let ep = bind_n0_endpoint(builder).await?;
+    let ep = bind_n0_endpoint(builder, &config.relays).await?;
     Ok(bind_with_endpoint(ep).await)
 }
 
@@ -960,5 +1031,205 @@ mod tests {
 
         conn.close(0u32.into(), b"probe ok");
         ep.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configured_relay_lookup_skips_self_and_empty_and_deduplicates() {
+        use iroh::address_lookup::AddressLookup as _;
+
+        let local = EndpointId::from_raw([0x11; 32]);
+        let remote = EndpointId::from_raw([0x22; 32]);
+        let a: iroh::RelayUrl = "https://relay-a.example.org".parse().unwrap();
+        let b: iroh::RelayUrl = "https://relay-b.example.org".parse().unwrap();
+
+        let empty = ConfiguredRelayLookup::new(local, &[]);
+        assert!(empty.resolve(remote).is_none());
+
+        let lookup = ConfiguredRelayLookup::new(local, &[a.clone(), b.clone(), a.clone()]);
+        assert!(lookup.resolve(local).is_none());
+
+        let mut stream = lookup.resolve(remote).expect("remote resolves");
+        let item = stream
+            .next()
+            .await
+            .expect("one item")
+            .expect("no lookup error");
+        assert_eq!(item.provenance(), CONFIGURED_RELAY_PROVENANCE);
+        assert_eq!(item.endpoint_id(), remote);
+        let urls: Vec<iroh::RelayUrl> = item.relay_urls().cloned().collect();
+        assert_eq!(urls.len(), 2);
+        assert!(urls.contains(&a));
+        assert!(urls.contains(&b));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cold_dial_by_bare_handle_reaches_peer_through_configured_relay_without_learn() {
+        let (_map, url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let relays = vec![url.clone()];
+        let make = |byte: u8| {
+            let relays = relays.clone();
+            async move {
+                let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .crypto_provider(transport_crypto_provider())
+                    .identity(ml(byte))
+                    .relay_mode(relay_mode(&relays))
+                    .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+                    .clear_address_lookup()
+                    .clear_ip_transports();
+                bind_with_endpoint(bind_n0_endpoint(builder, &relays).await.unwrap()).await
+            }
+        };
+
+        let mut listener = make(0x61).await;
+        let dialler = make(0x62).await;
+        // Wait until both endpoints have homed on the local test relay.
+        tokio::time::timeout(Duration::from_secs(10), listener.transport.endpoint().online())
+            .await
+            .expect("listener online on local relay");
+        tokio::time::timeout(Duration::from_secs(10), dialler.transport.endpoint().online())
+            .await
+            .expect("dialler online on local relay");
+
+        // Zero `learn()` calls, zero IP transports: bare handle dial resolves via
+        // `ConfiguredRelayLookup` attached by `bind_n0_endpoint`.
+        let conn = tokio::time::timeout(
+            Duration::from_secs(15),
+            dialler
+                .transport
+                .dial(listener.transport.local_id(), PILE_SYNC_ALPN),
+        )
+        .await
+        .expect("cold relay dial within deadline")
+        .expect("cold relay dial succeeds without learn()");
+        assert_eq!(conn.remote_id(), listener.transport.local_id());
+        assert_eq!(conn.0.remote_scheme(), IdentityScheme::MlDsa44);
+        let paths = conn.0.paths();
+        assert!(paths.iter().any(|p| p.is_relay()), "{paths:?}");
+        assert!(paths.iter().all(|p| p.is_relay()), "{paths:?}");
+
+        let accepted = tokio::time::timeout(Duration::from_secs(10), listener.incoming.recv())
+            .await
+            .expect("accepted within deadline")
+            .expect("listener forwards inbound relay connection");
+        assert_eq!(accepted.conn.remote_id(), dialler.transport.local_id());
+
+        dialler.transport.shutdown().await;
+        listener.transport.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_relays_attaches_no_relay_lookup() {
+        let make = |byte: u8| async move {
+            let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .crypto_provider(transport_crypto_provider())
+                .identity(ml(byte))
+                .relay_mode(relay_mode(&[]))
+                .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+                .clear_address_lookup()
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+                .unwrap();
+            bind_with_endpoint(bind_n0_endpoint(builder, &[]).await.unwrap()).await
+        };
+
+        let listener = make(0x63).await;
+        let dialler = make(0x64).await;
+        let target = EndpointId::from_raw(listener.transport.local_id());
+        let mut stream = dialler
+            .transport
+            .endpoint()
+            .address_lookup()
+            .expect("address lookup")
+            .resolve(target);
+        let settle = tokio::time::Instant::now() + Duration::from_millis(250);
+        while let Ok(Some(item)) = tokio::time::timeout_at(settle, stream.next()).await {
+            if let Ok(Ok(item)) = item {
+                assert_ne!(
+                    item.provenance(),
+                    CONFIGURED_RELAY_PROVENANCE,
+                    "empty relays must not attach ConfiguredRelayLookup: {item:?}"
+                );
+            }
+        }
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            dialler
+                .transport
+                .dial(listener.transport.local_id(), PILE_SYNC_ALPN),
+        )
+        .await;
+        assert!(
+            !matches!(outcome, Ok(Ok(_))),
+            "empty relays must not reach an unlearned peer"
+        );
+        dialler.transport.shutdown().await;
+        listener.transport.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn configured_relay_coexists_with_direct_loopback_path() {
+        let (_map, url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let relays = vec![url.clone()];
+        let make = |byte: u8| {
+            let relays = relays.clone();
+            async move {
+                let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .crypto_provider(transport_crypto_provider())
+                    .identity(ml(byte))
+                    .relay_mode(relay_mode(&relays))
+                    .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+                    .clear_address_lookup()
+                    .clear_ip_transports()
+                    .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+                    .unwrap();
+                bind_with_endpoint(bind_n0_endpoint(builder, &relays).await.unwrap()).await
+            }
+        };
+
+        let mut listener = make(0x65).await;
+        let dialler = make(0x66).await;
+        tokio::time::timeout(Duration::from_secs(10), listener.transport.endpoint().online())
+            .await
+            .expect("listener online");
+        tokio::time::timeout(Duration::from_secs(10), dialler.transport.endpoint().online())
+            .await
+            .expect("dialler online");
+
+        dialler.transport.learn(EndpointAddr::from_parts(
+            EndpointId::from_raw(listener.transport.local_id()),
+            listener
+                .transport
+                .endpoint()
+                .bound_sockets()
+                .into_iter()
+                .map(TransportAddr::Ip),
+        ));
+
+        let conn = tokio::time::timeout(
+            Duration::from_secs(15),
+            dialler
+                .transport
+                .dial(listener.transport.local_id(), PILE_SYNC_ALPN),
+        )
+        .await
+        .expect("dial within deadline")
+        .expect("dial succeeds with both direct loopback and configured relay");
+        assert_eq!(conn.remote_id(), listener.transport.local_id());
+        let accepted = tokio::time::timeout(Duration::from_secs(10), listener.incoming.recv())
+            .await
+            .expect("accepted within deadline")
+            .expect("listener accepts");
+        assert_eq!(accepted.conn.remote_id(), dialler.transport.local_id());
+
+        // Direct IP path is present beside the relay.
+        let paths = conn.0.paths();
+        assert!(
+            paths.iter().any(|p| p.is_ip()),
+            "expected direct IP path beside configured relay, got {paths:?}"
+        );
+
+        dialler.transport.shutdown().await;
+        listener.transport.shutdown().await;
     }
 }
