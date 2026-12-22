@@ -1159,9 +1159,11 @@ impl<T: HeldSource> HeldIndex<T> {
         // keeps that answer exact.
         let lost = changes.contains(StoreChanges::BLOBS)
             && state.fed.as_ref().is_some_and(|fed| {
-                fed.blobs_diff(now)
-                    .flatten()
-                    .any(|info| !now.contains_blob(info.handle).unwrap_or(false))
+                !now.blobs_monotone_since(fed)
+                    && fed
+                        .blobs_diff(now)
+                        .flatten()
+                        .any(|info| !now.contains_blob(info.handle).unwrap_or(false))
             });
         if lost {
             state.reset();

@@ -458,6 +458,12 @@ fn repairing_snapshot_forwards_incremental_keyed_record_delta_methods() {
     let after_blob = repairing.snapshot().unwrap();
     assert_eq!(after_blob.keyed_record_collections(&before), Some(vec![]));
     assert_eq!(
+        after_blob.keyed_collection_records_changed(&before, col.handle()),
+        Some(false)
+    );
+    assert!(after_blob.blobs_monotone_since(&before));
+    assert!(!before.blobs_monotone_since(&after_blob));
+    assert_eq!(
         after_blob.keyed_seed_record_collections(&before),
         Some(vec![])
     );
@@ -478,6 +484,10 @@ fn repairing_snapshot_forwards_incremental_keyed_record_delta_methods() {
     assert_eq!(
         after_commit.keyed_seed_record_collections(&after_blob),
         Some(vec![col.handle()])
+    );
+    assert_eq!(
+        after_commit.keyed_collection_records_changed(&after_blob, col.handle()),
+        Some(true)
     );
     let (delta_claims, delta_proofs) = after_commit
         .keyed_seed_delta(&after_blob, col.handle())

@@ -387,6 +387,7 @@ fn keyed_publication_recovers_commit_and_exact_write_proofs_after_reopen() {
 
 #[test]
 fn hybrid_held_and_admission_follow_proof_only_and_detached_blob_arrivals() {
+    use anybytes::Bytes;
     use crate::blob::encodings::UnknownBlob;
     use crate::collection::covered::{Covered, RecordDelta};
     use crate::collection::CoverageRead;
@@ -693,6 +694,7 @@ fn hybrid_held_and_admission_follow_proof_only_and_detached_blob_arrivals() {
 
 #[test]
 fn keyed_admission_inventory_tracks_exact_cold_operands_and_claims() {
+    use anybytes::Bytes;
     use crate::blob::encodings::UnknownBlob;
     use crate::collection::{coverage::CoverageIndex, CoverageRead};
     use crate::repo::BlobStoreList;
@@ -948,6 +950,7 @@ fn keyed_admission_inventory_tracks_exact_cold_operands_and_claims() {
 /// admitted claim over the same data keeps that data visible, and an older
 /// frozen snapshot keeps its own answer.
 fn selective_admission_loss(independent: bool) {
+    use anybytes::Bytes;
     use crate::blob::encodings::UnknownBlob;
     use crate::collection::covered::Covered;
     use crate::collection::CoverageRead;
@@ -1258,6 +1261,7 @@ impl<T: crate::repo::CapabilityProofRead> crate::repo::CapabilityProofRead for F
 /// must equal a fresh view, not expose the lost claim's foundation.
 #[test]
 fn a_failed_keyed_read_after_a_lost_acceptance_leaves_no_stale_foundation() {
+    use anybytes::Bytes;
     use crate::blob::encodings::UnknownBlob;
     use crate::collection::covered::Covered;
     use crate::collection::CoverageRead;
@@ -2770,4 +2774,348 @@ fn held_index_does_not_lose_detached_proof_blob_observed_during_unlocked_judgeme
 
     drop((s0, s_proof, s_with_sig, final_view, held, work));
     pile.close().unwrap();
+}
+
+#[test]
+fn covered_changes_for_is_o1_on_settled_keyed_collection_across_many_unrelated_blobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use anybytes::Bytes;
+    use crate::blob::encodings::UnknownBlob;
+    use crate::blob::Blob;
+    use crate::collection::covered::{Covered, RecordDelta};
+    use crate::repo::{
+        BlobStoreList, CollectionRecordSelector, SnapshotSource, StoreChanges, StoreDependencies,
+        StoreSnapshot,
+    };
+
+    #[derive(Default)]
+    struct Counts {
+        blobs_diff: AtomicUsize,
+        changed_blob_handles: AtomicUsize,
+        keyed_record_collections: AtomicUsize,
+        keyed_collection_records_changed: AtomicUsize,
+    }
+
+    #[derive(Clone)]
+    struct CountingSnap {
+        inner: PileFileSnapshot,
+        counts: Arc<Counts>,
+    }
+
+    impl crate::repo::BlobStoreGet for CountingSnap {
+        type GetError<E: std::error::Error + Send + Sync + 'static> =
+            <PileFileSnapshot as crate::repo::BlobStoreGet>::GetError<E>;
+        fn get<V, S>(
+            &self,
+            handle: Inline<Handle<S>>,
+        ) -> Result<V, Self::GetError<<V as crate::blob::TryFromBlob<S>>::Error>>
+        where
+            S: crate::blob::BlobEncoding + 'static,
+            V: crate::blob::TryFromBlob<S>,
+            Handle<S>: crate::inline::InlineEncoding,
+        {
+            self.inner.get(handle)
+        }
+    }
+
+    impl crate::repo::BlobStoreMeta for CountingSnap {
+        type MetaError = <PileFileSnapshot as crate::repo::BlobStoreMeta>::MetaError;
+        fn metadata<S: crate::blob::BlobEncoding + 'static>(
+            &self,
+            handle: Inline<Handle<S>>,
+        ) -> Result<Option<crate::repo::BlobMetadata>, Self::MetaError>
+        where
+            Handle<S>: crate::inline::InlineEncoding,
+        {
+            self.inner.metadata(handle)
+        }
+    }
+
+    impl BlobStoreList for CountingSnap {
+        type Iter<'a> = <PileFileSnapshot as BlobStoreList>::Iter<'a>;
+        type Err = <PileFileSnapshot as BlobStoreList>::Err;
+        fn blobs<'a>(&'a self) -> Self::Iter<'a> {
+            self.inner.blobs()
+        }
+        fn blobs_diff<'a>(&'a self, previous: &Self) -> Self::Iter<'a> {
+            self.counts.blobs_diff.fetch_add(1, Ordering::Relaxed);
+            self.inner.blobs_diff(&previous.inner)
+        }
+    }
+
+    impl crate::repo::CollectionRead for CountingSnap {
+        type RecordsError = <PileFileSnapshot as crate::repo::CollectionRead>::RecordsError;
+        type RecordIter<'a> = <PileFileSnapshot as crate::repo::CollectionRead>::RecordIter<'a>;
+        fn records<'a>(&'a self) -> Result<Self::RecordIter<'a>, Self::RecordsError> {
+            self.inner.records()
+        }
+        fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
+            self.inner.collections()
+        }
+    }
+
+    impl crate::repo::CapabilityProofRead for CountingSnap {
+        type ProofsError = <PileFileSnapshot as crate::repo::CapabilityProofRead>::ProofsError;
+        type ProofIter<'a> = <PileFileSnapshot as crate::repo::CapabilityProofRead>::ProofIter<'a>;
+        fn proofs<'a>(&'a self) -> Result<Self::ProofIter<'a>, Self::ProofsError> {
+            self.inner.proofs()
+        }
+    }
+
+    impl crate::repo::WantRead for CountingSnap {
+        type WantsError = <PileFileSnapshot as crate::repo::WantRead>::WantsError;
+        type WantIter<'a> = <PileFileSnapshot as crate::repo::WantRead>::WantIter<'a>;
+        fn wants<'a>(&'a self) -> Result<Self::WantIter<'a>, Self::WantsError> {
+            self.inner.wants()
+        }
+    }
+
+    impl crate::repo::KeyedCommitRead for CountingSnap {
+        type KeyedCommitsError =
+            <PileFileSnapshot as crate::repo::KeyedCommitRead>::KeyedCommitsError;
+        fn keyed_foundations(
+            &self,
+            collection: CollectionHandle,
+        ) -> Result<Vec<crate::collection::KeyedFoundation>, Self::KeyedCommitsError> {
+            self.inner.keyed_foundations(collection)
+        }
+        fn keyed_foundation_collections(
+            &self,
+        ) -> Result<Vec<CollectionHandle>, Self::KeyedCommitsError> {
+            self.inner.keyed_foundation_collections()
+        }
+    }
+
+    impl crate::repo::KeyedProofRead for CountingSnap {
+        type KeyedProofsError = <PileFileSnapshot as crate::repo::KeyedProofRead>::KeyedProofsError;
+        fn keyed_proofs(
+            &self,
+            resource: crate::capability::CapabilityResource,
+        ) -> Result<Vec<KeyedCapabilityProof>, Self::KeyedProofsError> {
+            self.inner.keyed_proofs(resource)
+        }
+        fn keyed_proof_resources(
+            &self,
+        ) -> Result<Vec<crate::capability::CapabilityResource>, Self::KeyedProofsError> {
+            self.inner.keyed_proof_resources()
+        }
+    }
+
+    impl StoreSnapshot for CountingSnap {
+        fn changes_since(&self, previous: &Self) -> StoreChanges {
+            self.inner.changes_since(&previous.inner)
+        }
+        fn changes_for(&self, previous: &Self, deps: &StoreDependencies) -> StoreChanges {
+            self.inner.changes_for(&previous.inner, deps)
+        }
+    }
+
+    impl RecordDelta for CountingSnap {
+        fn for_each_record_since(
+            &self,
+            since: Option<&Self>,
+            each: &mut dyn FnMut(&crate::collection::CollectionRecord),
+        ) {
+            self.inner
+                .for_each_record_since(since.map(|s| &s.inner), each)
+        }
+        fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+            self.inner
+                .keyed_replay_collections(before.map(|b| &b.inner))
+        }
+        fn keyed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+            self.counts
+                .keyed_record_collections
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.keyed_record_collections(&before.inner)
+        }
+        fn keyed_replay_evidence(
+            &self,
+            collection: CollectionHandle,
+        ) -> Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
+            self.inner.keyed_replay_evidence(collection)
+        }
+        fn keyed_replay_delta(
+            &self,
+            before: &Self,
+            collection: CollectionHandle,
+        ) -> Option<Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError>>
+        {
+            self.inner.keyed_replay_delta(&before.inner, collection)
+        }
+        fn keyed_proofs_for(
+            &self,
+            collection: CollectionHandle,
+        ) -> Option<Result<Vec<KeyedCapabilityProof>, Self::RecordsError>> {
+            self.inner.keyed_proofs_for(collection)
+        }
+        fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+            self.counts
+                .changed_blob_handles
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.changed_blob_handles(&before.inner)
+        }
+        fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
+            self.inner.legacy_proofs_changed(&before.inner)
+        }
+        fn keyed_collection_records_changed(
+            &self,
+            before: &Self,
+            collection: CollectionHandle,
+        ) -> Option<bool> {
+            self.counts
+                .keyed_collection_records_changed
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .keyed_collection_records_changed(&before.inner, collection)
+        }
+        fn blobs_monotone_since(&self, before: &Self) -> bool {
+            self.inner.blobs_monotone_since(&before.inner)
+        }
+    }
+
+    struct CountingStore {
+        pile: PileFile,
+        counts: Arc<Counts>,
+    }
+
+    impl SnapshotSource for CountingStore {
+        type Snapshot = CountingSnap;
+        type SnapshotError = crate::repo::pile::ReadError;
+        fn snapshot(&mut self) -> Result<Self::Snapshot, Self::SnapshotError> {
+            Ok(CountingSnap {
+                inner: self.pile.snapshot()?,
+                counts: self.counts.clone(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("o1-changes-for.pile");
+    std::fs::File::create(&path).unwrap();
+
+    let signer = Signer::ml_dsa_44_from_seed(&[91; 32]).unwrap();
+    let key_handle = signer.public_key().get_handle();
+    let counts = Arc::new(Counts::default());
+    let mut pile_file = PileFile::open(&path).unwrap();
+    let col = pile_file
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "o1-settled",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [signer.public_key()],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    pile_file
+        .commit_keyed(col, &signer, entity! { metadata::name: "seed" })
+        .unwrap();
+
+    let mut covered = Covered::with_keyed_host(
+        CountingStore {
+            pile: pile_file,
+            counts: counts.clone(),
+        },
+        key_handle,
+    );
+    let settled_snap = covered.snapshot().unwrap();
+    // Settle `col` inside `settled_snap`'s memo.
+    assert_eq!(settled_snap.collection(col).unwrap().support().unwrap().len(), 1);
+
+    // Append 500 unrelated blobs to simulate a long quiet window with busy peers.
+    for i in 0u32..500 {
+        let payload = format!("unrelated-blob-{i:04}").into_bytes();
+        covered
+            .pile
+            .put::<UnknownBlob, _>(Blob::new(Bytes::from_source(payload)))
+            .unwrap();
+    }
+    let later_snap = covered.snapshot().unwrap();
+    assert!(later_snap.blobs_monotone_since(&settled_snap));
+    assert!(!settled_snap.blobs_monotone_since(&later_snap));
+
+    // Reset counters before the quiet `changes_for` check.
+    counts.blobs_diff.store(0, Ordering::Relaxed);
+    counts.changed_blob_handles.store(0, Ordering::Relaxed);
+    counts.keyed_record_collections.store(0, Ordering::Relaxed);
+    counts
+        .keyed_collection_records_changed
+        .store(0, Ordering::Relaxed);
+
+    let mut deps = StoreDependencies::default();
+    deps.records
+        .insert(CollectionRecordSelector::Collection(col.handle()));
+    assert_eq!(later_snap.changes_for(&settled_snap, &deps), StoreChanges::NONE);
+    assert_eq!(
+        counts.blobs_diff.load(Ordering::Relaxed),
+        0,
+        "append-only monotone pile must not run reverse blobs_diff"
+    );
+    assert_eq!(
+        counts.changed_blob_handles.load(Ordering::Relaxed),
+        0,
+        "quiet changes_for must not allocate or walk all changed_blob_handles"
+    );
+    assert_eq!(
+        counts.keyed_record_collections.load(Ordering::Relaxed),
+        0,
+        "quiet changes_for must use O(1) keyed_collection_records_changed, not enumerate all collections"
+    );
+    assert_eq!(
+        counts.keyed_collection_records_changed.load(Ordering::Relaxed),
+        1
+    );
+
+    // Positive control 1: a new keyed commit on `col` wakes COLLECTION_RECORDS.
+    covered
+        .pile
+        .commit_keyed(col, &signer, entity! { metadata::name: "after-quiet" })
+        .unwrap();
+    let after_commit = covered.snapshot().unwrap();
+    assert!(
+        after_commit
+            .changes_for(&settled_snap, &deps)
+            .contains(StoreChanges::COLLECTION_RECORDS)
+    );
+
+    // Positive control 2: an awaited missing signature blob arriving later wakes BLOBS.
+    let data_h = covered
+        .pile
+        .put::<SimpleArchive, _>(entity! { metadata::name: "late-sig" }.facts().clone())
+        .unwrap();
+    let meta_h = covered
+        .pile
+        .put::<SimpleArchive, _>(TribleSet::new())
+        .unwrap();
+    let (late_commit, _pk, late_sig) = KeyedCommit::sign(
+        &signer,
+        col.handle(),
+        Handle::<SimpleArchive>::to_hash(data_h),
+        meta_h,
+    )
+    .unwrap();
+    covered
+        .pile
+        .append_successor_body(&late_commit.to_bytes())
+        .unwrap();
+    let awaiting_snap = covered.snapshot().unwrap();
+    let _ = awaiting_snap.collection(col).unwrap();
+    covered
+        .pile
+        .put::<SigningSignature, _>(late_sig)
+        .unwrap();
+    let repaired_snap = covered.snapshot().unwrap();
+    assert!(
+        repaired_snap
+            .changes_for(&awaiting_snap, &deps)
+            .contains(StoreChanges::BLOBS),
+        "awaited signature arrival must still wake BLOBS via O(K_awaited) shares_prefix"
+    );
+
+    drop((settled_snap, later_snap, after_commit, awaiting_snap, repaired_snap));
+    covered.into_inner().pile.close().unwrap();
 }

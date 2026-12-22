@@ -415,6 +415,19 @@ impl<T: RecordDelta> RecordDelta for RepairingSnapshot<T> {
     fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
         self.0.legacy_proofs_changed(&before.0)
     }
+
+    fn keyed_collection_records_changed(
+        &self,
+        before: &Self,
+        collection: triblespace_core::collection::CollectionHandle,
+    ) -> Option<bool> {
+        self.0
+            .keyed_collection_records_changed(&before.0, collection)
+    }
+
+    fn blobs_monotone_since(&self, before: &Self) -> bool {
+        self.0.blobs_monotone_since(&before.0)
+    }
 }
 
 impl<T: BlobStoreList> BlobStoreList for RepairingSnapshot<T> {

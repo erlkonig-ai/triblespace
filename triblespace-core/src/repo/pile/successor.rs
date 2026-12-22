@@ -560,6 +560,24 @@ impl PileFileSnapshot {
         self.keyed_record_collections_for_kinds(before, &KeyedFrameKind::ALL)
     }
 
+    pub(super) fn keyed_collection_records_changed(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<bool> {
+        if !Arc::ptr_eq(&self.record_origin, &before.record_origin) {
+            return None;
+        }
+        if self.keyed_frames.shares_root(&before.keyed_frames) {
+            return Some(false);
+        }
+        Some(KeyedFrameKind::ALL.iter().any(|&kind| {
+            !self
+                .keyed_frames
+                .shares_prefix(&before.keyed_frames, &kind.prefix(&collection.raw))
+        }))
+    }
+
     /// Resources whose seed-bearing keyed frames (COMMIT, DERIVE, proof) differ
     /// from `before`'s, ignoring local ATTACH and MERGE maintenance frames and
     /// blob residency.

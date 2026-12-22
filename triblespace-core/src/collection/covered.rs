@@ -179,6 +179,27 @@ pub trait RecordDelta: CollectionRead {
     fn legacy_proofs_changed(&self, _before: &Self) -> Option<bool> {
         None
     }
+
+    /// Whether any keyed frame (COMMIT, DERIVE, ATTACH, MERGE, or proof) of
+    /// `collection` differs from `before`, in O(1) per queried collection
+    /// without enumerating every collection in the store. `None` falls back to
+    /// [`Self::keyed_record_collections`].
+    fn keyed_collection_records_changed(
+        &self,
+        _before: &Self,
+        _collection: CollectionHandle,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Whether every blob handle resident in `before` is guaranteed still
+    /// resident in `self` (for example, an append-only pile prefix in the same
+    /// reader lineage). Returning `true` lets callers skip reverse
+    /// `before.blobs_diff(self)` scans that only check for removed blobs.
+    /// Defaults to `false`.
+    fn blobs_monotone_since(&self, _before: &Self) -> bool {
+        false
+    }
 }
 
 /// A store whose snapshots carry the coverage index, maintained here.
@@ -556,10 +577,11 @@ where
         // A blob `fed` listed and `now` lacks, or a difference that could not
         // be read, is a loss: a decision may rest on it.
         let lost = || {
-            fed.blobs_diff(now).any(|info| match info {
-                Ok(info) => !now.contains_blob(info.handle).unwrap_or(false),
-                Err(_) => true,
-            })
+            !now.blobs_monotone_since(fed)
+                && fed.blobs_diff(now).any(|info| match info {
+                    Ok(info) => !now.contains_blob(info.handle).unwrap_or(false),
+                    Err(_) => true,
+                })
         };
         match now.keyed_record_collections(fed) {
             Some(changed) if !(blobs_changed && lost()) => {
@@ -1561,6 +1583,19 @@ impl<T: RecordDelta> RecordDelta for CoveredSnapshot<T> {
     fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
         self.inner.legacy_proofs_changed(&before.inner)
     }
+
+    fn keyed_collection_records_changed(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<bool> {
+        self.inner
+            .keyed_collection_records_changed(&before.inner, collection)
+    }
+
+    fn blobs_monotone_since(&self, before: &Self) -> bool {
+        self.inner.blobs_monotone_since(&before.inner)
+    }
 }
 
 impl<T: StoreSnapshot + BlobStoreList + RecordDelta> CoveredSnapshot<T> {
@@ -1569,39 +1604,41 @@ impl<T: StoreSnapshot + BlobStoreList + RecordDelta> CoveredSnapshot<T> {
         previous: &Self,
         physical: &StoreDependencies,
     ) -> bool {
-        let Some(changed_keyed) = self.inner.keyed_record_collections(&previous.inner) else {
-            return true;
-        };
-        let lost = previous.inner.blobs_diff(&self.inner).any(|info| match info {
-            Ok(info) => !self.inner.contains_blob(info.handle).unwrap_or(false),
-            Err(_) => true,
-        });
+        let lost = !self.inner.blobs_monotone_since(&previous.inner)
+            && previous.inner.blobs_diff(&self.inner).any(|info| match info {
+                Ok(info) => !self.inner.contains_blob(info.handle).unwrap_or(false),
+                Err(_) => true,
+            });
         if lost {
             return true;
         }
-        let changed_blobs = self.inner.changed_blob_handles(&previous.inner);
+        let mut fallback_changed_keyed: Option<Option<Vec<CollectionHandle>>> = None;
         let prev_memo = previous.memo.lock().expect("coverage memo is not poisoned");
         for selector in physical.records.iter() {
             let CollectionRecordSelector::Collection(collection) = selector else {
                 continue;
             };
-            if changed_keyed.contains(&collection) {
+            let record_changed = match self
+                .inner
+                .keyed_collection_records_changed(&previous.inner, collection)
+            {
+                Some(changed) => changed,
+                None => {
+                    let changed_keyed = fallback_changed_keyed
+                        .get_or_insert_with(|| self.inner.keyed_record_collections(&previous.inner));
+                    match changed_keyed {
+                        Some(list) => list.contains(&collection),
+                        None => return true,
+                    }
+                }
+            };
+            if record_changed {
                 return true;
             }
             if prev_memo.keyed_settled.get(&collection.raw).is_some()
                 && !prev_memo.has_pending_keyed(collection)
             {
-                if let Some(changed_blobs) = &changed_blobs {
-                    if prev_memo.index.has_awaited_keyed()
-                        && changed_blobs.iter().any(|blob| {
-                            prev_memo
-                                .index
-                                .keyed_collections_awaiting_blob(*blob)
-                                .contains(&collection)
-                        })
-                    {
-                        return true;
-                    }
+                if !prev_memo.index.has_awaited_keyed() {
                     continue;
                 }
                 let mut awaited = StoreDependencies::default();

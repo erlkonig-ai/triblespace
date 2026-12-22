@@ -5221,6 +5221,19 @@ impl crate::collection::covered::RecordDelta for PileFileSnapshot {
         Some(!self.capability_proofs.shares_root(&before.capability_proofs))
     }
 
+    fn keyed_collection_records_changed(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<bool> {
+        PileFileSnapshot::keyed_collection_records_changed(self, before, collection)
+    }
+
+    fn blobs_monotone_since(&self, before: &Self) -> bool {
+        Arc::ptr_eq(&self.record_origin, &before.record_origin)
+            && self.covered_len >= before.covered_len
+    }
+
     fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
         // Offsets are comparable only within the same append-only source.
         // Independent observations offer the current bag to this idempotent
