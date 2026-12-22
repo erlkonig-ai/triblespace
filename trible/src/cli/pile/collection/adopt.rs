@@ -906,34 +906,37 @@ pub fn run_adopted_exact(
     let outcome = report_adopted(&snapshot, &sources, target, list)?;
     if !outcome.is_complete() {
         let unresolved = outcome.unresolved_source();
-        if outcome.missing > 0 && unresolved > 0 {
+        let mut reasons = Vec::new();
+        if outcome.missing > 0 {
+            reasons.push(format!(
+                "{} content pair(s) are held by a source and absent from the target",
+                outcome.missing
+            ));
+        }
+        if unresolved > 0 {
+            reasons.push(format!(
+                "{unresolved} keyed source claim(s) could not be resolved ({} awaiting detached \
+                 key/signature blobs, {} undecided writer admission)",
+                outcome.source_unavailable, outcome.source_undecided
+            ));
+        }
+        if outcome.unreadable > 0 {
+            reasons.push(format!(
+                "{} source collection(s) have an unreadable WRITE policy",
+                outcome.unreadable
+            ));
+        }
+        let summary = reasons.join("; ");
+        if outcome.missing > 0 {
             bail!(
-                "{} content pair(s) are held by a source and absent from the target, and \
-                 {unresolved} keyed source claim(s) could not be resolved ({} awaiting detached \
-                 key/signature blobs, {} undecided writer admission). Carry the missing pair(s) \
-                 forward with `trible pile collection adopt --into {} --siblings` and wait for \
-                 missing source blobs/proofs to finish syncing before concluding completeness",
-                outcome.missing,
-                outcome.source_unavailable,
-                outcome.source_undecided,
-                handle_hex(target)
-            );
-        } else if outcome.missing > 0 {
-            bail!(
-                "{} content pair(s) are held by a source and absent from the target. The \
-                 carry is incomplete; `trible pile collection adopt --into {} --siblings` carries \
-                 them forward",
-                outcome.missing,
+                "{summary}. The carry is incomplete; `trible pile collection adopt --into {} \
+                 --siblings` carries missing admitted pair(s) forward",
                 handle_hex(target)
             );
         } else {
             bail!(
-                "0 admitted content pair(s) are known missing from the target, but {unresolved} \
-                 keyed source claim(s) could not be resolved ({} awaiting detached key/signature \
-                 blobs, {} undecided writer admission). Completeness cannot be proved until \
-                 source evidence finishes syncing",
-                outcome.source_unavailable,
-                outcome.source_undecided
+                "0 admitted content pair(s) are known missing from the target, but {summary}. \
+                 Completeness cannot be proved until source evidence is readable and synced"
             );
         }
     }
@@ -942,9 +945,8 @@ pub fn run_adopted_exact(
 
 /// Prove every target of a plan holds everything its sources do, in one open.
 ///
-/// Unlike the single question, which an operator reads, this fails on a source
-/// whose policy cannot be read: nothing such a source holds can be shown to be
-/// admitted, so its target would pass for holding all of nothing.
+/// Fails whenever any target is missing admitted pairs, has unresolved keyed
+/// source claims, or has a source whose WRITE policy cannot be read.
 pub fn run_adopted_plan(pile: &mut Pile, plan: &Path, list: bool) -> Result<()> {
     let snapshot = pile
         .snapshot()
@@ -964,11 +966,7 @@ pub fn run_adopted_plan(pile: &mut Pile, plan: &Path, list: bool) -> Result<()> 
         incomplete += usize::from(!outcome.is_complete());
         total_missing += outcome.missing;
         total_unresolved += outcome.unresolved_source();
-        unreadable += group
-            .sources
-            .iter()
-            .filter(|source| Collection::<SimpleArchive>::open(&snapshot, **source).is_err())
-            .count();
+        unreadable += outcome.unreadable;
     }
     println!();
     println!(
@@ -988,6 +986,7 @@ struct AdoptedOutcome {
     missing: usize,
     source_unavailable: usize,
     source_undecided: usize,
+    unreadable: usize,
 }
 
 impl AdoptedOutcome {
@@ -996,7 +995,7 @@ impl AdoptedOutcome {
     }
 
     fn is_complete(&self) -> bool {
-        self.missing == 0 && self.unresolved_source() == 0
+        self.missing == 0 && self.unresolved_source() == 0 && self.unreadable == 0
     }
 }
 
@@ -1126,6 +1125,7 @@ fn report_adopted(
         missing: missing_admitted.len(),
         source_unavailable,
         source_undecided: source_undecided.len(),
+        unreadable: unreadable.len(),
     };
     if outcome.is_complete() {
         println!(
@@ -1282,6 +1282,58 @@ mod tests {
             !msg.contains("absent from the target") && !msg.contains("trible pile collection adopt"),
             "must not blame absent pairs or suggest a carry when missing == 0: {msg}"
         );
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn adopted_exact_refuses_unreadable_source_policy() {
+        use triblespace_core::capability::{capability_action, policy};
+        use triblespace_core::collection::records;
+        use triblespace_core::collection::successor::quorum_binding;
+        use triblespace_core::collection::{ACTION_READ, ACTION_WRITE, CollectionStoreExt};
+        use triblespace_core::metadata::{self, MetaDescribe};
+        use triblespace_core::prelude::entity;
+        use triblespace_core::repo::StorageFlush;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adopt-unreadable.pile");
+        std::fs::File::create(&path).unwrap();
+        let mut pile = Pile::open(&path).unwrap();
+        let signer = Signer::ml_dsa_44_from_seed(&[0x6B; 32]).unwrap();
+        let bindings = quorum_binding(
+            entity! { capability_action: ACTION_READ },
+            [signer.public_key()],
+            1,
+        )
+        .unwrap()
+            + quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [signer.public_key()],
+                1,
+            )
+            .unwrap();
+        let dst: Collection<SimpleArchive> = pile
+            .register_collection(entity! {
+                metadata::tag: records::KIND_COLLECTION_DESCRIPTOR,
+                records::collection_name: "notes-target",
+                policy::resource_policy*: bindings,
+                records::collection_representation*: <SimpleArchive as MetaDescribe>::describe(),
+            })
+            .unwrap();
+        pile.flush().unwrap();
+
+        // Phantom source handle whose descriptor blob is not in this pile.
+        let phantom = CollectionHandle::new([0x42; 32]);
+        let err = run_adopted_exact(
+            &mut pile,
+            &handle_hex(dst.handle()),
+            &[handle_hex(phantom)],
+            false,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unreadable WRITE policy"), "{msg}");
+        assert!(!msg.contains("trible pile collection adopt"), "{msg}");
         pile.close().unwrap();
     }
 }
