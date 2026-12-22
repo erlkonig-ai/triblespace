@@ -341,6 +341,74 @@ where
         .map_err(SelectionWriteError::Commit)
 }
 
+/// Select or unselect the attached collection `target` for maintenance in
+/// `config`, superseding every head.
+///
+/// The twin of [`write_sync_selection`] over [`maintain_collection`], for a
+/// node that still signs its configuration with an Ed25519 key.
+pub fn write_maintenance_selection<S>(
+    store: &mut S,
+    config: Collection<SimpleArchive>,
+    signing_key: &SigningKey,
+    target: CollectionHandle,
+    selected: bool,
+) -> Result<
+    CollectionCommit,
+    SelectionWriteError<
+        <S as SnapshotSource>::SnapshotError,
+        <<S as SnapshotSource>::Snapshot as BlobStoreGet>::GetError<Infallible>,
+        <S as BlobStorePut>::PutError,
+        <S as CollectionStore>::InsertError,
+    >,
+>
+where
+    S: CollectionStoreExt + SnapshotSource,
+    <S as SnapshotSource>::Snapshot: StoreRead,
+{
+    let snapshot = store.snapshot().map_err(SelectionWriteError::Snapshot)?;
+    let facts: TribleSet = snapshot
+        .collection(config)
+        .map_err(|error| SelectionWriteError::Read(CollectionReadError::Realization(error)))?
+        .view()
+        .map_err(|error| SelectionWriteError::Read(CollectionReadError::View(error)))?;
+    let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+    let heads: BTreeSet<Id> = find!(
+        state: Id,
+        and!(
+            pattern!(&facts, [{ ?state @ maintain_collection: target }]),
+            maximal(state, &order),
+        )
+    )
+    .collect();
+    drop(snapshot);
+
+    let state = entity! { &genid() @
+        maintain_collection: target,
+        maintain_selected: selected,
+        metadata::supersedes*: heads,
+    };
+    store
+        .commit(config, signing_key, state)
+        .map_err(SelectionWriteError::Commit)
+}
+
+/// Every attached collection `facts` declines to maintain: the anchors of the
+/// maintenance register for which [`declines_maintenance`] holds.
+pub fn declined_maintenance<P>(facts: &P) -> BTreeSet<CollectionHandle>
+where
+    P: TriblePattern + Sync,
+{
+    let anchors: BTreeSet<CollectionHandle> = find!(
+        target: CollectionHandle,
+        pattern!(facts, [{ _?state @ maintain_collection: ?target }])
+    )
+    .collect();
+    anchors
+        .into_iter()
+        .filter(|target| declines_maintenance(facts, *target))
+        .collect()
+}
+
 /// The addresses the heads of `endpoint`'s register in `facts` list.
 ///
 /// `facts` is the configuration collection, as [`config_facts`] reads it.
