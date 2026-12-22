@@ -626,6 +626,10 @@ pub(crate) struct Exchange<R> {
     landed_sent: bool,
     landed_received: bool,
     outcome: Option<Outcome>,
+    ref_drains: u64,
+    ref_checked_total: u64,
+    ref_landed_total: u64,
+    ref_fetched_total: u64,
 }
 
 /// Per-exchange residual decoder only: no full encoder or copied cell prefix.
@@ -749,6 +753,10 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
             landed_sent: false,
             landed_received: false,
             outcome: None,
+            ref_drains: 0,
+            ref_checked_total: 0,
+            ref_landed_total: 0,
+            ref_fetched_total: 0,
         }
     }
 
@@ -1864,11 +1872,24 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
                 return self.fail(failure);
             }
         }
+        let ref_drain_start = (self.kind == WalkKind::References && !self.wanted.is_empty())
+            .then(triblespace_core::debug::thread_usage::ThreadUsageSample::now);
+        let mut ref_checked = 0u64;
+        let mut ref_landed = 0u64;
+        let mut ref_fetched = 0u64;
         while self.requests.len() as usize + self.fetching < MAX_WALK_REQUESTS
             && let Some(key) = self.wanted.pop_front()
         {
             match admit_missing(self.kind, self.collection, key, self.snapshot.as_ref()) {
                 Some(admit) => {
+                    if ref_drain_start.is_some() {
+                        ref_checked += 1;
+                        match &admit {
+                            Admit::Land(_) => ref_landed += 1,
+                            Admit::Fetch(_) => ref_fetched += 1,
+                            Admit::Fail | Admit::Skip(_) | Admit::Pending(_) => {}
+                        }
+                    }
                     self.peer.insert(key, Value::Handle);
                     if let Err(failure) = self.proof_budget() {
                         return self.fail(failure);
@@ -1881,6 +1902,37 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
                         outs.push(Out::Send(Frame::ValueRequest { key }));
                     }
                 }
+            }
+        }
+        if let Some(start) = ref_drain_start
+            && ref_checked > 0
+        {
+            self.ref_drains += 1;
+            self.ref_checked_total += ref_checked;
+            self.ref_landed_total += ref_landed;
+            self.ref_fetched_total += ref_fetched;
+            let usage = start.elapsed();
+            if usage.is_heavy() {
+                tracing::info!(
+                    target: "triblespace_net::phase_io",
+                    phase = "references_wanted_drain",
+                    collection = %hex::encode(&self.collection.raw[..8]),
+                    tid = ?usage.tid,
+                    elapsed_ms = usage.elapsed.as_millis() as u64,
+                    majflt = ?usage.majflt,
+                    read_bytes = ?usage.read_bytes(),
+                    user_ms = ?usage.user_ns.map(|ns| ns / 1_000_000),
+                    sys_ms = ?usage.sys_ns.map(|ns| ns / 1_000_000),
+                    checked = ref_checked,
+                    landed = ref_landed,
+                    fetched = ref_fetched,
+                    wanted_remaining = self.wanted.len(),
+                    drains = self.ref_drains,
+                    checked_total = self.ref_checked_total,
+                    landed_total = self.ref_landed_total,
+                    fetched_total = self.ref_fetched_total,
+                    "heavy references wanted drain"
+                );
             }
         }
         if self

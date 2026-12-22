@@ -443,11 +443,31 @@ pub(crate) fn candidate_order(
     let evidence = collection.repair().authorization_evidence();
     let proofs = evidence.proofs().cloned().collect::<Vec<_>>();
     let records = collection.repair().records();
-    let signers = records.commits().iter_ordered()
+    let scan_start = triblespace_core::debug::thread_usage::ThreadUsageSample::now();
+    let raw_signers = records.commits().iter_ordered()
         .map(|key| records.commits().get(key).unwrap().author().raw)
         .chain(records.derives().iter_ordered()
             .map(|key| records.derives().get(key).unwrap().author().raw))
-        .collect::<BTreeSet<_>>()
+        .collect::<BTreeSet<_>>();
+    let scan_usage = scan_start.elapsed();
+    if scan_usage.is_heavy() {
+        tracing::info!(
+            target: "triblespace_net::phase_io",
+            phase = "candidate_order_legacy",
+            collection = %hex::encode(&collection.repair().collection().raw[..8]),
+            tid = ?scan_usage.tid,
+            elapsed_ms = scan_usage.elapsed.as_millis() as u64,
+            majflt = ?scan_usage.majflt,
+            read_bytes = ?scan_usage.read_bytes(),
+            user_ms = ?scan_usage.user_ns.map(|ns| ns / 1_000_000),
+            sys_ms = ?scan_usage.sys_ns.map(|ns| ns / 1_000_000),
+            commits_len = records.commits().len(),
+            derives_len = records.derives().len(),
+            raw_signers = raw_signers.len(),
+            "heavy candidate_order legacy signer scan"
+        );
+    }
+    let signers = raw_signers
         .into_iter()
         // Record authors are v5 Ed25519 keys: these bytes are keys, not ids.
         .filter_map(|signer| VerifyingKey::from_bytes(&signer).ok())

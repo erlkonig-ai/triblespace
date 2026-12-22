@@ -29,6 +29,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Mutex;
 
 use ed25519_dalek::VerifyingKey;
 
@@ -1036,6 +1038,58 @@ impl<T> CoveredSnapshot<T> {
     }
 }
 
+use crate::debug::thread_usage::{ThreadUsageDelta, ThreadUsageSample};
+
+/// Heavy `Plan::Full` keyed evidence gathering observation (before replay).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SlowKeyedReplay {
+    pub collection: CollectionHandle,
+    pub reason: &'static str,
+    pub claims: usize,
+    pub proofs: usize,
+    pub attaches: usize,
+    pub merges: usize,
+    pub usage: ThreadUsageDelta,
+}
+
+static SLOW_KEYED_REPLAY_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SLOW_KEYED_REPLAY_OBSERVER: Mutex<Option<fn(SlowKeyedReplay)>> = Mutex::new(None);
+
+/// Register a process-wide observer for heavy `keyed_replay_evidence` calls.
+/// Passing `None` clears it. Fast calls never acquire the lock.
+pub fn set_slow_keyed_replay_observer(observer: Option<fn(SlowKeyedReplay)>) {
+    let mut slot = SLOW_KEYED_REPLAY_OBSERVER
+        .lock()
+        .expect("slow keyed replay observer mutex");
+    *slot = observer;
+    SLOW_KEYED_REPLAY_INSTALLED.store(observer.is_some(), AtomicOrdering::Release);
+}
+
+fn maybe_report_slow_keyed_replay(
+    collection: CollectionHandle,
+    reason: &'static str,
+    evidence: &KeyedReplayEvidence,
+    usage: ThreadUsageDelta,
+) {
+    if !usage.is_heavy() || !SLOW_KEYED_REPLAY_INSTALLED.load(AtomicOrdering::Acquire) {
+        return;
+    }
+    let observer = *SLOW_KEYED_REPLAY_OBSERVER
+        .lock()
+        .expect("slow keyed replay observer mutex");
+    if let Some(observer) = observer {
+        observer(SlowKeyedReplay {
+            collection,
+            reason,
+            claims: evidence.0.len(),
+            proofs: evidence.1.len(),
+            attaches: evidence.2.len(),
+            merges: evidence.3.len(),
+            usage,
+        });
+    }
+}
+
 impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
     /// Redecide the keyed claims of `collections` not yet settled here.
     /// Whether a claim the carried memo had accepted is no longer accepted:
@@ -1076,9 +1130,17 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                             proofs: Some(proofs?),
                         });
                     } else {
+                        let start = ThreadUsageSample::now();
+                        let evidence = self.inner.keyed_replay_evidence(collection)?;
+                        maybe_report_slow_keyed_replay(
+                            collection,
+                            "no_proofs_for",
+                            &evidence,
+                            start.elapsed(),
+                        );
                         plans.push(Plan::Full {
                             collection,
-                            evidence: self.inner.keyed_replay_evidence(collection)?,
+                            evidence,
                         });
                     }
                 } else {
@@ -1088,9 +1150,17 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                     });
                 }
             } else {
+                let start = ThreadUsageSample::now();
+                let evidence = self.inner.keyed_replay_evidence(collection)?;
+                maybe_report_slow_keyed_replay(
+                    collection,
+                    "unsettled",
+                    &evidence,
+                    start.elapsed(),
+                );
                 plans.push(Plan::Full {
                     collection,
-                    evidence: self.inner.keyed_replay_evidence(collection)?,
+                    evidence,
                 });
             }
         }
@@ -2275,5 +2345,49 @@ mod tests {
 
         let quiet = agree(&store.snapshot().unwrap(), "no change at all");
         assert_eq!(quiet, landed);
+    }
+
+    #[test]
+    fn slow_keyed_replay_observer_reports_only_heavy_deltas() {
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        static RECORDED: StdMutex<Vec<SlowKeyedReplay>> = StdMutex::new(Vec::new());
+        fn capture(report: SlowKeyedReplay) {
+            RECORDED.lock().unwrap().push(report);
+        }
+
+        let collection = Inline::new([0x42; 32]);
+        let empty: KeyedReplayEvidence = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        set_slow_keyed_replay_observer(Some(capture));
+        RECORDED.lock().unwrap().clear();
+
+        let light = ThreadUsageDelta {
+            tid: Some(7),
+            elapsed: Duration::from_millis(5),
+            majflt: Some(1),
+            inblock: Some(8),
+            user_ns: Some(100),
+            sys_ns: Some(100),
+        };
+        maybe_report_slow_keyed_replay(collection, "unsettled", &empty, light);
+        assert!(RECORDED.lock().unwrap().is_empty());
+
+        let heavy = ThreadUsageDelta {
+            tid: Some(7),
+            elapsed: Duration::from_millis(600),
+            majflt: Some(2_000),
+            inblock: Some(32_768),
+            user_ns: Some(1_000),
+            sys_ns: Some(500_000),
+        };
+        maybe_report_slow_keyed_replay(collection, "no_proofs_for", &empty, heavy);
+        set_slow_keyed_replay_observer(None);
+
+        let reports = RECORDED.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].collection, collection);
+        assert_eq!(reports[0].reason, "no_proofs_for");
+        assert_eq!(reports[0].usage, heavy);
     }
 }

@@ -138,6 +138,12 @@ impl From<(usize, usize, usize, usize)> for Census {
 /// Publication counts are successful insert calls, not unique or transferred bytes.
 #[derive(Clone, Debug)]
 pub enum Event {
+    PendingChecked {
+        collection: CollectionHandle,
+        algorithm: Id,
+        pending: Option<usize>,
+        usage: triblespace_core::debug::thread_usage::ThreadUsageDelta,
+    },
     HopStarted {
         collection: CollectionHandle,
     },
@@ -1443,7 +1449,18 @@ async fn maintenance_pass_inner<
                 .and_then(|facts| descriptor::mapping_algorithm(facts).ok().flatten());
             let registered_pending = hop_algorithm
                 .filter(|algorithm| registered.runs(*algorithm))
-                .map(|algorithm| registered.pending(&observed_pending, handle, algorithm));
+                .map(|algorithm| {
+                    let start = triblespace_core::debug::thread_usage::ThreadUsageSample::now();
+                    let result = registered.pending(&observed_pending, handle, algorithm);
+                    let usage = start.elapsed();
+                    observer(Event::PendingChecked {
+                        collection: handle,
+                        algorithm,
+                        pending: result.as_ref().ok().copied(),
+                        usage,
+                    });
+                    result
+                });
             let needed = match registered_pending {
                 Some(Ok(0)) => {
                     // Attached registrations still run when their own or

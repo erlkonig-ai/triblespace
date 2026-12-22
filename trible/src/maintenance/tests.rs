@@ -2402,3 +2402,81 @@ async fn mid_pass_recheck_skips_newly_partial_and_failing_fresh_handles() {
     drop(driver);
     pile.close().unwrap();
 }
+
+#[tokio::test]
+async fn pending_checked_event_is_emitted_even_when_pending_is_zero() {
+    use triblespace_core::collection::{CollectionRealizationError, DerivedMapping, Maintenance};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[88; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+    let src = pile.collection("src-pending", policy.clone()).unwrap();
+    let target = pile.derive_with(src, CopyNodes, policy).unwrap();
+
+    struct ZeroPending(DerivedMapping<CopyNodes>);
+
+    impl Mappings for ZeroPending {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.0.runs(algorithm)
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            _snapshot: &R,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+        ) -> Result<usize, CollectionRealizationError> {
+            Ok(0)
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            _pile: &'a mut S,
+            _snapshot: &S::Snapshot,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+            _signer: &'a SigningKey,
+        ) -> Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            panic!("zero-pending target must not invoke maintain")
+        }
+    }
+
+    let mut driver = Driver::new([Target::Handle(target.handle())], false, SuccinctBackend::Cpu)
+        .unwrap()
+        .with_registered(ZeroPending(DerivedMapping::new(COPY_NODES)));
+
+    let mut events = Vec::new();
+    driver
+        .tick(&mut pile, &signer, &mut |event| events.push(event))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::PendingChecked {
+                collection,
+                algorithm,
+                pending: Some(0),
+                ..
+            } if *collection == target.handle() && *algorithm == COPY_NODES
+        )),
+        "expected PendingChecked(pending=0) even when hop is skipped; got {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::HopStarted { .. })),
+        "zero-pending target must skip HopStarted"
+    );
+
+    drop(driver);
+    pile.close().unwrap();
+}
