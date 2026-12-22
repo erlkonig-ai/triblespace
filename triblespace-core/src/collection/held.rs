@@ -1007,21 +1007,27 @@ impl<T: HeldSource> State<T> {
             Ok(found) => {
                 for collection in judged {
                     let raw = &collection.raw;
+                    let unrouted = found.unrouted.contains(raw);
+                    if unrouted {
+                        // Descriptor was missing while proofs waited: arm
+                        // `keyed_proof_recheck` even if `woken` is true so
+                        // advancing `keyed_claims_at` can never strand a delta
+                        // proof whose descriptor arrived concurrently (Agy's Lean
+                        // invariant catch, 6ec2adba).
+                        self.keyed_proof_recheck.insert(&Entry::new(raw));
+                    }
                     if found.full_keyed_proof_checked.contains(raw) && !woken(self, raw) {
                         self.clear_awaited_proof_blobs(raw);
                     }
                     if woken(self, raw) {
                         continue;
                     }
-                    if !found.unrouted.contains(raw) {
+                    if !unrouted {
                         self.unjudged.remove(raw);
                         self.legacy_proof_recheck.remove(raw);
                         self.keyed_proof_recheck.remove(raw);
                         continue;
                     }
-                    // Descriptor was missing while proofs waited: keep both
-                    // proof rechecks armed until the descriptor arrives.
-                    self.keyed_proof_recheck.insert(&Entry::new(raw));
                     // Not resident when judged; arrived since, or awaited.
                     let arrived = self.fed_count != read_at
                         && self
@@ -1035,9 +1041,51 @@ impl<T: HeldSource> State<T> {
                     };
                     self.unjudged.replace(&Entry::with_value(raw, from));
                 }
+                // Compute mid-judgement blob changes once per overlapping
+                // observation (never per awaited handle), gating the non-delta
+                // fallback on `StoreChanges::BLOBS` (Pisib e0a0ddce).
+                enum MidJudgeBlobs {
+                    Unchanged,
+                    Exact(BTreeSet<Raw>),
+                    AnyBlobChanged,
+                }
+                let mid_judge_blobs =
+                    if self.fed_count != read_at && !found.awaited_proof_blobs.is_empty() {
+                        match self.fed.as_ref() {
+                            Some(fed) => match fed.changed_blob_handles(&snapshot) {
+                                Some(changed) => {
+                                    if changed.is_empty() {
+                                        MidJudgeBlobs::Unchanged
+                                    } else {
+                                        MidJudgeBlobs::Exact(changed.into_iter().collect())
+                                    }
+                                }
+                                None if fed
+                                    .changes_since(&snapshot)
+                                    .contains(StoreChanges::BLOBS) =>
+                                {
+                                    MidJudgeBlobs::AnyBlobChanged
+                                }
+                                None => MidJudgeBlobs::Unchanged,
+                            },
+                            None => MidJudgeBlobs::Unchanged,
+                        }
+                    } else {
+                        MidJudgeBlobs::Unchanged
+                    };
                 for (collection, blob) in found.awaited_proof_blobs {
                     if self.held.get(&collection).is_some() {
                         self.record_awaited_proof_blob(&collection, &blob);
+                        let arrived = match &mid_judge_blobs {
+                            MidJudgeBlobs::Unchanged => false,
+                            MidJudgeBlobs::Exact(changed) => changed.contains(&blob),
+                            MidJudgeBlobs::AnyBlobChanged => true,
+                        };
+                        if arrived {
+                            self.unjudged
+                                .replace(&Entry::with_value(&collection, self.fed_count));
+                            self.keyed_proof_recheck.insert(&Entry::new(&collection));
+                        }
                     }
                 }
                 let at = self.fed_count;

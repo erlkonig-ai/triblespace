@@ -2494,3 +2494,280 @@ fn held_index_skips_unrelated_blobs_and_local_merges_and_wakes_on_delta_and_awai
     drop((v0, v2, v3, v4, snap, snap_after_merge, snap_unrel, held, work));
     pile.close().unwrap();
 }
+
+/// Regression for Pisib's concurrent-arrival review (`8f95e9dd`): if a detached
+/// proof signature blob `X` is observed in `S+X` WHILE `proof_seeds` is running
+/// unlocked against `S` (before `awaited_proof_blobs` records `X`), `apply_judgement`
+/// must detect that `X` changed in `S..fed` and re-queue `col` without needing
+/// any further writes.
+#[test]
+fn held_index_does_not_lose_detached_proof_blob_observed_during_unlocked_judgement() {
+    use crate::collection::covered::{KeyedReplayEvidence, KeyedSeedEvidence, RecordDelta};
+    use crate::collection::held::HeldIndex;
+    use crate::collection::{CollectionRead, CollectionRecord, CollectionRecordSelector};
+    use crate::repo::pile::PileFileSnapshot;
+    use crate::repo::{
+        BlobStoreGet, BlobStoreList, CapabilityProofRead, StoreChanges, StoreDependencies,
+        StoreSnapshot,
+    };
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct Hook {
+        armed: Mutex<bool>,
+        entered: Mutex<bool>,
+        released: Mutex<bool>,
+        cvar: Condvar,
+    }
+
+    impl Hook {
+        fn new() -> Self {
+            Self {
+                armed: Mutex::new(false),
+                entered: Mutex::new(false),
+                released: Mutex::new(false),
+                cvar: Condvar::new(),
+            }
+        }
+        fn arm(&self) {
+            *self.armed.lock().unwrap() = true;
+        }
+        fn pause_if_armed(&self) {
+            let mut armed = self.armed.lock().unwrap();
+            if !*armed {
+                return;
+            }
+            *armed = false;
+            drop(armed);
+            *self.entered.lock().unwrap() = true;
+            self.cvar.notify_all();
+            let mut released = self.released.lock().unwrap();
+            while !*released {
+                released = self.cvar.wait(released).unwrap();
+            }
+        }
+        fn wait_until_entered(&self) {
+            let mut entered = self.entered.lock().unwrap();
+            while !*entered {
+                entered = self.cvar.wait(entered).unwrap();
+            }
+        }
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    #[derive(Clone)]
+    struct PausingPileSnap {
+        inner: PileFileSnapshot,
+        hook: Arc<Hook>,
+    }
+
+    impl StoreSnapshot for PausingPileSnap {
+        fn changes_since(&self, previous: &Self) -> StoreChanges {
+            self.inner.changes_since(&previous.inner)
+        }
+        fn changes_for(&self, previous: &Self, deps: &StoreDependencies) -> StoreChanges {
+            self.inner.changes_for(&previous.inner, deps)
+        }
+    }
+    impl BlobStoreGet for PausingPileSnap {
+        type GetError<E: std::error::Error + Send + Sync + 'static> =
+            <PileFileSnapshot as BlobStoreGet>::GetError<E>;
+        fn get<T, S>(
+            &self,
+            handle: Inline<Handle<S>>,
+        ) -> Result<T, Self::GetError<<T as crate::blob::TryFromBlob<S>>::Error>>
+        where
+            S: crate::blob::BlobEncoding + 'static,
+            T: crate::blob::TryFromBlob<S>,
+            Handle<S>: crate::inline::InlineEncoding,
+        {
+            self.inner.get(handle)
+        }
+    }
+    impl BlobStoreList for PausingPileSnap {
+        type Iter<'a> = <PileFileSnapshot as BlobStoreList>::Iter<'a>;
+        type Err = <PileFileSnapshot as BlobStoreList>::Err;
+        fn blobs<'a>(&'a self) -> Self::Iter<'a> {
+            self.inner.blobs()
+        }
+        fn contains_blob<S>(&self, handle: Inline<Handle<S>>) -> Result<bool, Self::Err>
+        where
+            S: crate::blob::BlobEncoding + 'static,
+            Handle<S>: crate::inline::InlineEncoding,
+        {
+            self.inner.contains_blob(handle)
+        }
+        fn blobs_diff<'a>(&'a self, old: &Self) -> Self::Iter<'a> {
+            self.inner.blobs_diff(&old.inner)
+        }
+    }
+    impl CollectionRead for PausingPileSnap {
+        type RecordsError = <PileFileSnapshot as CollectionRead>::RecordsError;
+        type RecordIter<'a> = <PileFileSnapshot as CollectionRead>::RecordIter<'a>;
+        fn records<'a>(&'a self) -> Result<Self::RecordIter<'a>, Self::RecordsError> {
+            self.inner.records()
+        }
+        fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
+            self.inner.collections()
+        }
+        fn select_records(
+            &self,
+            selectors: &BTreeSet<CollectionRecordSelector>,
+        ) -> Result<Vec<CollectionRecord>, Self::RecordsError> {
+            self.inner.select_records(selectors)
+        }
+    }
+    impl CapabilityProofRead for PausingPileSnap {
+        type ProofsError = <PileFileSnapshot as CapabilityProofRead>::ProofsError;
+        type ProofIter<'a> = <PileFileSnapshot as CapabilityProofRead>::ProofIter<'a>;
+        fn proofs<'a>(&'a self) -> Result<Self::ProofIter<'a>, Self::ProofsError> {
+            self.inner.proofs()
+        }
+    }
+    impl RecordDelta for PausingPileSnap {
+        fn for_each_record_since(&self, since: Option<&Self>, each: &mut dyn FnMut(&CollectionRecord)) {
+            self.inner
+                .for_each_record_since(since.map(|s| &s.inner), each)
+        }
+        fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+            self.inner.keyed_replay_collections(before.map(|b| &b.inner))
+        }
+        fn keyed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+            self.inner.keyed_record_collections(&before.inner)
+        }
+        fn keyed_seed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+            self.inner.keyed_seed_record_collections(&before.inner)
+        }
+        fn keyed_replay_evidence(
+            &self,
+            collection: CollectionHandle,
+        ) -> Result<KeyedReplayEvidence, Self::RecordsError> {
+            self.inner.keyed_replay_evidence(collection)
+        }
+        fn keyed_seed_evidence(
+            &self,
+            collection: CollectionHandle,
+        ) -> Result<KeyedSeedEvidence, Self::RecordsError> {
+            self.inner.keyed_seed_evidence(collection)
+        }
+        fn keyed_replay_delta(
+            &self,
+            before: &Self,
+            collection: CollectionHandle,
+        ) -> Option<Result<KeyedReplayEvidence, Self::RecordsError>> {
+            self.inner.keyed_replay_delta(&before.inner, collection)
+        }
+        fn keyed_seed_delta(
+            &self,
+            before: &Self,
+            collection: CollectionHandle,
+        ) -> Option<Result<KeyedSeedEvidence, Self::RecordsError>> {
+            self.hook.pause_if_armed();
+            self.inner.keyed_seed_delta(&before.inner, collection)
+        }
+        fn keyed_proofs_for(
+            &self,
+            collection: CollectionHandle,
+        ) -> Option<Result<Vec<KeyedCapabilityProof>, Self::RecordsError>> {
+            self.inner.keyed_proofs_for(collection)
+        }
+        fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+            self.inner.changed_blob_handles(&before.inner)
+        }
+        fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
+            self.inner.legacy_proofs_changed(&before.inner)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held-concurrent-proof.pile");
+    std::fs::File::create(&path).unwrap();
+
+    let root = Signer::ml_dsa_44_from_seed(&[85; 32]).unwrap();
+    let delegate = Signer::ml_dsa_44_from_seed(&[86; 32]).unwrap();
+    let root_key = root.public_key().get_handle();
+
+    let mut pile = super::super::Pile::open_as_keyed(&path, root_key).unwrap();
+    let col = pile
+        .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+            "held-concurrent-proof",
+            quorum_binding(
+                entity! { capability_action: ACTION_WRITE },
+                [root.public_key()],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    pile.commit_keyed(col, &root, entity! { metadata::name: "init" })
+        .unwrap();
+    pile.put::<SigningPublicKey, _>(delegate.public_key())
+        .unwrap();
+
+    let hook = Arc::new(Hook::new());
+    let held: Arc<HeldIndex<PausingPileSnap>> = Arc::new(HeldIndex::default());
+    held.track([col.handle()]);
+    assert!(held.drive());
+    let mut work = held.work();
+
+    let s0 = PausingPileSnap {
+        inner: SnapshotSource::snapshot(&mut *pile).unwrap(),
+        hook: hook.clone(),
+    };
+    let _ = held.observe(&s0, true);
+    assert!(work.run_until_idle());
+
+    // Append proof P without its detached signature blob X yet.
+    let (proof, proof_sig) = KeyedCapabilityProof::new(
+        col.handle().into(),
+        &root,
+        write_capability(),
+        delegate.public_key().get_handle(),
+    )
+    .unwrap();
+    let sig_raw = proof_sig.get_handle().raw;
+    let del_raw = delegate.public_key().get_handle().raw;
+    (*pile).append_successor_body(proof.as_bytes()).unwrap();
+    let s_proof = PausingPileSnap {
+        inner: SnapshotSource::snapshot(&mut *pile).unwrap(),
+        hook: hook.clone(),
+    };
+    let _ = held.observe(&s_proof, true);
+
+    // Pause the driver inside unlocked `proof_seeds` on `s_proof`.
+    hook.arm();
+    let driver = std::thread::spawn(move || {
+        assert!(work.run_until_idle());
+        work
+    });
+    hook.wait_until_entered();
+
+    // While `proof_seeds(s_proof)` is paused before `apply_judgement`, land X
+    // and observe `s_proof + X` (before `awaited_proof_blobs` contains X!).
+    pile.put::<SigningSignature, _>(proof_sig).unwrap();
+    let s_with_sig = PausingPileSnap {
+        inner: SnapshotSource::snapshot(&mut *pile).unwrap(),
+        hook: hook.clone(),
+    };
+    let _ = held.observe(&s_with_sig, true);
+
+    // Resume the driver with ZERO further writes or observes; `apply_judgement`
+    // must notice X changed in `s_proof..s_with_sig`, re-queue, and admit P's seeds.
+    hook.release();
+    let work = driver.join().unwrap();
+    let final_view = held.observe(&s_with_sig, true);
+    let held_set = final_view.held(col.handle()).expect("collection built");
+    assert!(
+        held_set.has_prefix(&sig_raw),
+        "concurrently observed detached signature blob must not be lost"
+    );
+    assert!(
+        held_set.has_prefix(&del_raw),
+        "delegate key blob referenced by P must join held"
+    );
+
+    drop((s0, s_proof, s_with_sig, final_view, held, work));
+    pile.close().unwrap();
+}
