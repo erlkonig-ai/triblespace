@@ -2000,3 +2000,214 @@ async fn dynamic_due_now_and_consumed_deadline_with_future_retry_still_run() {
     drop(driver);
     pile.close().unwrap();
 }
+
+/// Non-partial targets run ahead of already-backlogged (`Progress::Partial`)
+/// targets on every subsequent pass regardless of per-author hash order, and
+/// fresh commits arriving during one Partial hop are serviced before the next
+/// Partial target runs.
+#[tokio::test]
+async fn non_partial_targets_run_before_partial_backlog_and_between_partial_hops() {
+    use std::sync::Mutex;
+    use triblespace::macros::entity;
+    use triblespace_core::collection::{CollectionRealizationError, DerivedMapping, Maintenance};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("partial-priority.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[77; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+
+    // Mint enough collections so at least one Partial handle sorts BEFORE the
+    // non-partial handle under the per-author hash order, making the tiering
+    // check non-vacuous.
+    let author = signer.verifying_key().to_bytes();
+    let hash_rank = |h: CollectionHandle| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"trible/maintenance-target-order");
+        hasher.update(&author);
+        hasher.update(&h.raw);
+        (*hasher.finalize().as_bytes(), h.raw)
+    };
+    let mut candidates = Vec::new();
+    for idx in 0..8usize {
+        let src = pile
+            .collection(&format!("tier-src-{idx}"), policy.clone())
+            .unwrap();
+        let copy = pile.derive_with(src, CopyNodes, policy.clone()).unwrap();
+        candidates.push((src, copy));
+    }
+    let hot_root = candidates
+        .iter()
+        .map(|(src, _)| *src)
+        .max_by_key(|h| hash_rank(h.handle()))
+        .unwrap();
+    let mut copies: Vec<_> = candidates
+        .iter()
+        .map(|(_, copy)| *copy)
+        .filter(|c| hash_rank(c.handle()) < hash_rank(hot_root.handle()))
+        .collect();
+    copies.sort_by_key(|c| hash_rank(c.handle()));
+    assert!(
+        copies.len() >= 2,
+        "need at least two copies sorting ahead of hot_root in per-author hash order"
+    );
+    let partial_a = copies[0];
+    let partial_b = copies[1];
+    assert!(hash_rank(partial_a.handle()) < hash_rank(hot_root.handle()));
+    assert!(hash_rank(partial_b.handle()) < hash_rank(hot_root.handle()));
+
+    struct MidPassInject {
+        inner: DerivedMapping<CopyNodes>,
+        partial_handles: BTreeSet<CollectionHandle>,
+        remaining_partial: Mutex<BTreeMap<CollectionHandle, usize>>,
+        inject_on_handle: CollectionHandle,
+        inject_target: Collection<SimpleArchive>,
+        inject_done: std::sync::atomic::AtomicBool,
+    }
+
+    impl Mappings for MidPassInject {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.inner.runs(algorithm)
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            _snapshot: &R,
+            handle: CollectionHandle,
+            _algorithm: Id,
+        ) -> Result<usize, CollectionRealizationError> {
+            Ok(usize::from(
+                self.remaining_partial
+                    .lock()
+                    .unwrap()
+                    .get(&handle)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0,
+            ))
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            _pile: &'a mut S,
+            _snapshot: &S::Snapshot,
+            _handle: CollectionHandle,
+            _algorithm: Id,
+            _signer: &'a SigningKey,
+        ) -> Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            panic!("mid-pass inject registration uses maintain_limited")
+        }
+
+        fn maintain_limited<'a, S>(
+            &'a self,
+            pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            handle: CollectionHandle,
+            _algorithm: Id,
+            signer: &'a SigningKey,
+            _budget: Budget,
+        ) -> impl std::future::Future<
+            Output = Result<(S::Snapshot, Progress), CollectionRealizationError>,
+        > + Send
+               + 'a
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            let progress = if self.partial_handles.contains(&handle) {
+                let mut map = self.remaining_partial.lock().unwrap();
+                let left = map.entry(handle).or_insert(0);
+                if *left > 0 {
+                    *left -= 1;
+                }
+                if *left > 0 {
+                    Progress::Partial
+                } else {
+                    // On the second pass of `partial_a`, write a new commit to
+                    // `hot_root` so the driver must service `hot_root` before
+                    // starting `partial_b`.
+                    if handle == self.inject_on_handle
+                        && !self.inject_done.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        pile.commit(
+                            self.inject_target,
+                            signer,
+                            entity! { metadata::supersedes: &triblespace_core::id::genid() },
+                        )
+                        .unwrap();
+                    }
+                    Progress::Complete
+                }
+            } else {
+                Progress::Complete
+            };
+            let snapshot = snapshot.clone();
+            async move { Ok((snapshot, progress)) }
+        }
+    }
+
+    let mut driver = Driver::new(
+        [
+            Target::Handle(partial_a.handle()),
+            Target::Handle(partial_b.handle()),
+            Target::Handle(hot_root.handle()),
+        ],
+        false,
+        SuccinctBackend::Cpu,
+    )
+    .unwrap()
+    .with_registered(MidPassInject {
+        inner: DerivedMapping::new(COPY_NODES),
+        partial_handles: BTreeSet::from([partial_a.handle(), partial_b.handle()]),
+        remaining_partial: Mutex::new(BTreeMap::from([
+            (partial_a.handle(), 2),
+            (partial_b.handle(), 2),
+        ])),
+        inject_on_handle: partial_a.handle(),
+        inject_target: hot_root,
+        inject_done: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    // Pass 1 marks partial_a and partial_b Partial, hot_root Complete.
+    driver
+        .tick(&mut pile, &signer, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Write a new commit to `hot_root`, which has HIGHER hash rank than both
+    // Partial backlogs. During Pass 2, `partial_a` also injects another commit
+    // into `hot_root` before `partial_b` runs.
+    pile.commit(
+        hot_root,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    let mut observed_starts = Vec::new();
+    driver
+        .tick(&mut pile, &signer, &mut |event| {
+            if let Event::HopStarted { collection } = event {
+                observed_starts.push(collection);
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observed_starts,
+        vec![
+            hot_root.handle(),
+            partial_a.handle(),
+            hot_root.handle(),
+            partial_b.handle(),
+        ],
+        "non-partial hot_root must run before partial_a and again before partial_b when dirtied mid-pass"
+    );
+
+    drop(driver);
+    pile.close().unwrap();
+}

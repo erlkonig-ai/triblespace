@@ -43,7 +43,7 @@
 //! Tokenization is deliberately outside this type.  Callers supply typed term
 //! values produced by their own explicit recipe.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fmt;
 use std::marker::PhantomData;
@@ -255,54 +255,103 @@ impl<D: InlineEncoding, T: InlineEncoding> PortableBM25Index<D, T> {
         Docs: IntoIterator<Item = RawInline>,
         Counts: IntoIterator<Item = (RawInline, RawInline, u32)>,
     {
-        let mut docs: BTreeSet<RawInline> = documents.into_iter().collect();
-        let mut frequencies: BTreeMap<(RawInline, RawInline), u32> = BTreeMap::new();
-        for (document, term, frequency) in counts {
-            if frequency == 0 {
-                return Err(PortableBM25Error::new("term frequencies must be positive"));
-            }
-            docs.insert(document);
-            frequencies
-                .entry((term, document))
-                .and_modify(|old| *old = (*old).max(frequency))
-                .or_insert(frequency);
-        }
-
+        let mut docs: Vec<RawInline> = documents.into_iter().collect();
+        docs.sort_unstable();
+        docs.dedup();
         if docs.len() > u32::MAX as usize {
             return Err(PortableBM25Error::new(
                 "portable BM25 supports at most u32::MAX documents",
             ));
         }
 
-        let docs: Vec<_> = docs.into_iter().collect();
-        let doc_codes: BTreeMap<_, _> = docs
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(code, document)| (document, code as u32))
-            .collect();
+        let mut fast_entries: Vec<(RawInline, u32, u32)> = Vec::new();
+        let mut extra_docs: Vec<RawInline> = Vec::new();
+        let mut raw_entries: Vec<(RawInline, RawInline, u32)> = Vec::new();
+        let mut last_doc: Option<(RawInline, u32)> = None;
+        for (document, term, frequency) in counts {
+            if frequency == 0 {
+                return Err(PortableBM25Error::new("term frequencies must be positive"));
+            }
+            if extra_docs.is_empty() {
+                let code = match last_doc {
+                    Some((prev, code)) if prev == document => Some(code),
+                    _ => docs.binary_search(&document).ok().map(|i| i as u32),
+                };
+                if let Some(code) = code {
+                    last_doc = Some((document, code));
+                    fast_entries.push((term, code, frequency));
+                    continue;
+                }
+                extra_docs.push(document);
+                raw_entries.reserve(fast_entries.len() + 1);
+                for (t, c, f) in fast_entries.drain(..) {
+                    raw_entries.push((t, docs[c as usize], f));
+                }
+                raw_entries.push((term, document, frequency));
+            } else {
+                extra_docs.push(document);
+                raw_entries.push((term, document, frequency));
+            }
+        }
+
+        if !extra_docs.is_empty() {
+            docs.extend(extra_docs);
+            docs.sort_unstable();
+            docs.dedup();
+            if docs.len() > u32::MAX as usize {
+                return Err(PortableBM25Error::new(
+                    "portable BM25 supports at most u32::MAX documents",
+                ));
+            }
+            fast_entries.reserve(raw_entries.len());
+            let mut cached: Option<(RawInline, u32)> = None;
+            for (term, document, frequency) in raw_entries {
+                let code = match cached {
+                    Some((prev, code)) if prev == document => code,
+                    _ => {
+                        let code = docs
+                            .binary_search(&document)
+                            .expect("every posting document is in docs")
+                            as u32;
+                        cached = Some((document, code));
+                        code
+                    }
+                };
+                fast_entries.push((term, code, frequency));
+            }
+        }
+
+        Self::encode_sorted_postings(docs, fast_entries)
+    }
+
+    fn encode_sorted_postings(
+        docs: Vec<RawInline>,
+        mut entries: Vec<(RawInline, u32, u32)>,
+    ) -> Result<Self, PortableBM25Error> {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut lengths = vec![0u64; docs.len()];
         let mut terms = Vec::new();
-        let mut postings = Vec::with_capacity(frequencies.len());
+        let mut postings = Vec::with_capacity(entries.len());
         let mut ends = Vec::new();
-        let mut current_term = None;
-        for ((term, document), frequency) in frequencies {
-            if current_term != Some(term) {
-                if current_term.is_some() {
-                    ends.push(postings.len() as u64);
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            let term = entries[idx].0;
+            terms.push(term);
+            while idx < entries.len() && entries[idx].0 == term {
+                let code = entries[idx].1;
+                let mut frequency = entries[idx].2;
+                idx += 1;
+                while idx < entries.len() && entries[idx].0 == term && entries[idx].1 == code {
+                    frequency = frequency.max(entries[idx].2);
+                    idx += 1;
                 }
-                terms.push(term);
-                current_term = Some(term);
+                let length = &mut lengths[code as usize];
+                *length = length
+                    .checked_add(u64::from(frequency))
+                    .ok_or_else(|| PortableBM25Error::new("document length overflows u64"))?;
+                postings.push((code, frequency));
             }
-            let code = doc_codes[&document];
-            let length = &mut lengths[code as usize];
-            *length = length
-                .checked_add(u64::from(frequency))
-                .ok_or_else(|| PortableBM25Error::new("document length overflows u64"))?;
-            postings.push((code, frequency));
-        }
-        if current_term.is_some() {
             ends.push(postings.len() as u64);
         }
         debug_assert_eq!(terms.len(), ends.len());
@@ -388,24 +437,47 @@ impl<D: InlineEncoding, T: InlineEncoding> PortableBM25Index<D, T> {
         T: 'a,
         I: IntoIterator<Item = &'a Self>,
     {
-        let mut documents = BTreeSet::new();
-        let mut counts: BTreeMap<(RawInline, RawInline), u32> = BTreeMap::new();
-        for index in indexes {
-            documents.extend(index.raw_document_keys());
-            for row in index.raw_exact_frequencies() {
-                let (document, term, frequency) = row?;
-                counts
-                    .entry((term, document))
-                    .and_modify(|old| *old = (*old).max(frequency))
-                    .or_insert(frequency);
+        let inputs: Vec<&Self> = indexes.into_iter().collect();
+        let total_docs: usize = inputs.iter().map(|i| i.layout.doc_count).sum();
+        let total_postings: usize = inputs.iter().map(|i| i.layout.posting_count).sum();
+        let mut docs = Vec::with_capacity(total_docs);
+        for index in &inputs {
+            docs.extend(index.raw_document_keys());
+        }
+        docs.sort_unstable();
+        docs.dedup();
+        if docs.len() > u32::MAX as usize {
+            return Err(PortableBM25Error::new(
+                "portable BM25 supports at most u32::MAX documents",
+            ));
+        }
+
+        let mut entries = Vec::with_capacity(total_postings);
+        for index in &inputs {
+            let mut remap = Vec::with_capacity(index.layout.doc_count);
+            for raw in index.raw_document_keys() {
+                let code = docs
+                    .binary_search(&raw)
+                    .expect("input document is present in merged docs")
+                    as u32;
+                remap.push(code);
+            }
+            for term_index in 0..index.layout.term_count {
+                let term = index.term_raw(term_index);
+                let range = index.checked_posting_range(term_index)?;
+                for posting_index in range {
+                    let (local_code, frequency) = index.posting(posting_index);
+                    if frequency == 0 {
+                        return Err(PortableBM25Error::new("term frequencies must be positive"));
+                    }
+                    let mapped = remap.get(local_code as usize).copied().ok_or_else(|| {
+                        PortableBM25Error::new("posting document ordinal out of range")
+                    })?;
+                    entries.push((term, mapped, frequency));
+                }
             }
         }
-        Self::from_raw_exact_counts(
-            documents,
-            counts
-                .into_iter()
-                .map(|((term, document), frequency)| (document, term, frequency)),
-        )
+        Self::encode_sorted_postings(docs, entries)
     }
 
     /// Merge two corpora.
@@ -1976,7 +2048,7 @@ mod tests {
             })
             .collect();
         let mut leaves = Vec::new();
-        let mut held = BTreeSet::new();
+        let mut held = std::collections::BTreeSet::new();
         for leaf in 0..9 {
             let mut leaf_docs = Vec::new();
             let mut leaf_counts = Vec::new();
@@ -2067,5 +2139,53 @@ mod tests {
                 assert_eq!(portable_score.to_bits(), resident_score.to_bits());
             }
         }
+    }
+
+    #[test]
+    fn from_exact_counts_unlisted_docs_and_duplicate_max_match_listed_bytes() {
+        let d0 = value(10);
+        let d1 = value(20);
+        let d2 = value(30);
+        let d_empty = value(5);
+        let t0 = value(1);
+        let t1 = value(2);
+
+        // Listed path (all posting docs present in `documents`):
+        let listed = TestIndex::from_exact_counts(
+            [d2, d_empty, d0, d1, d0],
+            [
+                (d0, t0, 2),
+                (d0, t0, 5),
+                (d0, t0, 3),
+                (d1, t1, 4),
+                (d2, t0, 1),
+                (d2, t1, 7),
+            ],
+        )
+        .unwrap();
+
+        // Unlisted fallback path (`d1` and `d2` omitted from `documents`):
+        let unlisted = TestIndex::from_exact_counts(
+            [d_empty, d0],
+            [
+                (d0, t0, 3),
+                (d2, t1, 7),
+                (d0, t0, 5),
+                (d1, t1, 4),
+                (d0, t0, 2),
+                (d2, t0, 1),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(listed.bytes(), unlisted.bytes());
+        assert_eq!(listed.doc_count(), 4);
+        assert_eq!(listed.term_count(), 2);
+        assert_eq!(listed.posting_count(), 4);
+        assert_lengths_are_frequency_sums(&listed);
+
+        // Zero frequency must still fail on both fast and fallback paths.
+        assert!(TestIndex::from_exact_counts([d0], [(d0, t0, 0)]).is_err());
+        assert!(TestIndex::from_exact_counts([], [(d1, t0, 0)]).is_err());
     }
 }

@@ -138,11 +138,56 @@ impl InlineEncoding for NgramHash {
 /// assert_eq!(vs[0], vs[2]);
 /// assert_ne!(vs[0], vs[1]);
 /// ```
+/// Streaming counterpart of [`hash_tokens`] that invokes `emit` for each
+/// hashed word and non-ASCII symbol grapheme without allocating an
+/// intermediate token vector or per-word `String`s.
+pub fn for_each_hash_token(text: &str, mut emit: impl FnMut(Inline<WordHash>)) {
+    let mut scratch = Vec::new();
+    for raw in text.split_ascii_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| c.is_ascii_punctuation());
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_alnum = if trimmed.is_ascii() {
+            trimmed.bytes().any(|b| b.is_ascii_alphanumeric())
+        } else {
+            trimmed.chars().any(|c| c.is_alphanumeric())
+        };
+        if !has_alnum {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        // In UTF-8, ASCII `A..=Z` never appears inside a multi-byte scalar, so
+        // byte-level `to_ascii_lowercase` matches `char::to_ascii_lowercase`
+        // identically.
+        let hash = if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+            *blake3::hash(bytes).as_bytes()
+        } else {
+            scratch.clear();
+            scratch.extend(bytes.iter().map(|b| b.to_ascii_lowercase()));
+            *blake3::hash(&scratch).as_bytes()
+        };
+        emit(Inline::<WordHash>::new(hash));
+    }
+    if !text.is_ascii() {
+        for grapheme in text.graphemes(true) {
+            let has_non_ascii = grapheme.chars().any(|c| !c.is_ascii());
+            let has_symbol = grapheme.chars().any(|c| {
+                c.general_category_group() == GeneralCategoryGroup::Symbol || c.is_emoji_char()
+            });
+            if has_non_ascii && has_symbol {
+                emit(Inline::<WordHash>::new(
+                    *blake3::hash(grapheme.as_bytes()).as_bytes(),
+                ));
+            }
+        }
+    }
+}
+
 pub fn hash_tokens(text: &str) -> Vec<Inline<WordHash>> {
-    normalize_words(text)
-        .chain(symbol_graphemes(text))
-        .map(|w| Inline::<WordHash>::new(*blake3::hash(w.as_bytes()).as_bytes()))
-        .collect()
+    let mut out = Vec::new();
+    for_each_hash_token(text, |token| out.push(token));
+    out
 }
 
 /// Word-normalization pipeline used by [`hash_tokens`] and
@@ -171,25 +216,8 @@ fn normalize_words(text: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// Extra symbol terms for [`hash_tokens`]. Extended grapheme clusters
-/// keep multi-code-point emoji (ZWJ sequences, flags, skin-tone
-/// modifiers) atomic, while the Unicode general category distinguishes
-/// symbols from punctuation such as em dashes and ellipses.
-///
-/// ASCII symbols stay on the old path and are not added here: code-heavy
-/// corpora contain enough `+`, `=`, and `$` to inflate every document's
-/// term list without helping the Unicode lookup this path is for.
-fn symbol_graphemes(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.graphemes(true)
-        .filter(|grapheme| {
-            let has_non_ascii = grapheme.chars().any(|c| !c.is_ascii());
-            let has_symbol = grapheme.chars().any(|c| {
-                c.general_category_group() == GeneralCategoryGroup::Symbol || c.is_emoji_char()
-            });
-            has_non_ascii && has_symbol
-        })
-        .map(str::to_owned)
-}
+/// Extra symbol terms are emitted inside [`for_each_hash_token`] on
+/// non-ASCII inputs only; ASCII inputs contain no non-ASCII graphemes.
 
 /// Word-level bigram tokenizer for phrase-aware retrieval.
 ///
@@ -405,9 +433,34 @@ pub fn code_tokens(text: &str) -> Vec<Inline<WordHash>> {
 /// // "fox" and "foxes" share the "fox" trigram.
 /// assert!(ngram_tokens("foxes", 3).contains(&ngram_tokens("fox", 3)[0]));
 /// ```
-pub fn ngram_tokens(text: &str, n: usize) -> Vec<Inline<NgramHash>> {
+/// Streaming counterpart of [`ngram_tokens`] that avoids intermediate
+/// `Vec<char>` and per-gram `String` allocations on ASCII text while keeping
+/// exact Unicode normalization on non-ASCII inputs.
+pub fn for_each_ngram_token(text: &str, n: usize, mut emit: impl FnMut(Inline<NgramHash>)) {
     if n == 0 {
-        return Vec::new();
+        return;
+    }
+
+    if text.is_ascii() {
+        let mut run = Vec::new();
+        for &b in text.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                run.push(b.to_ascii_lowercase());
+            } else if !run.is_empty() {
+                if run.len() >= n {
+                    for window in run.windows(n) {
+                        emit(Inline::<NgramHash>::new(*blake3::hash(window).as_bytes()));
+                    }
+                }
+                run.clear();
+            }
+        }
+        if run.len() >= n {
+            for window in run.windows(n) {
+                emit(Inline::<NgramHash>::new(*blake3::hash(window).as_bytes()));
+            }
+        }
+        return;
     }
 
     // Normalize: lowercase letters, replace other non-alphanumerics
@@ -423,7 +476,7 @@ pub fn ngram_tokens(text: &str, n: usize) -> Vec<Inline<NgramHash>> {
         }
     }
 
-    let mut out = Vec::new();
+    let mut gram = String::with_capacity(n * 4);
     for run in normalized.split_ascii_whitespace() {
         let chars: Vec<char> = run.chars().collect();
         if chars.len() < n {
@@ -434,17 +487,21 @@ pub fn ngram_tokens(text: &str, n: usize) -> Vec<Inline<NgramHash>> {
         // Different n values produce different-length inputs to
         // Blake3 for ASCII text, so 2-grams and 3-grams mixed in
         // one index don't collide at the hash level either.
-        let mut gram = String::with_capacity(n * 4);
         for window in chars.windows(n) {
             gram.clear();
             for &c in window {
                 gram.push(c);
             }
-            out.push(Inline::<NgramHash>::new(
+            emit(Inline::<NgramHash>::new(
                 *blake3::hash(gram.as_bytes()).as_bytes(),
             ));
         }
     }
+}
+
+pub fn ngram_tokens(text: &str, n: usize) -> Vec<Inline<NgramHash>> {
+    let mut out = Vec::new();
+    for_each_ngram_token(text, n, |token| out.push(token));
     out
 }
 
@@ -504,6 +561,65 @@ mod tests {
         let legacy_word =
             Inline::<WordHash>::new(*blake3::hash("sensor🛰️array".as_bytes()).as_bytes());
         assert!(touching_word.contains(&legacy_word));
+    }
+
+    #[test]
+    fn fast_hash_and_ngram_match_reference_on_ascii_and_unicode() {
+        let samples = [
+            "",
+            "   ---   ...  ",
+            "Hello, WORLD! Foo_Bar-baz 12345 UPPER lower MiXeD.",
+            "Über Straße café naïve — 🛰️ 👩‍🚀 sensor🛰️array Ω≈ç√",
+            "a ab abc abcd ABCDE 0123456789 foo-bar_baz.qux",
+        ];
+        for sample in samples {
+            let ref_words: Vec<Inline<WordHash>> = normalize_words(sample)
+                .chain(
+                    sample
+                        .graphemes(true)
+                        .filter(|g| {
+                            g.chars().any(|c| !c.is_ascii())
+                                && g.chars().any(|c| {
+                                    c.general_category_group() == GeneralCategoryGroup::Symbol
+                                        || c.is_emoji_char()
+                                })
+                        })
+                        .map(str::to_owned),
+                )
+                .map(|w| Inline::<WordHash>::new(*blake3::hash(w.as_bytes()).as_bytes()))
+                .collect();
+            assert_eq!(hash_tokens(sample), ref_words, "hash_tokens mismatch on {sample:?}");
+
+            for n in [0usize, 1, 2, 3, 4] {
+                let mut ref_ngrams = Vec::new();
+                if n > 0 {
+                    let mut normalized = String::with_capacity(sample.len());
+                    for c in sample.chars() {
+                        if c.is_alphanumeric() {
+                            for l in c.to_lowercase() {
+                                normalized.push(l);
+                            }
+                        } else {
+                            normalized.push(' ');
+                        }
+                    }
+                    for run in normalized.split_ascii_whitespace() {
+                        let chars: Vec<char> = run.chars().collect();
+                        for window in chars.windows(n) {
+                            let gram: String = window.iter().collect();
+                            ref_ngrams.push(Inline::<NgramHash>::new(
+                                *blake3::hash(gram.as_bytes()).as_bytes(),
+                            ));
+                        }
+                    }
+                }
+                assert_eq!(
+                    ngram_tokens(sample, n),
+                    ref_ngrams,
+                    "ngram_tokens(n={n}) mismatch on {sample:?}"
+                );
+            }
+        }
     }
 
     #[test]

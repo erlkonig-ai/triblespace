@@ -293,8 +293,16 @@ impl ProviderPublisher {
         }
         if self.initialized {
             let added = resident.leases.difference(&self.resident.leases);
-            self.startup.leases = self.startup.leases.intersect(&resident.leases);
-            self.additions.leases = self.additions.leases.intersect(&resident.leases);
+            // `startup` and `additions` stay subsets of `self.resident`, so
+            // `set ∩ new = set \ (old \ new)`. Since `difference` is key-only,
+            // `new.len() - added.len() == old.len()` proves `old ⊆ new` (zero
+            // removals) in O(1), skipping full-PATCH intersections on append-only
+            // piles.
+            if resident.leases.len() - added.len() != self.resident.leases.len() {
+                let removed = self.resident.leases.difference(&resident.leases);
+                self.startup.leases = self.startup.leases.difference(&removed);
+                self.additions.leases = self.additions.leases.difference(&removed);
+            }
             self.additions.leases.union(added);
         } else {
             self.initialized = true;
@@ -2225,6 +2233,102 @@ mod tests {
             stats.entries,
             stats.frames,
             stats.max_entries_per_frame,
+        );
+    }
+
+    #[test]
+    fn install_matches_intersect_across_additions_removals_and_same_count_swaps() {
+        let now = crate::clock::mono_now();
+        let make_set = |range: std::ops::Range<usize>| {
+            ProviderObservation::from_blob_handles(
+                range.map(|i| deterministic_bytes("triblespace.net/install-parity/v1", i)),
+            )
+            .into_set()
+        };
+
+        let mut publisher = ProviderPublisher::new(now);
+        let initial = make_set(0..64);
+        publisher.install(initial.clone(), now);
+
+        // Drain 10 startup keys so `startup` is a proper subset of `resident`.
+        let mut popped_startup = BTreeSet::new();
+        for _ in 0..10 {
+            let work = publisher.next(now).expect("startup work");
+            assert_eq!(work.lane, PublicationLane::Startup);
+            popped_startup.insert(work.key);
+        }
+
+        // 1. Pure append-only growth: old ⊆ new, zero removals.
+        let mut ref_startup = publisher.startup.leases.clone();
+        let mut ref_additions = publisher.additions.leases.clone();
+        let grown = make_set(0..80);
+        let added = grown.leases.difference(&initial.leases);
+        ref_startup = ref_startup.intersect(&grown.leases);
+        ref_additions = ref_additions.intersect(&grown.leases);
+        ref_additions.union(added);
+        publisher.install(grown.clone(), now);
+        assert_eq!(publisher.startup.leases, ref_startup);
+        assert_eq!(publisher.additions.leases, ref_additions);
+        assert_eq!(publisher.progress().incremental_pending, 16);
+
+        // 2. Same-count delete+add swap: `new.len() == old.len()`, yet keys
+        // were both removed (0..12) and added (80..92). Must still prune
+        // removed keys from both `startup` and `additions`.
+        let swapped = make_set(12..92);
+        assert_eq!(swapped.leases.len(), grown.leases.len());
+        let added = swapped.leases.difference(&grown.leases);
+        ref_startup = ref_startup.intersect(&swapped.leases);
+        ref_additions = ref_additions.intersect(&swapped.leases);
+        ref_additions.union(added);
+        publisher.install(swapped.clone(), now);
+        assert_eq!(publisher.startup.leases, ref_startup);
+        assert_eq!(publisher.additions.leases, ref_additions);
+
+        // 3. Shrink removing keys from both `startup` (12..30) and `additions` (64..70, 80..85).
+        let shrunk = ProviderObservation::from_blob_handles(
+            (30..64)
+                .chain(70..80)
+                .chain(85..92)
+                .map(|i| deterministic_bytes("triblespace.net/install-parity/v1", i)),
+        )
+        .into_set();
+        let added = shrunk.leases.difference(&swapped.leases);
+        ref_startup = ref_startup.intersect(&shrunk.leases);
+        ref_additions = ref_additions.intersect(&shrunk.leases);
+        ref_additions.union(added);
+        publisher.install(shrunk, now);
+        assert_eq!(publisher.startup.leases, ref_startup);
+        assert_eq!(publisher.additions.leases, ref_additions);
+    }
+
+    #[test]
+    fn install_append_only_incremental_stays_fast_with_large_startup() {
+        let now = crate::clock::mono_now();
+        let mut leases = BearerLocatorIndex::new();
+        for i in 0..10_000usize {
+            let h = deterministic_bytes("triblespace.net/install-scale/v1", i);
+            leases.replace(&PatchEntry::with_value(&blob_locator(h), h));
+        }
+        let mut publisher = ProviderPublisher::new(now);
+        publisher.install(ProviderSet { leases: leases.clone() }, now);
+        for _ in 0..200 {
+            let _ = publisher.next(now).expect("startup work");
+        }
+        let started = Instant::now();
+        for i in 10_000..10_050usize {
+            let h = deterministic_bytes("triblespace.net/install-scale/v1", i);
+            leases.replace(&PatchEntry::with_value(&blob_locator(h), h));
+            publisher.install(ProviderSet { leases: leases.clone() }, now);
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(publisher.progress().resident, 10_050);
+        assert_eq!(publisher.progress().startup_pending, 9_800);
+        assert_eq!(publisher.progress().incremental_pending, 50);
+        // 50 incremental append-only installs over 10k keys should stay well
+        // under a second even in unoptimized debug builds.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "50 append-only installs took {elapsed:?}"
         );
     }
 

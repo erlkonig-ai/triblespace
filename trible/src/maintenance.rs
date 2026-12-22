@@ -1302,8 +1302,10 @@ async fn maintenance_pass_inner<
     // Give independent authors different stable priorities over the same
     // explicit selection. This is local scheduling, not exclusive ownership:
     // nodes may still choose the same first target or perform overlapping work.
-    // Only the outer chain order changes; the dependency walk and canonical
-    // per-collection merge/derive plans below remain untouched.
+    // Non-partial targets run ahead of already-backlogged (`Progress::Partial`)
+    // targets so small hot collections (health, goals, messages) do not wait
+    // behind a long backfill hop; deterministic per-author hash order is kept
+    // within each tier.
     let author = op.author_bytes();
     let mut targets: Vec<_> = selected.iter().copied().collect();
     targets.sort_by_cached_key(|target| {
@@ -1313,9 +1315,40 @@ async fn maintenance_pass_inner<
         hash.update(&target.raw);
         (*hash.finalize().as_bytes(), target.raw)
     });
+    let (partial_targets, fresh_targets): (Vec<_>, Vec<_>) = targets.into_iter().partition(|t| {
+        state
+            .hops
+            .get(t)
+            .is_some_and(|hop| hop.progress == Progress::Partial)
+    });
 
     let mut attempted = BTreeSet::new();
-    for target in targets {
+    let mut fresh_handles: Vec<CollectionHandle> = Vec::new();
+    let mut schedule: Vec<(CollectionHandle, bool)> = Vec::new();
+    for target in fresh_targets {
+        schedule.push((target, false));
+    }
+    for (idx, target) in partial_targets.into_iter().enumerate() {
+        if idx > 0 {
+            // Re-check hot non-partial hops between successive Partial hops so
+            // newly arrived commits do not wait behind a chain of backlogs.
+            schedule.push((target, true));
+        } else {
+            schedule.push((target, false));
+        }
+    }
+
+    for (target, recheck_fresh) in schedule {
+        let mut handles_to_run: Vec<CollectionHandle> = Vec::new();
+        if recheck_fresh && !fresh_handles.is_empty() {
+            if let Ok(current) = pile.snapshot() {
+                for &handle in &fresh_handles {
+                    if state.needs_work(handle, &current) {
+                        handles_to_run.push(handle);
+                    }
+                }
+            }
+        }
         let snapshot = ObservedStore::new(
             pile.snapshot()
                 .map_err(|error| anyhow!("pile snapshot: {error:?}"))?,
@@ -1334,8 +1367,17 @@ async fn maintenance_pass_inner<
             }
         };
         drop(snapshot);
+        let is_target_partial = state
+            .hops
+            .get(&target)
+            .is_some_and(|hop| hop.progress == Progress::Partial);
         for handle in order {
-            attempted.insert(handle);
+            if attempted.insert(handle) && !is_target_partial {
+                fresh_handles.push(handle);
+            }
+            handles_to_run.push(handle);
+        }
+        for handle in handles_to_run {
             // Give shutdown and the runtime's I/O driver a boundary between
             // one-edge operations, including immediately-ready local stores.
             tokio::task::yield_now().await;

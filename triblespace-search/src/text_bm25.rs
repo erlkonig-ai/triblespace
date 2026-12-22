@@ -33,7 +33,7 @@
 //! silently missing document. Exact gets through an acquiring reader may
 //! obtain the text while its record and residency observation stay frozen.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use anybytes::View;
 use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
@@ -54,7 +54,8 @@ use triblespace_core::trible::{Fragment, A_START, TRIBLE_LEN, V_START};
 
 use crate::portable_bm25::{PortableBM25Blob, PortableBM25Index};
 use crate::tokens::{
-    bigram_tokens, code_tokens, hash_tokens, ngram_tokens, BigramHash, NgramHash, WordHash,
+    bigram_tokens, code_tokens, for_each_hash_token, for_each_ngram_token, BigramHash, NgramHash,
+    WordHash,
 };
 
 /// Stable identity of the text-attribute-to-BM25 mapping, whose documents are
@@ -126,13 +127,13 @@ impl Bm25Tokenizer {
             .find(|tokenizer| handle == tokenizer.name().to_inline())
     }
 
-    /// The raw 32-byte terms of `text` under this tokenizer.
-    fn terms(self, text: &str) -> Vec<RawInline> {
+    /// Emit the raw 32-byte terms of `text` under this tokenizer into `out`.
+    fn push_terms(self, text: &str, out: &mut Vec<RawInline>) {
         match self {
-            Self::Word => hash_tokens(text).into_iter().map(|t| t.raw).collect(),
-            Self::Bigram => bigram_tokens(text).into_iter().map(|t| t.raw).collect(),
-            Self::Code => code_tokens(text).into_iter().map(|t| t.raw).collect(),
-            Self::Trigram => ngram_tokens(text, 3).into_iter().map(|t| t.raw).collect(),
+            Self::Word => for_each_hash_token(text, |t| out.push(t.raw)),
+            Self::Bigram => out.extend(bigram_tokens(text).into_iter().map(|t| t.raw)),
+            Self::Code => out.extend(code_tokens(text).into_iter().map(|t| t.raw)),
+            Self::Trigram => for_each_ngram_token(text, 3, |t| out.push(t.raw)),
         }
     }
 }
@@ -306,6 +307,7 @@ impl CollectionAttachment for PortableBM25Blob {
 
         let mut documents: Vec<Inline<Handle<UTF8String>>> = Vec::with_capacity(texts.len());
         let mut counts: Vec<(Inline<Handle<UTF8String>>, RawInline, u32)> = Vec::new();
+        let mut term_buf: Vec<RawInline> = Vec::new();
         for raw in texts {
             let document = Inline::<Handle<UTF8String>>::new(raw);
             // The logical dependency is this exact text, not a claim about
@@ -330,16 +332,23 @@ impl CollectionAttachment for PortableBM25Blob {
                         .collect::<String>()
                 ))
             })?;
-            let mut frequencies: BTreeMap<RawInline, u32> = BTreeMap::new();
-            for term in argument.tokenizer.terms(&text) {
-                *frequencies.entry(term).or_insert(0) += 1;
-            }
+            term_buf.clear();
+            argument.tokenizer.push_terms(&text, &mut term_buf);
+            term_buf.sort_unstable();
             documents.push(document);
-            counts.extend(
-                frequencies
-                    .into_iter()
-                    .map(|(term, frequency)| (document, term, frequency)),
-            );
+            let mut i = 0usize;
+            while i < term_buf.len() {
+                let term = term_buf[i];
+                let mut freq = 1u32;
+                i += 1;
+                while i < term_buf.len() && term_buf[i] == term {
+                    freq = freq
+                        .checked_add(1)
+                        .ok_or_else(|| fatal("term frequency overflows u32"))?;
+                    i += 1;
+                }
+                counts.push((document, term, freq));
+            }
         }
 
         let index = match argument.tokenizer {
@@ -420,6 +429,7 @@ impl AttachMapping for TextAttributeToBm25 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokens::{hash_tokens, ngram_tokens};
     use triblespace_core::attribute::Attribute;
     use triblespace_core::blob::IntoBlob;
     use triblespace_core::collection::CollectionEncoding;
@@ -790,7 +800,7 @@ mod tests {
 
     /// Scores, per document, for one query, rounded to compare across two
     /// summation orders.
-    fn scores(view: &TextView, query: &str) -> BTreeMap<RawInline, i64> {
+    fn scores(view: &TextView, query: &str) -> std::collections::BTreeMap<RawInline, i64> {
         view.query()
             .unwrap()
             .query_multi(&hash_tokens(query))
