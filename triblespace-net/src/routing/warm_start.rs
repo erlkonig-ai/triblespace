@@ -165,12 +165,11 @@ fn lookup(
         // Admission remains subject to the same lookup bounds and local
         // failure cooldown. No second route table or responder authority.
         if !deferred.is_empty() {
-            machine.add_candidates(
+            machine.add_seeds(
                 deferred
                     .drain(..)
                     .filter(|peer| routes.query_eligible(*peer, crate::clock::mono_now())),
             );
-            machine.trim_shortlist();
         }
     }
     observed.responders = machine.closest_authenticated_responders().to_vec();
