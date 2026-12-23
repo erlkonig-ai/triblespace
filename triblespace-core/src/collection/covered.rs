@@ -323,6 +323,25 @@ impl Memo {
             take(&mut self.pending_keyed_merges, collection),
         )
     }
+
+    fn wake_keyed_awaiting_blob(&mut self, collection: CollectionHandle, blob: [u8; 32]) {
+        let (claims, attaches, merges) = self.index.take_keyed_awaiting_blob(collection, blob);
+        for claim in claims {
+            let key = keyed_pending_key(collection, claim.fingerprint().raw());
+            self.pending_keyed_claims
+                .insert(&Entry::with_value(&key, claim));
+        }
+        for attach in attaches {
+            let key = keyed_pending_key(collection, attach.fingerprint().raw());
+            self.pending_keyed_attaches
+                .insert(&Entry::with_value(&key, attach));
+        }
+        for merge in merges {
+            let key = keyed_pending_key(collection, merge.fingerprint().raw());
+            self.pending_keyed_merges
+                .insert(&Entry::with_value(&key, merge));
+        }
+    }
 }
 
 impl<S: SnapshotSource> Covered<S> {
@@ -624,8 +643,10 @@ where
                 if let Some(changed_blobs) = now.changed_blob_handles(fed) {
                     for blob in changed_blobs {
                         for collection in memo.index.keyed_collections_awaiting_blob(blob) {
-                            memo.keyed_settled.remove(&collection.raw);
-                            memo.clear_pending_keyed_in(collection);
+                            if memo.keyed_settled.get(&collection.raw).is_none() {
+                                continue;
+                            }
+                            memo.wake_keyed_awaiting_blob(collection, blob);
                         }
                     }
                     return;
@@ -642,8 +663,7 @@ where
                         .changes_for(fed, &dependencies)
                         .contains(StoreChanges::BLOBS)
                     {
-                        memo.keyed_settled.remove(&collection.raw);
-                        memo.clear_pending_keyed_in(collection);
+                        memo.wake_keyed_awaiting_blob(collection, blob.raw);
                     }
                 }
             }
@@ -1182,13 +1202,19 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                             match attach.verify(&self.inner) {
                                 Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
                                 Err(Unverified::KeyUnavailable) => {
-                                    memo.index
-                                        .await_keyed_attach(collection, attach.public_key().raw);
+                                    memo.index.await_keyed_attach(
+                                        collection,
+                                        attach,
+                                        attach.public_key().raw,
+                                    );
                                     continue;
                                 }
                                 Err(Unverified::SignatureUnavailable) => {
-                                    memo.index
-                                        .await_keyed_attach(collection, attach.signature().raw);
+                                    memo.index.await_keyed_attach(
+                                        collection,
+                                        attach,
+                                        attach.signature().raw,
+                                    );
                                     continue;
                                 }
                                 Err(_) => continue,
@@ -1209,13 +1235,19 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                             match merge.verify(&self.inner) {
                                 Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
                                 Err(Unverified::KeyUnavailable) => {
-                                    memo.index
-                                        .await_keyed_merge(collection, merge.public_key().raw);
+                                    memo.index.await_keyed_merge(
+                                        collection,
+                                        merge,
+                                        merge.public_key().raw,
+                                    );
                                     continue;
                                 }
                                 Err(Unverified::SignatureUnavailable) => {
-                                    memo.index
-                                        .await_keyed_merge(collection, merge.signature().raw);
+                                    memo.index.await_keyed_merge(
+                                        collection,
+                                        merge,
+                                        merge.signature().raw,
+                                    );
                                     continue;
                                 }
                                 Err(_) => continue,
@@ -1328,13 +1360,19 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                             match attach.verify(&self.inner) {
                                 Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
                                 Err(Unverified::KeyUnavailable) => {
-                                    memo.index
-                                        .await_keyed_attach(collection, attach.public_key().raw);
+                                    memo.index.await_keyed_attach(
+                                        collection,
+                                        attach,
+                                        attach.public_key().raw,
+                                    );
                                     continue;
                                 }
                                 Err(Unverified::SignatureUnavailable) => {
-                                    memo.index
-                                        .await_keyed_attach(collection, attach.signature().raw);
+                                    memo.index.await_keyed_attach(
+                                        collection,
+                                        attach,
+                                        attach.signature().raw,
+                                    );
                                     continue;
                                 }
                                 Err(_) => continue,
@@ -1355,13 +1393,19 @@ impl<T: RecordDelta + BlobStoreGet + CapabilityProofRead> CoveredSnapshot<T> {
                             match merge.verify(&self.inner) {
                                 Ok(()) => memo.verified_keyed.insert(&Entry::new(&fingerprint)),
                                 Err(Unverified::KeyUnavailable) => {
-                                    memo.index
-                                        .await_keyed_merge(collection, merge.public_key().raw);
+                                    memo.index.await_keyed_merge(
+                                        collection,
+                                        merge,
+                                        merge.public_key().raw,
+                                    );
                                     continue;
                                 }
                                 Err(Unverified::SignatureUnavailable) => {
-                                    memo.index
-                                        .await_keyed_merge(collection, merge.signature().raw);
+                                    memo.index.await_keyed_merge(
+                                        collection,
+                                        merge,
+                                        merge.signature().raw,
+                                    );
                                     continue;
                                 }
                                 Err(_) => continue,
