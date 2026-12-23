@@ -31,7 +31,7 @@ use crate::capability::{
 use crate::id::Id;
 use crate::inline::encodings::hash::Handle;
 use crate::inline::{Inline, InlineEncoding};
-use crate::patch::{Blake3Merkle, IdentitySchema, PATCH};
+use crate::patch::{IdentitySchema, PATCH};
 use crate::repo::async_store::AsyncBlobStoreAcquire;
 use crate::repo::{BlobStoreGet, BlobStorePut, CapabilityProofRead};
 use crate::repo::{CapabilityProofStore, SnapshotSource, Store, StoreRead, StoreSnapshot};
@@ -387,7 +387,7 @@ where
 /// resident in a particular immutable store snapshot.
 pub struct Cover<L: CollectionEncoding> {
     collection: Collection<L>,
-    members: PATCH<32, IdentitySchema, (), Blake3Merkle>,
+    members: PATCH<32, IdentitySchema>,
 }
 
 impl<L: CollectionEncoding> Cover<L> {
@@ -413,7 +413,7 @@ impl<L: CollectionEncoding> Cover<L> {
 
     pub(crate) fn from_patch(
         collection: Collection<L>,
-        members: PATCH<32, IdentitySchema, (), Blake3Merkle>,
+        members: PATCH<32, IdentitySchema>,
     ) -> Self {
         Self {
             collection,
@@ -580,11 +580,11 @@ impl<L: CollectionEncoding> Eq for Cover<L> {}
 /// not locally known.
 pub struct LocatorCover {
     source: CollectionHandle,
-    locators: PATCH<32, IdentitySchema, (), Blake3Merkle>,
+    locators: PATCH<32, IdentitySchema>,
     known: KnownLocatorMap,
 }
 
-type KnownLocatorMap = PATCH<32, IdentitySchema, [u8; 32], Blake3Merkle>;
+type KnownLocatorMap = PATCH<32, IdentitySchema, [u8; 32]>;
 
 impl LocatorCover {
     pub(crate) fn from_locators(
@@ -600,7 +600,7 @@ impl LocatorCover {
 
     fn from_parts(
         source: CollectionHandle,
-        locators: PATCH<32, IdentitySchema, (), Blake3Merkle>,
+        locators: PATCH<32, IdentitySchema>,
         known: KnownLocatorMap,
     ) -> Self {
         Self {

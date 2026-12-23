@@ -4189,14 +4189,14 @@ impl<const KEY_LEN: usize, V> PATCH<KEY_LEN, IdentitySchema, V, Blake3Merkle> {
     }
 }
 
-impl<const KEY_LEN: usize> PATCH<KEY_LEN, IdentitySchema, (), Blake3Merkle> {
+impl<const KEY_LEN: usize, H: PatchHash> PATCH<KEY_LEN, IdentitySchema, (), H> {
     /// Build an immutable key-only PATCH bottom-up.
     ///
     /// Input order and duplicates are ignored. Already sorted, unique input
     /// takes a linear fast path; all other input is sorted and deduplicated
     /// before construction. Every retained key becomes one owned leaf, and
-    /// every final Merkle node is hashed exactly once during construction
-    /// while recursion carries child digests upward. Debug builds additionally
+    /// every final node is hashed exactly once during construction while
+    /// recursion carries child digests upward. Debug builds additionally
     /// recompute branch digests as an invariant audit.
     ///
     /// This is the construction path for canonical inventory snapshots. Use
@@ -4206,9 +4206,6 @@ impl<const KEY_LEN: usize> PATCH<KEY_LEN, IdentitySchema, (), Blake3Merkle> {
     pub fn from_keys(keys: impl IntoIterator<Item = [u8; KEY_LEN]>) -> Self {
         Self::from_owned_keys(keys.into_iter().collect())
     }
-}
-
-impl<const KEY_LEN: usize, H: PatchHash> PATCH<KEY_LEN, IdentitySchema, (), H> {
     fn from_owned_keys(mut keys: Vec<[u8; KEY_LEN]>) -> Self {
         H::init();
         if !keys.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -5718,6 +5715,56 @@ mod tests {
                 .items_after(None, usize::MAX)
                 .collect::<Vec<_>>(),
             canonical
+        );
+    }
+
+    #[test]
+    fn bulk_owned_build_xorsip128_matches_incremental_insert_and_algebra() {
+        let empty = PATCH::<16, IdentitySchema>::from_keys([]);
+        assert!(empty.is_empty());
+        assert_eq!(empty, PATCH::<16, IdentitySchema>::new());
+
+        let key = [42; 16];
+        let singleton = PATCH::<16, IdentitySchema>::from_keys([key]);
+        let mut singleton_inserted = PATCH::<16, IdentitySchema>::new();
+        singleton_inserted.insert(&Entry::new(&key));
+        assert_eq!(singleton.len(), 1);
+        assert_eq!(singleton, singleton_inserted);
+        assert_eq!(singleton.root_hash(), singleton_inserted.root_hash());
+
+        let keys = inventory_keys::<16>(2_049);
+        let mut noisy = keys.clone();
+        noisy.reverse();
+        noisy.extend(keys.iter().step_by(7).copied());
+        noisy.rotate_left(503);
+
+        let canonical_bulk = PATCH::<16, IdentitySchema>::from_keys(keys.clone());
+        let noisy_bulk = PATCH::<16, IdentitySchema>::from_keys(noisy);
+        let mut inserted = PATCH::<16, IdentitySchema>::new();
+        for k in &keys {
+            inserted.insert(&Entry::new(k));
+        }
+
+        assert_eq!(canonical_bulk.len(), keys.len() as u64);
+        assert_eq!(canonical_bulk, inserted);
+        assert_eq!(noisy_bulk, inserted);
+        assert_eq!(canonical_bulk.root_hash(), inserted.root_hash());
+        assert_eq!(noisy_bulk.root_hash(), inserted.root_hash());
+        assert_eq!(
+            canonical_bulk.iter_ordered().copied().collect::<Vec<_>>(),
+            keys
+        );
+
+        let left = PATCH::<16, IdentitySchema>::from_keys(keys[..1_024].iter().copied());
+        let right = PATCH::<16, IdentitySchema>::from_keys(keys[512..].iter().copied());
+        let mut unioned = left.clone();
+        unioned.union(right.clone());
+        assert_eq!(unioned, inserted);
+        assert!(left <= unioned);
+        assert!(right <= unioned);
+        assert_eq!(
+            unioned.difference(&right),
+            PATCH::<16, IdentitySchema>::from_keys(keys[..512].iter().copied())
         );
     }
 

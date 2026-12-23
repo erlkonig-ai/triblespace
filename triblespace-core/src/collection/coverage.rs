@@ -126,7 +126,7 @@ use crate::blob::encodings::UnknownBlob;
 use crate::inline::encodings::ed25519::ED25519PublicKey;
 use crate::inline::encodings::hash::Handle;
 use crate::inline::Inline;
-use crate::patch::{Blake3Merkle, Entry, IdentitySchema, PATCH};
+use crate::patch::{Entry, IdentitySchema, PATCH};
 use crate::repo::{BlobStoreGet, CapabilityProofRead};
 
 use super::api::AdmissionEvidence;
@@ -142,7 +142,12 @@ use crate::capability::QuorumOutcome;
 ///
 /// Set algebra over these is PATCH algebra: union, intersection, and difference
 /// share subtries instead of copying members.
-pub type CoverageSet = PATCH<32, IdentitySchema, (), Blake3Merkle>;
+///
+/// Uses PATCH's default process-private `XorSip128` summary policy (like
+/// [`FrontierSet`]) so incremental unions during coverage folding and walks
+/// update branch digests in O(1) XOR instead of recomputing BLAKE3 Merkle
+/// branches; nothing exports or Merkle-syncs a `CoverageSet`.
+pub type CoverageSet = PATCH<32, IdentitySchema>;
 
 /// The frontier of one collection: the nodes with a support that no driven
 /// MERGE in that collection has consumed.
