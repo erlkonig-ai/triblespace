@@ -6271,7 +6271,7 @@ mod lattice_v2 {
             let mut unfetched = Unfetched::default();
             let mut broken = None;
             let mut failures = 0;
-            let asked = block_on(ask_wanted(
+            let outcome = block_on(ask_wanted(
                 &mut store,
                 wanted.clone(),
                 &mut attempted,
@@ -6279,7 +6279,7 @@ mod lattice_v2 {
                 &mut broken,
                 &mut failures,
             ));
-            assert!(asked, "{wanted:?}");
+            assert!(outcome.asked, "{wanted:?}");
             assert_eq!(store.acquired, vec![x], "{wanted:?}");
             assert!(broken.is_none(), "{wanted:?}: {broken:?}");
             assert_eq!(failures, 0, "{wanted:?}");
@@ -6836,6 +6836,7 @@ mod attach_dependencies {
         asked: Vec<CollectionData>,
         maps_when_asked: Vec<usize>,
         maps: usize,
+        snapshots: usize,
     }
 
     impl Holders {
@@ -6846,6 +6847,7 @@ mod attach_dependencies {
                 asked: Vec::new(),
                 maps_when_asked: Vec::new(),
                 maps: 0,
+                snapshots: 0,
             }
         }
 
@@ -6895,6 +6897,7 @@ mod attach_dependencies {
         type SnapshotError = <MemoryRepo as SnapshotSource>::SnapshotError;
 
         fn snapshot(&mut self) -> Result<Self::Snapshot, Self::SnapshotError> {
+            self.snapshots += 1;
             self.inner.snapshot()
         }
     }
@@ -7109,6 +7112,57 @@ mod attach_dependencies {
                 payloads.iter().map(data).collect::<BTreeSet<_>>()
             );
         }
+    }
+
+    /// When every optional dependency fetch fails (`0` blobs acquired),
+    /// attached upkeep does not rerun its full walk a second time; once at
+    /// least one dependency arrives, it reruns to attach the newly unblocked
+    /// node and stops without a redundant third pass.
+    #[test]
+    fn unfetchable_attachments_skip_redundant_second_pass_while_arrivals_retry() {
+        let count = (OPTIONAL_FETCH_FAILURES + 4) as u8;
+        let (store, _, attached, payloads) = rooted(count);
+        let mut holders = Holders::new(store);
+
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
+            &mut holders,
+            attached,
+            &host(),
+            crate::budget::Budget::Full,
+        ))
+        .unwrap();
+        assert!(progress.is_complete());
+        assert_eq!(holders.asked.len(), OPTIONAL_FETCH_FAILURES);
+        assert_eq!(holders.maps, 0);
+        // Pass 1 takes two snapshots (acquiring control + attach_frontier planning);
+        // skipping Pass 2 keeps the total at 2 instead of 4.
+        assert_eq!(holders.snapshots, 2);
+
+        // Positive control: 3 missing witnesses (< OPTIONAL_FETCH_FAILURES), 1 offered.
+        // Pass 1 asks all 3 and acquires 1; Pass 2 attaches that 1 and does not run Pass 3.
+        let (store2, _, attached2, payloads2) = rooted(3);
+        let mut partial = Holders::new(store2);
+        partial.offer(&witness(&payloads2[0]));
+        let progress = block_on(attach_acquiring_with::<_, Witnessed>(
+            &mut partial,
+            attached2,
+            &host(),
+            crate::budget::Budget::Full,
+        ))
+        .unwrap();
+        assert!(progress.is_complete());
+        assert_eq!(partial.asked.len(), 3);
+        assert_eq!(partial.maps, 1);
+        assert_eq!(
+            residual(&mut partial.inner, attached2),
+            payloads2[1..].iter().map(data).collect::<BTreeSet<_>>()
+        );
+        // Pass 1 (2 snapshots) + Pass 2 (2 snapshots; 0 new acquisitions) = 4, not 6.
+        assert_eq!(partial.snapshots, 4);
+        assert_eq!(
+            residual(&mut holders.inner, attached),
+            payloads.iter().map(data).collect::<BTreeSet<_>>()
+        );
     }
 
     /// A node waiting on a dependency is descended: its finer nodes, whose

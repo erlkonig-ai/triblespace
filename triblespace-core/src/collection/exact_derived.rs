@@ -811,7 +811,42 @@ impl Unfetched {
 /// A blob a store that cannot reach other holders does not have is only
 /// absent here, whichever role it plays, as an optional fetch's miss would
 /// be: what needs it waits, and no leaf naming it is given up on.
-async fn acquiring<S, F>(store: &mut S, mut operation: F) -> Result<(), CollectionRealizationError>
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WantedRetry {
+    /// Retry whenever `ask_wanted` tried a fetch, because an unfetchable output
+    /// can unblock local fallback work (e.g. derived leaf upkeep).
+    OnAsked,
+    /// Retry only when `ask_wanted` acquired at least one new blob; attached
+    /// upkeep already descended past every missing dependency in the same pass,
+    /// so rerunning with zero newly acquired blobs would repeat the walk for
+    /// nothing.
+    OnAcquired,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WantedOutcome {
+    asked: bool,
+    acquired: bool,
+}
+
+async fn acquiring<S, F>(store: &mut S, operation: F) -> Result<(), CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire,
+    F: FnMut(
+        &mut S,
+        &Unfetched,
+        &mut Vec<Vec<CollectionData>>,
+        &mut OperationFrontier<S::Snapshot>,
+    ) -> Result<(), CollectionRealizationError>,
+{
+    acquiring_with(store, WantedRetry::OnAsked, operation).await
+}
+
+async fn acquiring_with<S, F>(
+    store: &mut S,
+    retry_policy: WantedRetry,
+    mut operation: F,
+) -> Result<(), CollectionRealizationError>
 where
     S: Store + AsyncBlobStoreAcquire,
     F: FnMut(
@@ -848,7 +883,7 @@ where
         };
         if store.acquires_remotely() && failures < OPTIONAL_FETCH_FAILURES {
             wanted.shuffle(&mut rand::thread_rng());
-            let asked = ask_wanted(
+            let outcome = ask_wanted(
                 store,
                 wanted,
                 &mut attempted,
@@ -857,7 +892,11 @@ where
                 &mut failures,
             )
             .await;
-            if asked {
+            let should_retry = match retry_policy {
+                WantedRetry::OnAsked => outcome.asked,
+                WantedRetry::OnAcquired => outcome.acquired,
+            };
+            if should_retry {
                 continue;
             }
         }
@@ -872,11 +911,11 @@ where
 
 /// Ask for the blobs an operation went on without, group by group in the
 /// order given, while fewer than [`OPTIONAL_FETCH_FAILURES`] fetches have
-/// failed: whether any was asked for. A group is asked until one of its
-/// blobs arrives or every one has failed. One blob can belong to several
-/// groups -- the leaves of two foundations may name one output -- and a
-/// group one of whose blobs this call already fetched, for another group or
-/// before, is satisfied: nothing more of it is asked for.
+/// failed: whether any was asked for and whether any arrived. A group is asked
+/// until one of its blobs arrives or every one has failed. One blob can belong
+/// to several groups -- the leaves of two foundations may name one output --
+/// and a group one of whose blobs this call already fetched, for another group
+/// or before, is satisfied: nothing more of it is asked for.
 async fn ask_wanted<S>(
     store: &mut S,
     wanted: Vec<Vec<CollectionData>>,
@@ -884,11 +923,11 @@ async fn ask_wanted<S>(
     unfetched: &mut Unfetched,
     broken: &mut Option<CollectionRealizationError>,
     failures: &mut usize,
-) -> bool
+) -> WantedOutcome
 where
     S: AsyncBlobStoreAcquire,
 {
-    let mut asked = false;
+    let mut outcome = WantedOutcome::default();
     for group in wanted {
         if *failures >= OPTIONAL_FETCH_FAILURES {
             break;
@@ -904,14 +943,15 @@ where
             if attempted.contains(&member) {
                 continue;
             }
-            asked = true;
+            outcome.asked = true;
             if ask(store, attempted, unfetched, broken, member).await {
+                outcome.acquired = true;
                 break;
             }
             *failures += 1;
         }
     }
-    asked
+    outcome
 }
 
 /// Ask for one blob this call has not asked for: whether its bytes are here
@@ -1132,7 +1172,7 @@ where
     M: AttachMapping,
 {
     let mut meter = Meter::new(budget);
-    acquiring(store, |store, unfetched, wanted, frontier| {
+    acquiring_with(store, WantedRetry::OnAcquired, |store, unfetched, wanted, frontier| {
         super::maintenance::attach_frontier::<S, M>(
             store,
             attached,
@@ -1161,7 +1201,7 @@ where
     M: AttachMapping,
 {
     let mut meter = Meter::new(budget);
-    acquiring(store, |store, unfetched, wanted, frontier| {
+    acquiring_with(store, WantedRetry::OnAcquired, |store, unfetched, wanted, frontier| {
         super::maintenance::attach_frontier_keyed::<S, M>(
             store, attached, signer, unfetched, wanted, frontier, &mut meter,
         )

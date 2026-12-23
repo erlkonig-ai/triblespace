@@ -1257,9 +1257,7 @@ where
         wanted,
         budget,
         |node, mapping, siblings, has_finer, budget| {
-            let snapshot = open(store, frontier, "open attachment mapping snapshot")?;
-            let image = attachment_image(&snapshot, mapping, node, siblings, has_finer, budget)?;
-            drop(snapshot);
+            let image = attachment_image(&planning, mapping, node, siblings, has_finer, budget)?;
             Ok(match image {
                 AttachmentImage::Deferred => AttachmentStep::Deferred,
                 AttachmentImage::Rejected(error) => AttachmentStep::Rejected(error),
