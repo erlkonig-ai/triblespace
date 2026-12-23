@@ -2516,47 +2516,51 @@ fn held_index_does_not_lose_detached_proof_blob_observed_during_unlocked_judgeme
     };
     use std::sync::{Arc, Condvar, Mutex};
 
+    struct HookState {
+        armed: bool,
+        entered: bool,
+        released: bool,
+    }
+
     struct Hook {
-        armed: Mutex<bool>,
-        entered: Mutex<bool>,
-        released: Mutex<bool>,
+        state: Mutex<HookState>,
         cvar: Condvar,
     }
 
     impl Hook {
         fn new() -> Self {
             Self {
-                armed: Mutex::new(false),
-                entered: Mutex::new(false),
-                released: Mutex::new(false),
+                state: Mutex::new(HookState {
+                    armed: false,
+                    entered: false,
+                    released: false,
+                }),
                 cvar: Condvar::new(),
             }
         }
         fn arm(&self) {
-            *self.armed.lock().unwrap() = true;
+            self.state.lock().unwrap().armed = true;
         }
         fn pause_if_armed(&self) {
-            let mut armed = self.armed.lock().unwrap();
-            if !*armed {
+            let mut state = self.state.lock().unwrap();
+            if !state.armed {
                 return;
             }
-            *armed = false;
-            drop(armed);
-            *self.entered.lock().unwrap() = true;
+            state.armed = false;
+            state.entered = true;
             self.cvar.notify_all();
-            let mut released = self.released.lock().unwrap();
-            while !*released {
-                released = self.cvar.wait(released).unwrap();
+            while !state.released {
+                state = self.cvar.wait(state).unwrap();
             }
         }
         fn wait_until_entered(&self) {
-            let mut entered = self.entered.lock().unwrap();
-            while !*entered {
-                entered = self.cvar.wait(entered).unwrap();
+            let mut state = self.state.lock().unwrap();
+            while !state.entered {
+                state = self.cvar.wait(state).unwrap();
             }
         }
         fn release(&self) {
-            *self.released.lock().unwrap() = true;
+            self.state.lock().unwrap().released = true;
             self.cvar.notify_all();
         }
     }

@@ -443,6 +443,20 @@ fn native_fixed_census_requires_complete_known_classification() {
 
 #[test]
 fn native_fixed_many_small_appends_retain_mapping_generations_not_append_owners() {
+    // PileFile starts at page_size * 1024 (4 MiB on 4 KiB pages, 16 MiB on
+    // 16 KiB Apple Silicon pages) and doubles on growth. Scale items per batch
+    // so 320 small appends cross exactly two doublings (base, 2*base, 4*base).
+    const BATCHES: u64 = 320;
+    let base_size = page_size::get() * 1024;
+    let items_per_batch = ((base_size * 5 / 2) / (BATCHES as usize * ENVELOPE_HEADER_LEN)) as u64;
+    let total_records = BATCHES * items_per_batch;
+    let total_bytes = total_records as usize * ENVELOPE_HEADER_LEN;
+    assert!(
+        total_bytes > 2 * base_size && total_bytes <= 4 * base_size,
+        "expected total_bytes={total_bytes} in ({}, {}]",
+        2 * base_size,
+        4 * base_size,
+    );
     for keep_old in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = fresh_empty_pile_path(&dir, "append-generations.pile");
@@ -450,10 +464,10 @@ fn native_fixed_many_small_appends_retain_mapping_generations_not_append_owners(
         let mut generations = vec![Arc::downgrade(&pile.mmap)];
         let mut old_snapshots = Vec::new();
         let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
-        for batch in 0..320_u64 {
-            for item in 0..128_u64 {
+        for batch in 0..BATCHES {
+            for item in 0..items_per_batch {
                 let mut member = [0; 32];
-                member[..8].copy_from_slice(&(batch * 128 + item).to_le_bytes());
+                member[..8].copy_from_slice(&(batch * items_per_batch + item).to_le_bytes());
                 // Structural fixture at the trusted local-reader boundary;
                 // no cryptographic validity claim or signing in this test.
                 let record = CollectionRecord::Commit(CollectionCommit::from_parts(
@@ -472,7 +486,7 @@ fn native_fixed_many_small_appends_retain_mapping_generations_not_append_owners(
             if generations.last().unwrap().as_ptr() != Arc::as_ptr(&pile.mmap) {
                 generations.push(Arc::downgrade(&pile.mmap));
             }
-            assert_eq!(snapshot.collection_records.len(), (batch + 1) * 128);
+            assert_eq!(snapshot.collection_records.len(), (batch + 1) * items_per_batch);
             if keep_old {
                 old_snapshots.push(snapshot);
             }
@@ -487,10 +501,10 @@ fn native_fixed_many_small_appends_retain_mapping_generations_not_append_owners(
         assert_eq!(
             generations.len(),
             3,
-            "4/8/16 MiB maps, not 320 append owners"
+            "base/2*base/4*base maps, not 320 append owners"
         );
         for (i, snapshot) in old_snapshots.iter().enumerate() {
-            assert_eq!(snapshot.collection_records.len(), (i as u64 + 1) * 128);
+            assert_eq!(snapshot.collection_records.len(), (i as u64 + 1) * items_per_batch);
         }
         pile.close().unwrap();
         let alive = || {
@@ -504,29 +518,32 @@ fn native_fixed_many_small_appends_retain_mapping_generations_not_append_owners(
             3,
             "latest native root alone conservatively owns all three maps"
         );
-        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-        let suffix = path.to_str().unwrap();
-        let (mut matching, mut maps, mut size_kib, mut rss_kib) = (false, 0, 0_u64, 0_u64);
-        for line in smaps.lines() {
-            if line
-                .split_whitespace()
-                .next()
-                .is_some_and(|word| word.contains('-'))
-            {
-                matching = line.ends_with(suffix);
-                maps += usize::from(matching);
-            } else if matching && (line.starts_with("Size:") || line.starts_with("Rss:")) {
-                let value: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-                if line.starts_with("Size:") {
-                    size_kib += value;
-                } else {
-                    rss_kib += value;
+        #[cfg(target_os = "linux")]
+        {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let suffix = path.to_str().unwrap();
+            let (mut matching, mut maps, mut size_kib, mut rss_kib) = (false, 0, 0_u64, 0_u64);
+            for line in smaps.lines() {
+                if line
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|word| word.contains('-'))
+                {
+                    matching = line.ends_with(suffix);
+                    maps += usize::from(matching);
+                } else if matching && (line.starts_with("Size:") || line.starts_with("Rss:")) {
+                    let value: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+                    if line.starts_with("Size:") {
+                        size_kib += value;
+                    } else {
+                        rss_kib += value;
+                    }
                 }
             }
+            println!("native-owners keep_old={keep_old} appends={BATCHES} records={total_records} generations={} maps={maps} virtual_kib={size_kib} summed_mapping_rss_kib={rss_kib}", generations.len());
+            assert_eq!(maps, 3);
+            assert_eq!(size_kib, (7 * base_size / 1024) as u64);
         }
-        println!("native-owners keep_old={keep_old} appends=320 records=40960 generations={} maps={maps} virtual_kib={size_kib} summed_mapping_rss_kib={rss_kib}", generations.len());
-        assert_eq!(maps, 3);
-        assert_eq!(size_kib, 28 * 1024);
         drop(latest);
         drop(old_snapshots);
         assert_eq!(
@@ -534,7 +551,7 @@ fn native_fixed_many_small_appends_retain_mapping_generations_not_append_owners(
             3,
             "root cover, not snapshot history, retains old allocations"
         );
-        assert_eq!(roots.clone().into_fixed().count(), 40960);
+        assert_eq!(roots.clone().into_fixed().count(), total_records as usize);
         drop(roots);
         assert_eq!(
             alive(),
