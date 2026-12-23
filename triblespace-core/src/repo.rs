@@ -274,6 +274,14 @@ impl<const KEY_LEN: usize, T: DependencyKey<KEY_LEN>> DependencySet<KEY_LEN, T> 
     pub fn union(&mut self, other: Self) {
         self.keys.union(other.keys);
     }
+
+    pub(crate) fn as_patch(&self) -> &PATCH<KEY_LEN, IdentitySchema, ()> {
+        &self.keys
+    }
+
+    pub(crate) fn union_patch(&mut self, other: PATCH<KEY_LEN, IdentitySchema, ()>) {
+        self.keys.union(other);
+    }
 }
 
 impl<const KEY_LEN: usize, T> Clone for DependencySet<KEY_LEN, T> {

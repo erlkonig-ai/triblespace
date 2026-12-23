@@ -2406,8 +2406,17 @@ impl<const KEY_LEN: usize, O: KeySchema<KEY_LEN>, V, H: PatchHash> Head<KEY_LEN,
         at_depth: usize,
         prefix: &[u8; PREFIX_LEN],
     ) -> Option<&Self> {
+        self.locate_prefix_range(at_depth, prefix, PREFIX_LEN)
+    }
+
+    fn locate_prefix_range(
+        &self,
+        at_depth: usize,
+        prefix: &[u8],
+        target_depth: usize,
+    ) -> Option<&Self> {
         let node_end_depth = self.end_depth();
-        let limit = std::cmp::min(PREFIX_LEN, node_end_depth);
+        let limit = std::cmp::min(target_depth, node_end_depth);
         if !leaf::key_ops::has_prefix::<KEY_LEN, O>(
             self.childleaf_key(),
             at_depth,
@@ -2415,7 +2424,7 @@ impl<const KEY_LEN: usize, O: KeySchema<KEY_LEN>, V, H: PatchHash> Head<KEY_LEN,
         ) {
             return None;
         }
-        if PREFIX_LEN <= node_end_depth {
+        if target_depth <= node_end_depth {
             return Some(self);
         }
         let BodyRef::Branch(branch) = self.body_ref() else {
@@ -2424,7 +2433,62 @@ impl<const KEY_LEN: usize, O: KeySchema<KEY_LEN>, V, H: PatchHash> Head<KEY_LEN,
         branch
             .child_table
             .table_get(prefix[node_end_depth])
-            .and_then(|child| child.locate_prefix(node_end_depth, prefix))
+            .and_then(|child| child.locate_prefix_range(node_end_depth + 1, prefix, target_depth))
+    }
+
+    #[inline]
+    fn same_body(left: Option<&Self>, right: Option<&Self>) -> bool {
+        match (left, right) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                let mask = !(Self::KEY_MASK as usize);
+                (left.tptr.as_ptr().addr() & mask) == (right.tptr.as_ptr().addr() & mask)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn step_byte(node: Option<&Self>, depth: usize, byte: u8) -> Option<&Self> {
+        let node = node?;
+        if node.end_depth() > depth {
+            (node.childleaf_key()[O::TREE_TO_KEY[depth]] == byte).then_some(node)
+        } else {
+            let BodyRef::Branch(branch) = node.body_ref() else {
+                unreachable!("a leaf always covers the complete key");
+            };
+            branch.child_table.table_get(byte)
+        }
+    }
+
+    fn shares_all_prefixes<const PREFIX_LEN: usize, PH: PatchHash>(
+        at_depth: usize,
+        left: Option<&Self>,
+        right: Option<&Self>,
+        query: &Head<PREFIX_LEN, IdentitySchema, (), PH>,
+    ) -> bool {
+        if Self::same_body(left, right) {
+            return true;
+        }
+        let q_key = query.childleaf_key();
+        let q_end = query.end_depth();
+        let left = left.and_then(|node| node.locate_prefix_range(at_depth, q_key, q_end));
+        let right = right.and_then(|node| node.locate_prefix_range(at_depth, q_key, q_end));
+        if Self::same_body(left, right) {
+            return true;
+        }
+        let BodyRef::Branch(q_branch) = query.body_ref() else {
+            return false;
+        };
+        for q_child in q_branch.child_table.iter().flatten() {
+            let edge_byte = q_child.childleaf_key()[q_end];
+            let next_left = Self::step_byte(left, q_end, edge_byte);
+            let next_right = Self::step_byte(right, q_end, edge_byte);
+            if !Self::shares_all_prefixes(q_end + 1, next_left, next_right, q_child) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Enumerate a whole infix segment after `prefix` has already been
@@ -3491,14 +3555,29 @@ where
             .root
             .as_ref()
             .and_then(|root| root.locate_prefix(0, prefix));
-        match (left, right) {
-            (None, None) => true,
-            (Some(left), Some(right)) => {
-                let mask = !(Head::<KEY_LEN, O, V, H>::KEY_MASK as usize);
-                (left.tptr.as_ptr().addr() & mask) == (right.tptr.as_ptr().addr() & mask)
-            }
-            _ => false,
+        Head::<KEY_LEN, O, V, H>::same_body(left, right)
+    }
+
+    /// Whether [`Self::shares_prefix`] holds for every tree-ordered prefix in
+    /// `prefixes`, pruning any subtree where `self` and `other` share a node
+    /// body or are both absent.
+    pub(crate) fn shares_all_prefixes<const PREFIX_LEN: usize, PH: PatchHash>(
+        &self,
+        other: &Self,
+        prefixes: &PATCH<PREFIX_LEN, IdentitySchema, (), PH>,
+    ) -> bool {
+        const {
+            assert!(PREFIX_LEN <= KEY_LEN);
         }
+        let Some(query) = prefixes.root.as_ref() else {
+            return true;
+        };
+        Head::<KEY_LEN, O, V, H>::shares_all_prefixes(
+            0,
+            self.root.as_ref(),
+            other.root.as_ref(),
+            query,
+        )
     }
 
     /// Clone the opaque archive-owner receipt without exposing the root Head.
@@ -6234,6 +6313,210 @@ mod tests {
         split.insert(&Entry::new(&added));
         assert!(!after.shares_prefix(&split, &[1, 2]));
         assert!(after.shares_prefix(&split, &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn shares_all_prefixes_matches_shares_prefix_across_witnesses_and_random_cases() {
+        let make_set = |keys: &[[u8; 32]]| {
+            let mut set = PATCH::<32, IdentitySchema>::new();
+            for key in keys {
+                set.insert(&Entry::new(key));
+            }
+            set
+        };
+
+        // 1. Additional physical offset on an identical 32-byte blob prefix.
+        let physical_key = |hash: [u8; 32], offset: u64| {
+            let mut key = [0u8; 40];
+            key[..32].copy_from_slice(&hash);
+            key[32..].copy_from_slice(&offset.to_be_bytes());
+            key
+        };
+        let hash = [7u8; 32];
+        let other_hash = [9u8; 32];
+        let absent_hash = [11u8; 32];
+        let mut before = PATCH::<40, PrefixSharingBlobSchema>::new();
+        before.insert(&Entry::new(&physical_key(hash, 512)));
+        before.insert(&Entry::new(&physical_key(other_hash, 1024)));
+        let mut after = before.clone();
+        after.insert(&Entry::new(&physical_key(hash, 2048)));
+
+        assert!(before.shares_all_prefixes(&after, &make_set(&[])));
+        assert!(before.shares_all_prefixes(&after, &make_set(&[other_hash, absent_hash])));
+        assert!(!before.shares_all_prefixes(&after, &make_set(&[hash])));
+        assert!(!before.shares_all_prefixes(&after, &make_set(&[other_hash, hash, absent_hash])));
+
+        // 2. Replaced attached value with unchanged key set (PATCH equality still true).
+        let k1 = [1u8, 2, 3, 4];
+        let k2 = [1u8, 2, 3, 9];
+        let k3 = [9u8, 8, 7, 6];
+        let k_absent = [1u8, 2, 3, 5];
+        let mut v_before = PATCH::<4, IdentitySchema, u64>::new();
+        for k in [k1, k2, k3] {
+            v_before.insert(&Entry::with_value(&k, 10));
+        }
+        let mut v_after = v_before.clone();
+        v_after.replace(&Entry::with_value(&k1, 11));
+        assert_eq!(v_before, v_after);
+
+        let make4 = |keys: &[[u8; 4]]| {
+            let mut set = PATCH::<4, IdentitySchema>::new();
+            for key in keys {
+                set.insert(&Entry::new(key));
+            }
+            set
+        };
+        assert!(v_before.shares_all_prefixes(&v_after, &make4(&[k2, k3, k_absent])));
+        assert!(!v_before.shares_all_prefixes(&v_after, &make4(&[k2, k1, k3])));
+        assert!(!v_before.shares_all_prefixes(&v_after, &make4(&[k1])));
+
+        // 3. Rebuilt unshared PATCH with equal keys.
+        let mut rebuilt = PATCH::<4, IdentitySchema, u64>::new();
+        for k in [k1, k2, k3] {
+            rebuilt.insert(&Entry::with_value(&k, 10));
+        }
+        assert!(v_before.shares_all_prefixes(&rebuilt, &make4(&[k_absent])));
+        assert!(!v_before.shares_all_prefixes(&rebuilt, &make4(&[k_absent, k2])));
+
+        // 4. Permuted segment schema with tree-ordered query prefixes.
+        let first = [30u8, 31, 32, 33, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut sibling = first;
+        sibling[0] = 40;
+        let mut unrelated = first;
+        unrelated[4..8].copy_from_slice(&[9, 8, 7, 6]);
+        let mut p_before = PATCH::<12, PermutedInfixSchema>::new();
+        p_before.insert(&Entry::new(&first));
+        p_before.insert(&Entry::new(&sibling));
+        let mut p_after = p_before.clone();
+        p_after.insert(&Entry::new(&unrelated));
+
+        let mut pq = PATCH::<4, IdentitySchema>::new();
+        pq.insert(&Entry::new(&[1, 2, 3, 4]));
+        pq.insert(&Entry::new(&[5, 5, 5, 5]));
+        assert!(p_before.shares_all_prefixes(&p_after, &pq));
+        pq.insert(&Entry::new(&[9, 8, 7, 6]));
+        assert!(!p_before.shares_all_prefixes(&p_after, &pq));
+
+        // 5. Randomized equivalence against per-prefix `shares_prefix` across
+        // shared lineages, insertions, removals, value replacements, and rebuilds.
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let gen_prefix = |n: &mut dyn FnMut() -> u64| -> [u8; 4] {
+            // Biased small alphabet so branches split and compress at every depth.
+            [
+                (n() % 4) as u8,
+                (n() % 4) as u8,
+                (n() % 4) as u8,
+                (n() % 4) as u8,
+            ]
+        };
+        for round in 0..200 {
+            let mut base = PATCH::<6, PrefixProjectionSchema, u64>::new();
+            let base_n = (next() % 18) as usize;
+            let mut base_keys = Vec::with_capacity(base_n);
+            for i in 0..base_n {
+                let p = gen_prefix(&mut next);
+                let k = [p[0], p[1], p[2], p[3], (next() % 3) as u8, (i % 4) as u8];
+                base.insert(&Entry::with_value(&k, i as u64));
+                base_keys.push(k);
+            }
+            let mut other = if round % 10 == 0 {
+                // Completely independent tree with same or shifted keys.
+                let mut fresh = PATCH::<6, PrefixProjectionSchema, u64>::new();
+                for (i, k) in base_keys.iter().enumerate() {
+                    if i % 2 == 0 {
+                        fresh.insert(&Entry::with_value(k, i as u64));
+                    }
+                }
+                fresh
+            } else {
+                base.clone()
+            };
+            let mut_n = (next() % 6) as usize;
+            for step in 0..mut_n {
+                match next() % 3 {
+                    0 => {
+                        let p = gen_prefix(&mut next);
+                        let k = [p[0], p[1], p[2], p[3], (next() % 3) as u8, (step % 4) as u8];
+                        other.insert(&Entry::with_value(&k, 100 + step as u64));
+                    }
+                    1 if !base_keys.is_empty() => {
+                        let k = base_keys[(next() as usize) % base_keys.len()];
+                        other.remove(&k);
+                    }
+                    2 if !base_keys.is_empty() => {
+                        let k = base_keys[(next() as usize) % base_keys.len()];
+                        other.replace(&Entry::with_value(&k, 500 + step as u64));
+                    }
+                    _ => {}
+                }
+            }
+            let mut query = PATCH::<4, IdentitySchema>::new();
+            let q_n = (next() % 16) as usize;
+            for _ in 0..q_n {
+                let p = gen_prefix(&mut next);
+                query.insert(&Entry::new(&p));
+            }
+            let expected = query.iter_ordered().all(|p| base.shares_prefix(&other, p));
+            assert_eq!(
+                base.shares_all_prefixes(&other, &query),
+                expected,
+                "mismatch in round {round}"
+            );
+            assert_eq!(
+                other.shares_all_prefixes(&base, &query),
+                query.iter_ordered().all(|p| other.shares_prefix(&base, p)),
+                "reverse mismatch in round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn shares_all_prefixes_prunes_large_shared_blob_set() {
+        let make_blob_key = |i: u64, offset: u64| {
+            let hash = *blake3::hash(&i.to_le_bytes()).as_bytes();
+            let mut key = [0u8; 40];
+            key[..32].copy_from_slice(&hash);
+            key[32..].copy_from_slice(&offset.to_be_bytes());
+            (hash, key)
+        };
+        let n = 20_000u64;
+        let mut before = PATCH::<40, PrefixSharingBlobSchema>::new();
+        let mut watched = PATCH::<32, IdentitySchema>::new();
+        for i in 0..n {
+            let (hash, key) = make_blob_key(i, i * 64);
+            before.insert(&Entry::new(&key));
+            watched.insert(&Entry::new(&hash));
+        }
+        let mut after_unrelated = before.clone();
+        let (_, unrelated_key) = make_blob_key(n + 1, (n + 1) * 64);
+        after_unrelated.insert(&Entry::new(&unrelated_key));
+
+        let t0 = std::time::Instant::now();
+        let batch_ok = before.shares_all_prefixes(&after_unrelated, &watched);
+        let batch_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        let naive_ok = watched
+            .iter_ordered()
+            .all(|h| before.shares_prefix(&after_unrelated, h));
+        let naive_us = t1.elapsed().as_micros();
+
+        assert!(batch_ok);
+        assert_eq!(batch_ok, naive_ok);
+        eprintln!(
+            "shares_all_prefixes(n={n}, delta=1 unrelated): batch={batch_us}us naive={naive_us}us"
+        );
+
+        let mut after_watched = before.clone();
+        let (_, watched_dup_key) = make_blob_key(12_345, 999_999);
+        after_watched.insert(&Entry::new(&watched_dup_key));
+        assert!(!before.shares_all_prefixes(&after_watched, &watched));
     }
 
     #[test]

@@ -348,9 +348,11 @@ impl<R: BlobStoreMeta> BlobStoreMeta for ObservedStore<R> {
     ) -> Result<PATCH<32, IdentitySchema, ()>, Self::MetaError> {
         // Every handle asked about is a dependency, present or not: the
         // absent ones are what a later arrival changes.
-        for key in handles.iter_ordered() {
-            self.observe_blob(Inline::<Handle<UnknownBlob>>::new(*key));
-        }
+        self.tracker
+            .lock()
+            .expect("store dependency tracker is not poisoned")
+            .blobs
+            .union_patch(handles.clone());
         self.inner.resident(handles)
     }
 }
@@ -1002,5 +1004,45 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(after.dependencies().is_empty());
+    }
+
+    #[test]
+    fn resident_records_all_requested_handles_before_inner_call_even_on_error() {
+        struct FailingMeta;
+
+        impl BlobStoreMeta for FailingMeta {
+            type MetaError = std::io::Error;
+
+            fn metadata<S>(
+                &self,
+                _handle: Inline<Handle<S>>,
+            ) -> Result<Option<BlobMetadata>, Self::MetaError>
+            where
+                S: BlobEncoding + 'static,
+                Handle<S>: InlineEncoding,
+            {
+                Err(std::io::Error::other("metadata failed"))
+            }
+
+            fn resident(
+                &self,
+                _handles: &PATCH<32, IdentitySchema, ()>,
+            ) -> Result<PATCH<32, IdentitySchema, ()>, Self::MetaError> {
+                Err(std::io::Error::other("resident failed"))
+            }
+        }
+
+        let observed = ObservedStore::new(FailingMeta);
+        let h1 = [1u8; 32];
+        let h2 = [2u8; 32];
+        let mut query = PATCH::<32, IdentitySchema, ()>::new();
+        query.insert(&crate::patch::Entry::new(&h1));
+        query.insert(&crate::patch::Entry::new(&h2));
+
+        assert!(observed.resident(&query).is_err());
+        let deps = observed.dependencies();
+        assert_eq!(deps.blobs.len(), 2);
+        assert!(deps.blobs.contains(&crate::collection::CollectionData::new(h1)));
+        assert!(deps.blobs.contains(&crate::collection::CollectionData::new(h2)));
     }
 }

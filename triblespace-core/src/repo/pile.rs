@@ -3628,16 +3628,17 @@ impl super::StoreSnapshot for PileFileSnapshot {
             changes = changes.union(super::StoreChanges::COLLECTION_RECORDS);
         }
 
-        let blobs_changed = if dependencies.all_blobs || !dependencies.locators.is_empty() {
-            !self.blobs.shares_root(&previous.blobs)
-        } else {
-            dependencies
-                .blobs
-                .iter()
-                .any(|hash| !self.blobs.shares_prefix(&previous.blobs, &hash.raw))
-        };
-        if blobs_changed {
-            changes = changes.union(super::StoreChanges::BLOBS);
+        if !changes.contains(super::StoreChanges::BLOBS)
+            && !self.blobs.shares_root(&previous.blobs)
+        {
+            let blobs_changed = dependencies.all_blobs
+                || !dependencies.locators.is_empty()
+                || !self
+                    .blobs
+                    .shares_all_prefixes(&previous.blobs, dependencies.blobs.as_patch());
+            if blobs_changed {
+                changes = changes.union(super::StoreChanges::BLOBS);
+            }
         }
         if dependencies.capability_proofs
             && (!self
@@ -14428,6 +14429,78 @@ mod tests {
         );
         assert_eq!(wants_only.proofs().unwrap().count(), 0);
         assert_eq!(proof_arrived.proofs().unwrap().count(), 1);
+        observer.close().unwrap();
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn observed_resident_records_present_and_missing_handles_and_changes_for_keeps_proofs() {
+        use crate::collection::observed_store::ObservedStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh_empty_pile_path(&dir, "pile.pile");
+        let mut writer: Pile = Pile::open(&path).unwrap();
+        let mut observer: Pile = Pile::open(&path).unwrap();
+
+        let present_blob: Blob<UnknownBlob> = Blob::new(Bytes::from_source(b"present".as_slice()));
+        let missing_blob: Blob<UnknownBlob> = Blob::new(Bytes::from_source(b"arrives-later".as_slice()));
+        let unrelated_blob: Blob<UnknownBlob> = Blob::new(Bytes::from_source(b"unrelated".as_slice()));
+
+        let present_handle = writer.put::<UnknownBlob, _>(present_blob).unwrap();
+        let missing_handle = missing_blob.get_handle();
+        writer.flush().unwrap();
+
+        let snap0 = observer.snapshot().unwrap();
+        let observed = ObservedStore::new(snap0.clone());
+        let mut query = PATCH::<32, IdentitySchema, ()>::new();
+        query.insert(&Entry::new(&Handle::<UnknownBlob>::to_hash(present_handle).raw));
+        query.insert(&Entry::new(&Handle::<UnknownBlob>::to_hash(missing_handle).raw));
+
+        let resident = observed.resident(&query).unwrap();
+        assert_eq!(resident.len(), 1);
+        assert!(resident.get(&Handle::<UnknownBlob>::to_hash(present_handle).raw).is_some());
+
+        let deps = observed.dependencies();
+        assert_eq!(deps.blobs.len(), 2);
+        assert!(deps.blobs.contains(&Handle::<UnknownBlob>::to_hash(present_handle)));
+        assert!(deps.blobs.contains(&Handle::<UnknownBlob>::to_hash(missing_handle)));
+
+        // Identical blob root short-circuit.
+        assert_eq!(snap0.changes_for(&snap0, &deps), StoreChanges::NONE);
+
+        // Unrelated blob arrival must not wake `deps`, while a capability proof
+        // arrival must still surface when `capability_proofs` is watched alongside
+        // shared or already-changed blobs.
+        writer.put::<UnknownBlob, _>(unrelated_blob).unwrap();
+        writer.flush().unwrap();
+        let snap_unrelated = observer.snapshot().unwrap();
+        assert_eq!(snap_unrelated.changes_for(&snap0, &deps), StoreChanges::NONE);
+
+        writer.insert_proof(capability_fixture(101, [102; 32])).unwrap();
+        let snap_proof = observer.snapshot().unwrap();
+        let deps_with_proofs = StoreDependencies {
+            capability_proofs: true,
+            ..deps.clone()
+        };
+        assert_eq!(
+            snap_proof.changes_for(&snap_unrelated, &deps_with_proofs),
+            StoreChanges::CAPABILITY_PROOFS
+        );
+
+        // Missing handle arrival wakes `deps` and preserves `CAPABILITY_PROOFS`
+        // when both changed since `snap0`.
+        writer.put::<UnknownBlob, _>(missing_blob).unwrap();
+        writer.flush().unwrap();
+        let snap_arrived = observer.snapshot().unwrap();
+        assert_eq!(
+            snap_arrived.changes_for(&snap_proof, &deps),
+            StoreChanges::BLOBS
+        );
+        assert_eq!(
+            snap_arrived.changes_for(&snap0, &deps_with_proofs),
+            StoreChanges::BLOBS.union(StoreChanges::CAPABILITY_PROOFS)
+        );
+
         observer.close().unwrap();
         writer.close().unwrap();
     }
