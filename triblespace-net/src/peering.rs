@@ -444,11 +444,7 @@ pub(crate) fn candidate_order(
     let proofs = evidence.proofs().cloned().collect::<Vec<_>>();
     let records = collection.repair().records();
     let scan_start = triblespace_core::debug::thread_usage::ThreadUsageSample::now();
-    let raw_signers = records.commits().iter_ordered()
-        .map(|key| records.commits().get(key).unwrap().author().raw)
-        .chain(records.derives().iter_ordered()
-            .map(|key| records.derives().get(key).unwrap().author().raw))
-        .collect::<BTreeSet<_>>();
+    let raw_signers = records.legacy_authors().collect::<BTreeSet<_>>();
     let scan_usage = scan_start.elapsed();
     if scan_usage.is_heavy() {
         tracing::info!(

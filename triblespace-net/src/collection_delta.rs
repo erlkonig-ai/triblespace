@@ -31,6 +31,9 @@ pub struct CollectionRecordPatch {
     collection: CollectionHandle,
     commits: PATCH<32, IdentitySchema, View<EncodedCommit>, Blake3Merkle>,
     derives: PATCH<32, IdentitySchema, View<EncodedDerive>, Blake3Merkle>,
+    /// Reference-counted distinct legacy Ed25519 authors across `commits ∪ derives`,
+    /// maintained incrementally so peering never scans mmap'd legacy record views.
+    legacy_authors: PATCH<32, IdentitySchema, u64, Blake3Merkle>,
     /// Signed keyed foundation claims by fingerprint, retained as received:
     /// inclusion is structural, admission is each reader's own decision.
     keyed: PATCH<32, IdentitySchema, KeyedFoundation, Blake3Merkle>,
@@ -207,6 +210,47 @@ impl CollectionRecordPatch {
         &self.derives
     }
 
+    /// Distinct legacy Ed25519 author keys across `commits ∪ derives`, in
+    /// canonical key order, without touching mmap'd record views.
+    pub fn legacy_authors(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.legacy_authors.iter_ordered().copied()
+    }
+
+    fn add_legacy_author(&mut self, author: [u8; 32], delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let next = self
+            .legacy_authors
+            .get(&author)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(delta)
+            .expect("legacy author reference count overflow");
+        self.legacy_authors
+            .replace(&PatchEntry::with_value(&author, next));
+    }
+
+    fn sub_legacy_author(&mut self, author: [u8; 32], delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let current = self
+            .legacy_authors
+            .get(&author)
+            .copied()
+            .expect("removed legacy record author must be tracked");
+        let remaining = current
+            .checked_sub(delta)
+            .expect("legacy author reference count underflow");
+        if remaining == 0 {
+            self.legacy_authors.remove(&author);
+        } else {
+            self.legacy_authors
+                .replace(&PatchEntry::with_value(&author, remaining));
+        }
+    }
+
     /// Test oracle; semantic decoding is deliberately absent from serving.
     #[cfg(test)]
     pub fn records(&self) -> impl Iterator<Item = CollectionRecord> + '_ {
@@ -224,7 +268,13 @@ impl CollectionRecordPatch {
     }
 
     fn empty(collection: CollectionHandle) -> Self {
-        Self { collection, commits: PATCH::new(), derives: PATCH::new(), keyed: PATCH::new() }
+        Self {
+            collection,
+            commits: PATCH::new(),
+            derives: PATCH::new(),
+            legacy_authors: PATCH::new(),
+            keyed: PATCH::new(),
+        }
     }
 
     /// Exact bytes are checked before PATCH's key-only equality can shortcut.
@@ -371,14 +421,25 @@ where
     let mut next = prior.clone();
     next.commits = next.commits.difference(&removals.commits);
     next.derives = next.derives.difference(&removals.derives);
+    for author in removals.legacy_authors.iter_ordered() {
+        let count = *removals
+            .legacy_authors
+            .get(author)
+            .expect("iterated removal author exists");
+        next.sub_legacy_author(*author, count);
+    }
     let mut additions = CollectionRecordPatch::empty(expected);
     for record in added {
         validate_view(expected, &record).map_err(CollectionRecordPatchError::Evidence)?;
         let fingerprint = record.fingerprint();
-        if next.matches(fingerprint, &record) == Some(false) {
-            return Err(CollectionRecordPatchError::Evidence(
-                CollectionDeltaError::FingerprintCollision(fingerprint),
-            ));
+        match next.matches(fingerprint, &record) {
+            Some(true) => continue,
+            Some(false) => {
+                return Err(CollectionRecordPatchError::Evidence(
+                    CollectionDeltaError::FingerprintCollision(fingerprint),
+                ));
+            }
+            None => {}
         }
         // Checks duplicates/collisions within this batch independently of the
         // retained tree. Actual values, not placeholders, enter the delta.
@@ -387,6 +448,13 @@ where
     }
     next.commits.union(additions.commits);
     next.derives.union(additions.derives);
+    for author in additions.legacy_authors.iter_ordered() {
+        let count = *additions
+            .legacy_authors
+            .get(author)
+            .expect("iterated addition author exists");
+        next.add_legacy_author(*author, count);
+    }
     Ok(next)
 }
 
@@ -474,9 +542,13 @@ fn insert_fingerprinted_record(
         return Ok(());
     }
     if let Some(value) = record.as_commit() {
+        let author = value.author().raw;
         canonical.commits.insert(&PatchEntry::with_value(&key, value.clone()));
+        canonical.add_legacy_author(author, 1);
     } else if let Some(value) = record.as_derive() {
+        let author = value.author().raw;
         canonical.derives.insert(&PatchEntry::with_value(&key, value.clone()));
+        canonical.add_legacy_author(author, 1);
     } else {
         unreachable!("validate_view admits only foundations");
     }
@@ -981,5 +1053,138 @@ mod tests {
                 CollectionDeltaError::WrongCollection
             ))
         ));
+    }
+
+    #[test]
+    fn legacy_authors_tracks_commits_and_derives_across_duplicates_and_deltas() {
+        struct MockLegacyStore {
+            expected: CollectionHandle,
+            all: Vec<CollectionRecord>,
+            changes: RecordViewChanges,
+        }
+
+        impl CollectionRead for MockLegacyStore {
+            type RecordsError = Infallible;
+            type RecordIter<'a> = std::vec::IntoIter<Result<CollectionRecord, Infallible>>;
+
+            fn records<'a>(&'a self) -> Result<Self::RecordIter<'a>, Self::RecordsError> {
+                Ok(self.all.clone().into_iter().map(Ok).collect::<Vec<_>>().into_iter())
+            }
+
+            fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
+                Ok(vec![self.expected])
+            }
+
+            fn select_records(
+                &self,
+                _selectors: &BTreeSet<CollectionRecordSelector>,
+            ) -> Result<Vec<CollectionRecord>, Self::RecordsError> {
+                Ok(self.all.clone())
+            }
+
+            fn select_record_view_changes(
+                &self,
+                _previous: &Self,
+                _selectors: &BTreeSet<CollectionRecordSelector>,
+            ) -> Result<RecordViewChanges, Self::RecordsError> {
+                Ok(self.changes.clone())
+            }
+        }
+
+        let expected = collection(9);
+        let author_a = SigningKey::from_bytes(&[11; 32]);
+        let author_b = SigningKey::from_bytes(&[12; 32]);
+        let author_c = SigningKey::from_bytes(&[13; 32]);
+        let a_bytes = author_a.verifying_key().to_bytes();
+        let b_bytes = author_b.verifying_key().to_bytes();
+        let c_bytes = author_c.verifying_key().to_bytes();
+
+        let c_a1 = CollectionRecord::Commit(CollectionCommit::sign(
+            &author_a,
+            expected,
+            data(1),
+            empty_metadata_handle(),
+        ));
+        let c_a2 = CollectionRecord::Commit(CollectionCommit::sign(
+            &author_a,
+            expected,
+            data(2),
+            empty_metadata_handle(),
+        ));
+        let d_b1 = CollectionRecord::Derive(CollectionDerive::sign(
+            &author_b,
+            expected,
+            triblespace_core::collection::SourceLocator::of(data(3).raw),
+            data(4),
+        ));
+        let c_c1 = CollectionRecord::Commit(CollectionCommit::sign(
+            &author_c,
+            expected,
+            data(5),
+            empty_metadata_handle(),
+        ));
+
+        let view = |r: &CollectionRecord| CollectionRecordView::from(r.clone());
+        let authors_of = |p: &CollectionRecordPatch| -> BTreeSet<[u8; 32]> {
+            p.legacy_authors().collect()
+        };
+
+        // Initial build with duplicates: author_a (2 unique commits) + author_b (1 derive).
+        let s0 = MockLegacyStore {
+            expected,
+            all: vec![c_a1.clone(), c_a1.clone(), c_a2.clone(), d_b1.clone()],
+            changes: RecordViewChanges::Rebuild,
+        };
+        let p0 = collection_record_patch(&s0, expected).unwrap();
+        assert_eq!(authors_of(&p0), BTreeSet::from([a_bytes, b_bytes]));
+
+        // Append with duplicate c_a1 (must not double-count!) + new c_c1.
+        let s1 = MockLegacyStore {
+            expected,
+            all: vec![c_a1.clone(), c_a2.clone(), d_b1.clone(), c_c1.clone()],
+            changes: RecordViewChanges::Append(vec![view(&c_a1), view(&c_c1), view(&c_c1)]),
+        };
+        let p1 = update_collection_record_patch(&s1, &s0, &p0).unwrap();
+        assert_eq!(authors_of(&p1), BTreeSet::from([a_bytes, b_bytes, c_bytes]));
+
+        // Delta removes one of author_a's two commits (a stays), removes author_b's sole
+        // derive (b disappears), and ignores an absent record safely.
+        let absent = CollectionRecord::Commit(CollectionCommit::sign(
+            &author_b,
+            expected,
+            data(99),
+            empty_metadata_handle(),
+        ));
+        let s2 = MockLegacyStore {
+            expected,
+            all: vec![c_a2.clone(), c_c1.clone()],
+            changes: RecordViewChanges::Delta {
+                added: vec![view(&c_a2)],
+                removed: vec![view(&c_a1), view(&c_a1), view(&d_b1), view(&absent)],
+            },
+        };
+        let p2 = update_collection_record_patch(&s2, &s1, &p1).unwrap();
+        assert_eq!(authors_of(&p2), BTreeSet::from([a_bytes, c_bytes]));
+
+        // Removing author_a's final commit drops author_a completely.
+        let s3 = MockLegacyStore {
+            expected,
+            all: vec![c_c1.clone()],
+            changes: RecordViewChanges::Delta {
+                added: Vec::new(),
+                removed: vec![view(&c_a2)],
+            },
+        };
+        let p3 = update_collection_record_patch(&s3, &s2, &p2).unwrap();
+        assert_eq!(authors_of(&p3), BTreeSet::from([c_bytes]));
+
+        // Rebuild resets cleanly to exact current authors.
+        let s4 = MockLegacyStore {
+            expected,
+            all: vec![d_b1.clone()],
+            changes: RecordViewChanges::Rebuild,
+        };
+        let p4 = update_collection_record_patch(&s4, &s3, &p3).unwrap();
+        assert_eq!(authors_of(&p4), BTreeSet::from([b_bytes]));
     }
 }
