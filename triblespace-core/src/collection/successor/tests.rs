@@ -840,3 +840,150 @@ fn a_resource_self_share_needs_the_right_carrier_definition_and_key() {
     assert_eq!(bindings[0].roots, Some(BTreeSet::from([subject])));
     assert!(ml_dsa_44_resource_bindings(&first_facts, wrong).is_empty());
 }
+
+#[test]
+fn keyed_delegation_standing_separates_bindings_invocation_and_undefined() {
+    let (r1, r2, r3, r4, r5, r6) = (pq(41), pq(42), pq(43), pq(44), pq(45), pq(46));
+    let (mid, leaf, delegate_only, invoke_only) = (pq(47), pq(48), pq(49), pq(50));
+    let mut store = MemoryRepo::default();
+    for s in [&r1, &r2, &r3, &r4, &r5, &r6, &mid, &leaf, &delegate_only, &invoke_only] {
+        store.put::<SigningPublicKey, _>(s.public_key()).unwrap();
+    }
+
+    // Two disjoint 2-of-3 READ alternatives plus an OPEN READ alternative.
+    let alt_a = quorum_binding(
+        read_definition(),
+        [r1.public_key(), r2.public_key(), r3.public_key()],
+        2,
+    )
+    .unwrap();
+    let alt_b = quorum_binding(
+        read_definition(),
+        [r4.public_key(), r5.public_key(), r6.public_key()],
+        2,
+    )
+    .unwrap();
+    let open_read = entity! {
+        capability_handle: super::super::read_capability(),
+        metadata::tag: KIND_ADMISSION_POLICY_OPEN,
+    };
+    let c = register(&mut store, "delegation-control", alt_a + alt_b + open_read);
+
+    // Definitions: delegate-only READ, invoke+delegate READ, invoke-only READ.
+    let del_only_def = store
+        .put::<SimpleArchive, _>(entity! { capability_delegate_action: ACTION_READ }.facts().clone())
+        .unwrap();
+    let inv_del_def = store
+        .put::<SimpleArchive, _>(
+            entity! {
+                capability_action: ACTION_READ,
+                capability_delegate_action: ACTION_READ,
+            }
+            .facts()
+            .clone(),
+        )
+        .unwrap();
+    let inv_only_def = super::super::read_capability();
+
+    // 1. Disjoint 2-of-3 control: `delegate_only` gets 1 share from alt_a (r1)
+    // and 1 share from alt_b (r4). Both contributions are visible per binding,
+    // neither quorum is met, and aggregate outcome is Unmet (OPEN does not count).
+    let p_r1_del = proof(&mut store, c, &r1, &delegate_only, del_only_def);
+    let p_r4_del = proof(&mut store, c, &r4, &delegate_only, del_only_def);
+    let standing = keyed_delegation_standing(
+        &store.snapshot().unwrap(),
+        c,
+        delegate_only.public_key().get_handle(),
+        ACTION_READ,
+        &[p_r1_del.clone(), p_r4_del.clone()],
+    );
+    assert_eq!(standing.outcome, Decision::Unmet);
+    assert_eq!(standing.alternatives.len(), 2);
+    for alt in &standing.alternatives {
+        assert_eq!(alt.threshold, 2);
+        assert_eq!(alt.outcome, Decision::Unmet);
+        assert_eq!(alt.contributing_roots.len(), 1);
+    }
+    let all_contribs: BTreeSet<_> = standing
+        .alternatives
+        .iter()
+        .flat_map(|a| a.contributing_roots.iter().copied())
+        .collect();
+    assert_eq!(
+        all_contribs,
+        BTreeSet::from([
+            r1.public_key().get_handle(),
+            r4.public_key().get_handle(),
+        ])
+    );
+
+    // 2. Second share in alt_a (r2 -> delegate_only) satisfies alt_a's 2-of-3
+    // quorum while alt_b remains at 1-of-2; aggregate outcome becomes Met.
+    let p_r2_del = proof(&mut store, c, &r2, &delegate_only, del_only_def);
+    let met = keyed_delegation_standing(
+        &store.snapshot().unwrap(),
+        c,
+        delegate_only.public_key().get_handle(),
+        ACTION_READ,
+        &[p_r1_del, p_r4_del, p_r2_del],
+    );
+    assert_eq!(met.outcome, Decision::Met);
+    assert!(met.alternatives.iter().any(|a| {
+        a.outcome == Decision::Met
+            && a.contributing_roots
+                == BTreeSet::from([r1.public_key().get_handle(), r2.public_key().get_handle()])
+    }));
+
+    // 3. Invoke-only grants from r1 and r2 do NOT confer delegation.
+    let p_r1_inv = proof(&mut store, c, &r1, &invoke_only, inv_only_def);
+    let p_r2_inv = proof(&mut store, c, &r2, &invoke_only, inv_only_def);
+    let inv_standing = keyed_delegation_standing(
+        &store.snapshot().unwrap(),
+        c,
+        invoke_only.public_key().get_handle(),
+        ACTION_READ,
+        &[p_r1_inv, p_r2_inv],
+    );
+    assert_eq!(inv_standing.outcome, Decision::Unmet);
+    assert!(inv_standing
+        .alternatives
+        .iter()
+        .all(|a| a.contributing_roots.is_empty()));
+
+    // 4. Intermediate delegate with a missing-signature second hop still gets
+    // its verified share at the prefix (r1 -> mid -> leaf), while missing
+    // signature on a second root's proof yields Undefined rather than Unmet.
+    let p_r1_mid = proof(&mut store, c, &r1, &mid, inv_del_def);
+    let (p_r1_mid_leaf, _withheld_leaf_sig) = p_r1_mid
+        .delegate(
+            &store.snapshot().unwrap(),
+            &mid,
+            inv_only_def,
+            leaf.public_key().get_handle(),
+        )
+        .unwrap();
+    let (p_r2_mid_missing_sig, withheld_sig) = KeyedCapabilityProof::new(
+        c.into(),
+        &r2,
+        inv_del_def,
+        mid.public_key().get_handle(),
+    )
+    .unwrap();
+    let undef = keyed_delegation_standing(
+        &store.snapshot().unwrap(),
+        c,
+        mid.public_key().get_handle(),
+        ACTION_READ,
+        &[p_r1_mid_leaf, p_r2_mid_missing_sig],
+    );
+    assert_eq!(
+        undef.outcome,
+        Decision::Undefined(vec![AdmissionDependency::Signature(
+            withheld_sig.get_handle()
+        )])
+    );
+    assert!(undef.alternatives.iter().any(|a| {
+        a.contributing_roots == BTreeSet::from([r1.public_key().get_handle()])
+            && matches!(a.outcome, Decision::Undefined(_))
+    }));
+}

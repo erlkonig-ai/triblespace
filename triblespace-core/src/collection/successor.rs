@@ -505,6 +505,12 @@ fn sole_policy_carrier(descriptor: &TribleSet) -> Option<Id> {
     carriers.all(|other| other == resource).then_some(resource)
 }
 
+#[derive(Clone, Copy)]
+enum GrantRight {
+    Invoke,
+    Delegate,
+}
+
 /// One proof's share for `subject` from the proof's own root, as admission
 /// counts it: `None` when the proof does not name the exact resource and the
 /// subject, otherwise its decision on an ML-DSA-44-only prefix.
@@ -514,18 +520,193 @@ fn proof_share<R: BlobStoreGet>(
     subject: Principal,
     request: CapabilityRequest,
     accepts: &dyn Fn(&TribleSet) -> bool,
+    right: GrantRight,
 ) -> Option<Decision> {
     if proof.resource() != request.resource() || !proof.delegates().any(|key| key == subject) {
         return None;
     }
-    Some(proof_decision(proof.verify_prefix(
-        blobs,
-        proof.root(),
-        subject,
-        request,
-        Some(SCHEME_ML_DSA_44),
-        accepts,
-    )))
+    let verified = match right {
+        GrantRight::Invoke => proof.verify_prefix(
+            blobs,
+            proof.root(),
+            subject,
+            request,
+            Some(SCHEME_ML_DSA_44),
+            accepts,
+        ),
+        GrantRight::Delegate => proof.verify_delegation_prefix(
+            blobs,
+            proof.root(),
+            subject,
+            request,
+            Some(SCHEME_ML_DSA_44),
+            accepts,
+        ),
+    };
+    Some(proof_decision(verified))
+}
+
+/// One ML-DSA-44 quorum binding's delegation support for a single subject and
+/// action.
+///
+/// `roots` is `None` when the binding's threshold does not fit its distinct
+/// roots (unusable by admission). `contributing_roots` lists every distinct
+/// binding root from which the subject holds a verified delegation share for
+/// the action (including the subject itself when it is a verified root of this
+/// binding). `outcome` is this binding's own verdict; shares never cross
+/// bindings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyedBindingDelegation {
+    pub definition: CapabilityHandle,
+    pub threshold: u32,
+    pub roots: Option<BTreeSet<Principal>>,
+    pub contributing_roots: BTreeSet<Principal>,
+    pub outcome: QuorumOutcome<AdmissionDependency>,
+}
+
+/// How one subject stands for delegating `action` under a collection's
+/// ML-DSA-44 quorum bindings.
+///
+/// `outcome` is the aggregate quorum verdict across alternatives (`Met` when
+/// `subject` alone meets at least one binding's threshold via root self-share
+/// and/or verified ML-DSA-44 delegation chains whose leaf definition carries
+/// `capability_delegate_action: action`, `Undefined` when missing blobs could
+/// still satisfy a binding, and `Unmet` otherwise). OPEN bindings never supply
+/// a keyed delegation share.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyedDelegationStanding {
+    pub outcome: QuorumOutcome<AdmissionDependency>,
+    pub alternatives: Vec<KeyedBindingDelegation>,
+}
+
+/// Evaluate how `subject` stands for delegating `action` on `collection` under
+/// its resident ML-DSA-44 quorum bindings and the supplied keyed proofs.
+pub fn keyed_delegation_standing<R: BlobStoreGet>(
+    blobs: &R,
+    collection: CollectionHandle,
+    subject: Principal,
+    action: Id,
+    proofs: &[KeyedCapabilityProof],
+) -> KeyedDelegationStanding {
+    match crate::capability::keyed::key(blobs, subject) {
+        Ok(key) if key.scheme() == SCHEME_ML_DSA_44.raw() && key.validate().is_ok() => {}
+        Err(KeyedProofError::UnavailableKey(k)) => {
+            return KeyedDelegationStanding {
+                outcome: Decision::Undefined(vec![AdmissionDependency::Key(k)]),
+                alternatives: Vec::new(),
+            };
+        }
+        _ => {
+            return KeyedDelegationStanding {
+                outcome: Decision::Unmet,
+                alternatives: Vec::new(),
+            };
+        }
+    }
+    let Ok(blob): Result<Blob<SimpleArchive>, _> = blobs.get(collection) else {
+        return KeyedDelegationStanding {
+            outcome: Decision::Undefined(vec![AdmissionDependency::Descriptor(collection)]),
+            alternatives: Vec::new(),
+        };
+    };
+    if blob.get_handle() != collection {
+        return KeyedDelegationStanding {
+            outcome: Decision::Unmet,
+            alternatives: Vec::new(),
+        };
+    }
+    let Ok(facts) = TribleSet::try_from_blob(blob) else {
+        return KeyedDelegationStanding {
+            outcome: Decision::Unmet,
+            alternatives: Vec::new(),
+        };
+    };
+    let Some(resource) = descriptor::sole_descriptor_entity(&facts) else {
+        return KeyedDelegationStanding {
+            outcome: Decision::Unmet,
+            alternatives: Vec::new(),
+        };
+    };
+    let request = CapabilityRequest::new(collection.into(), action);
+    let mut alternatives = Vec::new();
+    for (definition, threshold, roots) in quorum_alternatives(&facts, resource) {
+        let Some(all_roots) = roots else {
+            match binding_invokes(blobs, definition, action, &|_| true) {
+                Decision::Met | Decision::Undefined(_) => {
+                    alternatives.push(KeyedBindingDelegation {
+                        definition,
+                        threshold,
+                        roots: None,
+                        contributing_roots: BTreeSet::new(),
+                        outcome: Decision::Unmet,
+                    });
+                }
+                Decision::Unmet => {}
+            }
+            continue;
+        };
+        match binding_invokes(blobs, definition, action, &|_| true) {
+            Decision::Met => {}
+            Decision::Unmet => continue,
+            other => {
+                alternatives.push(KeyedBindingDelegation {
+                    definition,
+                    threshold,
+                    roots: Some(all_roots),
+                    contributing_roots: BTreeSet::new(),
+                    outcome: other,
+                });
+                continue;
+            }
+        }
+        let mut remaining = all_roots.clone();
+        let mut contributing_roots = BTreeSet::new(); // Returned transient value.
+        if remaining.remove(&subject) {
+            contributing_roots.insert(subject);
+        }
+        let mut pending = Vec::new();
+        for proof in proofs {
+            let root = proof.root();
+            if !remaining.contains(&root) {
+                continue;
+            }
+            let Some(share) =
+                proof_share(blobs, proof, subject, request, &|_| true, GrantRight::Delegate)
+            else {
+                continue;
+            };
+            match share {
+                Decision::Met => {
+                    remaining.remove(&root);
+                    contributing_roots.insert(root);
+                }
+                Decision::Unmet => {}
+                missing => pending.push((root, missing)),
+            }
+        }
+        let outcome = if contributing_roots.len() as u32 >= threshold {
+            Decision::Met
+        } else {
+            Decision::alternatives(
+                pending
+                    .into_iter()
+                    .filter(|(root, _)| remaining.contains(root))
+                    .map(|(_, outcome)| outcome),
+            )
+        };
+        alternatives.push(KeyedBindingDelegation {
+            definition,
+            threshold,
+            roots: Some(all_roots),
+            contributing_roots,
+            outcome,
+        });
+    }
+    let outcome = Decision::alternatives(alternatives.iter().map(|alt| alt.outcome.clone()));
+    KeyedDelegationStanding {
+        outcome,
+        alternatives,
+    }
 }
 
 /// How one key stands as a root for one action on a descriptor.
@@ -629,7 +810,7 @@ pub fn direct_root_grant<'p, R: BlobStoreGet>(
             && proof.resource() == request.resource()
             && proof.direct_edge() == Some((capability, subject))
     }) {
-        match proof_share(blobs, proof, subject, request, &|_| true) {
+        match proof_share(blobs, proof, subject, request, &|_| true, GrantRight::Invoke) {
             Some(Decision::Met) => return (Decision::Met, Some(proof)),
             Some(undefined @ Decision::Undefined(_)) if pending.is_none() => {
                 pending = Some((undefined, proof))
@@ -700,7 +881,9 @@ fn decide_action<R: BlobStoreGet>(
             if !roots.contains(&root) {
                 continue;
             }
-            let Some(share) = proof_share(blobs, proof, subject, request, accepts) else {
+            let Some(share) =
+                proof_share(blobs, proof, subject, request, accepts, GrantRight::Invoke)
+            else {
                 continue;
             };
             match share {

@@ -513,6 +513,10 @@ fn invokes(definition: &TribleSet, action: Id) -> bool {
     exists!(pattern!(definition, [{ capability_action: action }]))
 }
 
+fn delegates_action(definition: &TribleSet, action: Id) -> bool {
+    exists!(pattern!(definition, [{ capability_delegate_action: action }]))
+}
+
 /// Common action attenuation for both proof grammars.
 fn check_child(
     parent: &TribleSet,

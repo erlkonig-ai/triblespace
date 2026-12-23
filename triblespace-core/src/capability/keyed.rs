@@ -357,6 +357,14 @@ impl KeyedCapabilityProof {
             .map(|edge| Inline::new(field(edge, 1)))
     }
 
+    /// Capability definition handles in path order. Purely structural: nothing
+    /// is verified.
+    pub fn capabilities(&self) -> impl ExactSizeIterator<Item = CapabilityHandle> + '_ {
+        self.0[HEADER..]
+            .chunks_exact(EDGE)
+            .map(|edge| Inline::new(field(edge, 0)))
+    }
+
     /// Every non-empty prefix of this proof in path order, zero-copy.
     /// Every signature covers only the bytes up to its own edge, so each
     /// prefix is itself a structurally valid proof with the same signatures.
@@ -374,6 +382,48 @@ impl KeyedCapabilityProof {
         request: CapabilityRequest,
         required_scheme: Option<Id>,
         accepts: &dyn Fn(&TribleSet) -> bool,
+    ) -> Result<(), KeyedProofError> {
+        self.verify_prefix_matching(
+            blobs,
+            root,
+            subject,
+            request,
+            required_scheme,
+            accepts,
+            invokes,
+        )
+    }
+
+    pub(crate) fn verify_delegation_prefix<R: BlobStoreGet>(
+        &self,
+        blobs: &R,
+        root: Principal,
+        subject: Principal,
+        request: CapabilityRequest,
+        required_scheme: Option<Id>,
+        accepts: &dyn Fn(&TribleSet) -> bool,
+    ) -> Result<(), KeyedProofError> {
+        self.verify_prefix_matching(
+            blobs,
+            root,
+            subject,
+            request,
+            required_scheme,
+            accepts,
+            delegates_action,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_prefix_matching<R: BlobStoreGet>(
+        &self,
+        blobs: &R,
+        root: Principal,
+        subject: Principal,
+        request: CapabilityRequest,
+        required_scheme: Option<Id>,
+        accepts: &dyn Fn(&TribleSet) -> bool,
+        matches_leaf: impl Fn(&TribleSet, Id) -> bool,
     ) -> Result<(), KeyedProofError> {
         if self.root() != root {
             return Err(KeyedProofError::WrongRoot);
@@ -393,7 +443,7 @@ impl KeyedCapabilityProof {
                     CapabilityProofError::RequestMismatch { requested: request },
                 ));
             }
-            Ok(delegate == subject && invokes(child, request.action()))
+            Ok(delegate == subject && matches_leaf(child, request.action()))
         })? {
             Ok(())
         } else {
