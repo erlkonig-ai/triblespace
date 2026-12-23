@@ -3502,8 +3502,10 @@ impl PileFileSnapshot {
             match validation.state(&record.bytes, hash, strategy) {
                 ValidationState::Validated => Some(record),
                 ValidationState::Invalid => {
-                    first_invalid_entry.get_or_insert(entry);
-                    first_invalid.get_or_insert_with(|| record.bytes.clone());
+                    if first_invalid_entry.is_none() {
+                        first_invalid_entry = Some(entry);
+                        first_invalid = Some(record.bytes.clone());
+                    }
                     None
                 }
             }
@@ -13711,6 +13713,27 @@ mod tests {
                 assert_eq!(bytes.as_ref(), broken_bytes.as_slice());
             }
             other => panic!("expected ValidationError with exact corrupt bytes, got {other:?}"),
+        }
+
+        // Mixed-cache corrupt occurrences: A is warm-invalid, append a distinct cold-invalid B
+        // under the same handle, refresh in the same pile lineage, and verify get() returns A's
+        // exact primary bytes on both the mixed-cache first get() and the both-warm second get().
+        let second_broken_bytes = b"second distinct corrupt payload B".to_vec();
+        append_v3_blob_candidate(&path, broken_hash, &second_broken_bytes, 606);
+        let snap3 = pile.snapshot().unwrap();
+        for pass in 0..2 {
+            match snap3.get::<Blob<UnknownBlob>, UnknownBlob>(broken_handle) {
+                Err(GetBlobError::ValidationError(bytes)) => {
+                    assert_eq!(
+                        bytes.as_ref(),
+                        broken_bytes.as_slice(),
+                        "pass {pass} must return earliest invalid occurrence A, not later invalid B"
+                    );
+                }
+                other => panic!(
+                    "pass {pass}: expected ValidationError with primary bytes A, got {other:?}"
+                ),
+            }
         }
 
         pile.close().unwrap();
