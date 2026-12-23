@@ -1722,3 +1722,125 @@ fn an_attached_collections_succession_does_not_depend_on_what_was_asked_first() 
         Succession::Legacy
     );
 }
+
+/// Direct `CoverageIndex` control for shared awaited blobs across claim,
+/// attach, and merge records and across multiple collections:
+/// - `awaited_keyed_blobs_in(C)` reflects claim waits only;
+/// - `keyed_hydration_delta` adds newly awaited claim blobs;
+/// - reverse `keyed_collections_awaiting_blob(K)` retains `C` until the last
+///   waiting claim, attach, AND merge in `C` leave `K`, while `D` stays.
+#[test]
+fn keyed_awaiting_tracks_claim_attach_merge_separately_and_prunes_reverse_by_blob_only_when_last_leaves() {
+    use crate::collection::successor::AdmissionDependency;
+    use crate::collection::{KeyedAttach, KeyedCommit, KeyedFoundation, KeyedMerge, MERGE_INPUTS};
+    use crate::signing::Signer;
+
+    let host = Signer::ml_dsa_44_from_seed(&[71; 32]).unwrap();
+    let host_key = host.public_key().get_handle();
+    let mut index = CoverageIndex::with_hosts(None, Some(host_key));
+
+    let col_c = collection(1);
+    let col_d = collection(2);
+    let blob_k = Inline::new([0xAA; 32]);
+    let blob_s = Inline::new([0xBB; 32]);
+
+    let (c_commit, _, _) =
+        KeyedCommit::sign(&host, col_c, data(10), empty_metadata_handle()).unwrap();
+    let c_claim = KeyedFoundation::Commit(c_commit);
+    let (d_commit, _, _) =
+        KeyedCommit::sign(&host, col_d, data(11), empty_metadata_handle()).unwrap();
+    let d_claim = KeyedFoundation::Commit(d_commit);
+    let (c_attach, _, _) = KeyedAttach::sign(&host, col_c, data(12), data(13)).unwrap();
+    let merge_inputs: [CollectionData; MERGE_INPUTS] =
+        std::array::from_fn(|i| data(20 + i as u8));
+    let (c_merge, _, _) = KeyedMerge::sign(&host, col_c, merge_inputs, data(99)).unwrap();
+
+    // Claim + attach + merge all wait on K in C; another claim waits on K in D.
+    index.observe_keyed_foundation(
+        &c_claim,
+        QuorumOutcome::Undefined(vec![AdmissionDependency::Key(blob_k)]),
+    );
+    index.await_keyed_attach(col_c, &c_attach, blob_k.raw);
+    index.await_keyed_merge(col_c, &c_merge, blob_k.raw);
+    index.observe_keyed_foundation(
+        &d_claim,
+        QuorumOutcome::Undefined(vec![AdmissionDependency::Key(blob_k)]),
+    );
+
+    assert_eq!(
+        index.awaited_keyed_blobs_in(col_c),
+        BTreeSet::from([Inline::new(blob_k.raw)])
+    );
+    assert_eq!(
+        index.awaited_keyed_blobs_in(col_d),
+        BTreeSet::from([Inline::new(blob_k.raw)])
+    );
+    assert_eq!(index.unadmitted_keyed_in(col_c), 1);
+    assert_eq!(index.unadmitted_keyed_in(col_d), 1);
+    let waiting_k: BTreeSet<_> = index
+        .keyed_collections_awaiting_blob(blob_k.raw)
+        .into_iter()
+        .collect();
+    assert_eq!(waiting_k, BTreeSet::from([col_c, col_d]));
+
+    // Move C's claim alone from K to S.
+    let before_move = index.clone();
+    index.observe_keyed_foundation(
+        &c_claim,
+        QuorumOutcome::Undefined(vec![AdmissionDependency::Signature(blob_s)]),
+    );
+    assert_eq!(
+        index.awaited_keyed_blobs_in(col_c),
+        BTreeSet::from([Inline::new(blob_s.raw)]),
+        "claims-only awaited set must drop K once C's claim moves to S"
+    );
+    assert_eq!(
+        index.keyed_hydration_delta(&before_move, col_c),
+        vec![blob_s.raw],
+        "hydration delta must add S"
+    );
+    let waiting_k_after_claim: BTreeSet<_> = index
+        .keyed_collections_awaiting_blob(blob_k.raw)
+        .into_iter()
+        .collect();
+    assert_eq!(
+        waiting_k_after_claim,
+        BTreeSet::from([col_c, col_d]),
+        "reverse K must still name C and D while attach and merge wait on K"
+    );
+    assert_eq!(
+        index.keyed_collections_awaiting_blob(blob_s.raw),
+        vec![col_c]
+    );
+
+    // Believe C's attach: merge still waits on K, so reverse K still names C and D.
+    index.believe_keyed_attach(&c_attach);
+    let waiting_k_after_attach: BTreeSet<_> = index
+        .keyed_collections_awaiting_blob(blob_k.raw)
+        .into_iter()
+        .collect();
+    assert_eq!(waiting_k_after_attach, BTreeSet::from([col_c, col_d]));
+
+    // Take remaining waiters on K in C: only the merge wakes, and reverse K drops C (keeping D).
+    let (woken_claims, woken_attaches, woken_merges) =
+        index.take_keyed_awaiting_blob(col_c, blob_k.raw);
+    assert!(woken_claims.is_empty());
+    assert!(woken_attaches.is_empty());
+    assert_eq!(woken_merges, vec![c_merge]);
+    assert_eq!(
+        index.keyed_collections_awaiting_blob(blob_k.raw),
+        vec![col_d],
+        "reverse K must drop C once the last attach/merge leaves, leaving only D"
+    );
+    assert_eq!(
+        index.awaited_keyed_blobs_in(col_c),
+        BTreeSet::from([Inline::new(blob_s.raw)])
+    );
+
+    // Admitting C's claim clears unadmitted_keyed_in(C) and prunes S while D stays on K.
+    index.observe_keyed_foundation(&c_claim, QuorumOutcome::Met);
+    assert_eq!(index.unadmitted_keyed_in(col_c), 0);
+    assert!(index.awaited_keyed_blobs_in(col_c).is_empty());
+    assert!(index.keyed_collections_awaiting_blob(blob_s.raw).is_empty());
+    assert_eq!(index.keyed_collections_awaiting_blob(blob_k.raw), vec![col_d]);
+}

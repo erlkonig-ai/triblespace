@@ -965,6 +965,12 @@ pub struct CoverageIndex {
     unadmitted_keyed: PATCH<64, IdentitySchema>,
     // Collection || missing blob, taken only from current admission decisions.
     awaiting_keyed: PATCH<64, IdentitySchema>,
+    // Collection || awaiting claim fingerprint -> (claim, deduped awaited blobs),
+    // so an arriving blob wakes only the awaiting claim(s) without re-reading
+    // the collection's full history.
+    awaiting_keyed_claims: PATCH<64, IdentitySchema, (super::KeyedFoundation, Vec<[u8; 32]>)>,
+    // Collection || missing blob -> fingerprints of claims awaiting it.
+    awaiting_keyed_claim_waiters: PATCH<64, IdentitySchema, PATCH<32, IdentitySchema>>,
     // Attached collection || verified keyed ATTACH fingerprint, taken only
     // from current decisions, so a changed snapshot that no longer verifies
     // a carried record is detected and decided again from scratch.
@@ -973,6 +979,10 @@ pub struct CoverageIndex {
     // could not be verified without, taken only from current decisions.
     // Apart from `awaiting_keyed`, which names admission dependencies.
     awaiting_keyed_attaches: PATCH<64, IdentitySchema>,
+    // Attached collection || awaiting keyed ATTACH fingerprint -> (record, blob).
+    awaiting_keyed_attach_records: PATCH<64, IdentitySchema, (super::KeyedAttach, [u8; 32])>,
+    // Attached collection || missing blob -> fingerprints of attaches awaiting it.
+    awaiting_keyed_attach_waiters: PATCH<64, IdentitySchema, PATCH<32, IdentitySchema>>,
     // Collection || verified keyed MERGE fingerprint, taken only from current
     // decisions, so a changed snapshot that no longer verifies a carried join
     // is detected and decided again from scratch.
@@ -980,6 +990,10 @@ pub struct CoverageIndex {
     // Collection || key or signature blob a trusted keyed MERGE could not be
     // verified without, taken only from current decisions.
     awaiting_keyed_merges: PATCH<64, IdentitySchema>,
+    // Collection || awaiting keyed MERGE fingerprint -> (record, blob).
+    awaiting_keyed_merge_records: PATCH<64, IdentitySchema, (super::KeyedMerge, [u8; 32])>,
+    // Collection || missing blob -> fingerprints of merges awaiting it.
+    awaiting_keyed_merge_waiters: PATCH<64, IdentitySchema, PATCH<32, IdentitySchema>>,
     // Missing blob || collection waiting on it across claims, attaches and
     // merges, so blob arrival wakes only affected collections in O(delta).
     awaiting_keyed_by_blob: PATCH<64, IdentitySchema>,
@@ -1110,12 +1124,13 @@ impl CoverageIndex {
     /// MERGE; another host's merges are never believed.
     pub(crate) fn believe_keyed_merge(&mut self, record: &super::KeyedMerge) {
         debug_assert!(self.trusts_keyed_merge(record));
-        self.accepted_keyed_merges.insert(&Entry::new(&row_key(
-            record.collection(),
-            Inline::new(record.fingerprint().raw()),
-        )));
+        let collection = record.collection();
+        let fp = record.fingerprint().raw();
+        self.unlink_awaiting_keyed_merge(collection, fp);
+        self.accepted_keyed_merges
+            .insert(&Entry::new(&row_key(collection, Inline::new(fp))));
         self.believe(
-            record.collection(),
+            collection,
             Attestation::Join {
                 inputs: record.merge_inputs(),
                 result: record.result(),
@@ -1137,11 +1152,26 @@ impl CoverageIndex {
 
     /// Note that a trusted keyed MERGE of `collection` waits on `blob`, its
     /// key or signature, which this snapshot could not read.
-    pub(crate) fn await_keyed_merge(&mut self, collection: CollectionHandle, blob: [u8; 32]) {
-        self.awaiting_keyed_merges
-            .insert(&Entry::new(&row_key(collection, Inline::new(blob))));
-        self.awaiting_keyed_by_blob
-            .insert(&Entry::new(&row_key(Inline::new(blob), Inline::new(collection.raw))));
+    pub(crate) fn await_keyed_merge(
+        &mut self,
+        collection: CollectionHandle,
+        record: &super::KeyedMerge,
+        blob: [u8; 32],
+    ) {
+        let fp = record.fingerprint().raw();
+        self.unlink_awaiting_keyed_merge(collection, fp);
+        Self::add_keyed_waiter(
+            &mut self.awaiting_keyed_merge_waiters,
+            &mut self.awaiting_keyed_merges,
+            &mut self.awaiting_keyed_by_blob,
+            collection,
+            blob,
+            fp,
+        );
+        self.awaiting_keyed_merge_records.replace(&Entry::with_value(
+            &row_key(collection, Inline::new(fp)),
+            (*record, blob),
+        ));
     }
 
     pub(crate) fn has_accepted_keyed_merge(
@@ -1182,12 +1212,13 @@ impl CoverageIndex {
     /// host ATTACH does; nothing else is touched.
     pub(crate) fn believe_keyed_attach(&mut self, record: &super::KeyedAttach) {
         debug_assert!(self.trusts_keyed_attach(record));
-        self.accepted_keyed_attaches.insert(&Entry::new(&row_key(
-            record.attached(),
-            Inline::new(record.fingerprint().raw()),
-        )));
+        let attached = record.attached();
+        let fp = record.fingerprint().raw();
+        self.unlink_awaiting_keyed_attach(attached, fp);
+        self.accepted_keyed_attaches
+            .insert(&Entry::new(&row_key(attached, Inline::new(fp))));
         self.believe(
-            record.attached(),
+            attached,
             Attestation::Attachment {
                 node: record.node(),
                 attachment: record.attachment(),
@@ -1209,11 +1240,191 @@ impl CoverageIndex {
 
     /// Note that a trusted keyed ATTACH of `attached` waits on `blob`, its
     /// key or signature, which this snapshot could not read.
-    pub(crate) fn await_keyed_attach(&mut self, attached: CollectionHandle, blob: [u8; 32]) {
-        self.awaiting_keyed_attaches
-            .insert(&Entry::new(&row_key(attached, Inline::new(blob))));
-        self.awaiting_keyed_by_blob
-            .insert(&Entry::new(&row_key(Inline::new(blob), Inline::new(attached.raw))));
+    pub(crate) fn await_keyed_attach(
+        &mut self,
+        attached: CollectionHandle,
+        record: &super::KeyedAttach,
+        blob: [u8; 32],
+    ) {
+        let fp = record.fingerprint().raw();
+        self.unlink_awaiting_keyed_attach(attached, fp);
+        Self::add_keyed_waiter(
+            &mut self.awaiting_keyed_attach_waiters,
+            &mut self.awaiting_keyed_attaches,
+            &mut self.awaiting_keyed_by_blob,
+            attached,
+            blob,
+            fp,
+        );
+        self.awaiting_keyed_attach_records.replace(&Entry::with_value(
+            &row_key(attached, Inline::new(fp)),
+            (*record, blob),
+        ));
+    }
+
+    fn add_keyed_waiter(
+        waiters: &mut PATCH<64, IdentitySchema, PATCH<32, IdentitySchema>>,
+        summary: &mut PATCH<64, IdentitySchema>,
+        by_blob: &mut PATCH<64, IdentitySchema>,
+        collection: CollectionHandle,
+        blob: [u8; 32],
+        fp: [u8; 32],
+    ) {
+        let cb_key = row_key(collection, Inline::new(blob));
+        let mut set = waiters.get(&cb_key).cloned().unwrap_or_default();
+        set.insert(&Entry::new(&fp));
+        waiters.replace(&Entry::with_value(&cb_key, set));
+        summary.insert(&Entry::new(&cb_key));
+        by_blob.insert(&Entry::new(&row_key(
+            Inline::new(blob),
+            Inline::new(collection.raw),
+        )));
+    }
+
+    fn remove_keyed_waiter(
+        waiters: &mut PATCH<64, IdentitySchema, PATCH<32, IdentitySchema>>,
+        summary: &mut PATCH<64, IdentitySchema>,
+        collection: CollectionHandle,
+        blob: [u8; 32],
+        fp: [u8; 32],
+    ) -> bool {
+        let cb_key = row_key(collection, Inline::new(blob));
+        let Some(mut set) = waiters.get(&cb_key).cloned() else {
+            return false;
+        };
+        set.remove(&fp);
+        if set.is_empty() {
+            waiters.remove(&cb_key);
+            summary.remove(&cb_key);
+            true
+        } else {
+            waiters.replace(&Entry::with_value(&cb_key, set));
+            false
+        }
+    }
+
+    fn prune_keyed_by_blob_if_unused(&mut self, collection: CollectionHandle, blob: [u8; 32]) {
+        let cb_key = row_key(collection, Inline::new(blob));
+        if self.awaiting_keyed.get(&cb_key).is_none()
+            && self.awaiting_keyed_attaches.get(&cb_key).is_none()
+            && self.awaiting_keyed_merges.get(&cb_key).is_none()
+        {
+            self.awaiting_keyed_by_blob.remove(&row_key(
+                Inline::new(blob),
+                Inline::new(collection.raw),
+            ));
+        }
+    }
+
+    fn unlink_awaiting_keyed_claim(
+        &mut self,
+        collection: CollectionHandle,
+        fp: [u8; 32],
+    ) -> Option<super::KeyedFoundation> {
+        let cf_key = row_key(collection, Inline::new(fp));
+        let (claim, blobs) = self.awaiting_keyed_claims.get(&cf_key).cloned()?;
+        self.awaiting_keyed_claims.remove(&cf_key);
+        for blob in blobs {
+            if Self::remove_keyed_waiter(
+                &mut self.awaiting_keyed_claim_waiters,
+                &mut self.awaiting_keyed,
+                collection,
+                blob,
+                fp,
+            ) {
+                self.prune_keyed_by_blob_if_unused(collection, blob);
+            }
+        }
+        Some(claim)
+    }
+
+    fn unlink_awaiting_keyed_attach(
+        &mut self,
+        attached: CollectionHandle,
+        fp: [u8; 32],
+    ) -> Option<super::KeyedAttach> {
+        let cf_key = row_key(attached, Inline::new(fp));
+        let (record, blob) = self.awaiting_keyed_attach_records.get(&cf_key).copied()?;
+        self.awaiting_keyed_attach_records.remove(&cf_key);
+        if Self::remove_keyed_waiter(
+            &mut self.awaiting_keyed_attach_waiters,
+            &mut self.awaiting_keyed_attaches,
+            attached,
+            blob,
+            fp,
+        ) {
+            self.prune_keyed_by_blob_if_unused(attached, blob);
+        }
+        Some(record)
+    }
+
+    fn unlink_awaiting_keyed_merge(
+        &mut self,
+        collection: CollectionHandle,
+        fp: [u8; 32],
+    ) -> Option<super::KeyedMerge> {
+        let cf_key = row_key(collection, Inline::new(fp));
+        let (record, blob) = self.awaiting_keyed_merge_records.get(&cf_key).copied()?;
+        self.awaiting_keyed_merge_records.remove(&cf_key);
+        if Self::remove_keyed_waiter(
+            &mut self.awaiting_keyed_merge_waiters,
+            &mut self.awaiting_keyed_merges,
+            collection,
+            blob,
+            fp,
+        ) {
+            self.prune_keyed_by_blob_if_unused(collection, blob);
+        }
+        Some(record)
+    }
+
+    /// Remove and return every keyed claim, attach, and merge in `collection`
+    /// that was waiting on `blob`, clearing all of their prior awaited-blob
+    /// edges so re-evaluation starts from clean dependencies.
+    pub(crate) fn take_keyed_awaiting_blob(
+        &mut self,
+        collection: CollectionHandle,
+        blob: [u8; 32],
+    ) -> (
+        Vec<super::KeyedFoundation>,
+        Vec<super::KeyedAttach>,
+        Vec<super::KeyedMerge>,
+    ) {
+        let cb_key = row_key(collection, Inline::new(blob));
+        let claim_fps: Vec<[u8; 32]> = self
+            .awaiting_keyed_claim_waiters
+            .get(&cb_key)
+            .map(|set| set.iter_ordered().copied().collect())
+            .unwrap_or_default();
+        let attach_fps: Vec<[u8; 32]> = self
+            .awaiting_keyed_attach_waiters
+            .get(&cb_key)
+            .map(|set| set.iter_ordered().copied().collect())
+            .unwrap_or_default();
+        let merge_fps: Vec<[u8; 32]> = self
+            .awaiting_keyed_merge_waiters
+            .get(&cb_key)
+            .map(|set| set.iter_ordered().copied().collect())
+            .unwrap_or_default();
+        let mut claims = Vec::with_capacity(claim_fps.len());
+        for fp in claim_fps {
+            if let Some(claim) = self.unlink_awaiting_keyed_claim(collection, fp) {
+                claims.push(claim);
+            }
+        }
+        let mut attaches = Vec::with_capacity(attach_fps.len());
+        for fp in attach_fps {
+            if let Some(attach) = self.unlink_awaiting_keyed_attach(collection, fp) {
+                attaches.push(attach);
+            }
+        }
+        let mut merges = Vec::with_capacity(merge_fps.len());
+        for fp in merge_fps {
+            if let Some(merge) = self.unlink_awaiting_keyed_merge(collection, fp) {
+                merges.push(merge);
+            }
+        }
+        (claims, attaches, merges)
     }
 
     pub(crate) fn has_accepted_keyed_attach(
@@ -2205,8 +2416,14 @@ impl CoverageIndex {
         }
         clear(&mut self.unadmitted_keyed, collection);
         clear(&mut self.awaiting_keyed, collection);
+        clear(&mut self.awaiting_keyed_claims, collection);
+        clear(&mut self.awaiting_keyed_claim_waiters, collection);
         clear(&mut self.awaiting_keyed_attaches, collection);
+        clear(&mut self.awaiting_keyed_attach_records, collection);
+        clear(&mut self.awaiting_keyed_attach_waiters, collection);
         clear(&mut self.awaiting_keyed_merges, collection);
+        clear(&mut self.awaiting_keyed_merge_records, collection);
+        clear(&mut self.awaiting_keyed_merge_waiters, collection);
     }
 
     // A changed snapshot redecides its keyed claims against its own evidence.
@@ -2234,9 +2451,12 @@ impl CoverageIndex {
         decision: QuorumOutcome<super::successor::AdmissionDependency>,
     ) {
         let collection = claim.collection();
-        let key = row_key(collection, Inline::new(claim.fingerprint().raw()));
+        let fp = claim.fingerprint().raw();
+        let key = row_key(collection, Inline::new(fp));
+        self.unlink_awaiting_keyed_claim(collection, fp);
         match decision {
             QuorumOutcome::Met => {
+                self.unadmitted_keyed.remove(&key);
                 self.accepted_keyed.insert(&Entry::with_value(&key, *claim));
                 // Publish ownership even if this payload already has support
                 // through a different author. Like the support itself, it is
@@ -2258,14 +2478,23 @@ impl CoverageIndex {
             QuorumOutcome::Unmet => self.unadmitted_keyed.insert(&Entry::new(&key)),
             QuorumOutcome::Undefined(dependencies) => {
                 self.unadmitted_keyed.insert(&Entry::new(&key));
-                for dependency in dependencies {
-                    let raw = dependency.blob_hash();
-                    self.awaiting_keyed
-                        .insert(&Entry::new(&row_key(collection, Inline::new(raw))));
-                    self.awaiting_keyed_by_blob.insert(&Entry::new(&row_key(
-                        Inline::new(raw),
-                        Inline::new(collection.raw),
-                    )));
+                let mut blobs: Vec<[u8; 32]> =
+                    dependencies.into_iter().map(|d| d.blob_hash()).collect();
+                blobs.sort_unstable();
+                blobs.dedup();
+                if !blobs.is_empty() {
+                    for &raw in &blobs {
+                        Self::add_keyed_waiter(
+                            &mut self.awaiting_keyed_claim_waiters,
+                            &mut self.awaiting_keyed,
+                            &mut self.awaiting_keyed_by_blob,
+                            collection,
+                            raw,
+                            fp,
+                        );
+                    }
+                    self.awaiting_keyed_claims
+                        .replace(&Entry::with_value(&key, (*claim, blobs)));
                 }
             }
         }

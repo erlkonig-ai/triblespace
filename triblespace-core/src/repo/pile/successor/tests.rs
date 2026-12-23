@@ -3239,3 +3239,903 @@ fn keyed_foundation_changes_decodes_only_new_frames_and_rebuilds_across_origins(
     reopened.close().unwrap();
     pile.close().unwrap();
 }
+
+#[derive(Default)]
+struct KeyedWakeCounts {
+    full_replays: std::sync::Mutex<std::collections::BTreeMap<CollectionHandle, usize>>,
+    proofs_for: std::sync::Mutex<std::collections::BTreeMap<CollectionHandle, usize>>,
+    blob_gets: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], usize>>,
+}
+
+impl KeyedWakeCounts {
+    fn reset(&self) {
+        self.full_replays.lock().unwrap().clear();
+        self.proofs_for.lock().unwrap().clear();
+        self.blob_gets.lock().unwrap().clear();
+    }
+    fn full_replays_of(&self, c: CollectionHandle) -> usize {
+        self.full_replays.lock().unwrap().get(&c).copied().unwrap_or(0)
+    }
+    fn proofs_for_of(&self, c: CollectionHandle) -> usize {
+        self.proofs_for.lock().unwrap().get(&c).copied().unwrap_or(0)
+    }
+    fn blob_gets_of(&self, raw: [u8; 32]) -> usize {
+        self.blob_gets.lock().unwrap().get(&raw).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Clone)]
+struct KeyedWakeSnap {
+    inner: super::super::PileFileSnapshot,
+    counts: std::sync::Arc<KeyedWakeCounts>,
+    disable_changed_blobs: bool,
+    disable_proofs_for: bool,
+}
+
+struct KeyedWakeSource {
+    pile: std::sync::Arc<std::sync::Mutex<PileFile>>,
+    counts: std::sync::Arc<KeyedWakeCounts>,
+    disable_changed_blobs: bool,
+    disable_proofs_for: bool,
+}
+
+impl crate::repo::SnapshotSource for KeyedWakeSource {
+    type Snapshot = KeyedWakeSnap;
+    type SnapshotError = <PileFile as crate::repo::SnapshotSource>::SnapshotError;
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, Self::SnapshotError> {
+        let inner = self.pile.lock().unwrap().snapshot()?;
+        Ok(KeyedWakeSnap {
+            inner,
+            counts: std::sync::Arc::clone(&self.counts),
+            disable_changed_blobs: self.disable_changed_blobs,
+            disable_proofs_for: self.disable_proofs_for,
+        })
+    }
+}
+
+impl crate::repo::StoreSnapshot for KeyedWakeSnap {
+    fn changes_since(&self, previous: &Self) -> crate::repo::StoreChanges {
+        self.inner.changes_since(&previous.inner)
+    }
+    fn changes_for(
+        &self,
+        previous: &Self,
+        deps: &crate::repo::StoreDependencies,
+    ) -> crate::repo::StoreChanges {
+        self.inner.changes_for(&previous.inner, deps)
+    }
+}
+
+impl crate::repo::BlobStoreGet for KeyedWakeSnap {
+    type GetError<E: std::error::Error + Send + Sync + 'static> =
+        <super::super::PileFileSnapshot as crate::repo::BlobStoreGet>::GetError<E>;
+
+    fn get<T, S>(
+        &self,
+        handle: Inline<Handle<S>>,
+    ) -> Result<T, Self::GetError<<T as crate::blob::TryFromBlob<S>>::Error>>
+    where
+        S: crate::blob::BlobEncoding + 'static,
+        T: crate::blob::TryFromBlob<S>,
+        Handle<S>: crate::inline::InlineEncoding,
+    {
+        *self
+            .counts
+            .blob_gets
+            .lock()
+            .unwrap()
+            .entry(handle.raw)
+            .or_insert(0) += 1;
+        self.inner.get(handle)
+    }
+}
+
+impl crate::repo::BlobStoreList for KeyedWakeSnap {
+    type Err = <super::super::PileFileSnapshot as crate::repo::BlobStoreList>::Err;
+    type Iter<'a> = <super::super::PileFileSnapshot as crate::repo::BlobStoreList>::Iter<'a>;
+
+    fn blobs<'a>(&'a self) -> Self::Iter<'a> {
+        self.inner.blobs()
+    }
+    fn contains_blob<S>(&self, handle: Inline<Handle<S>>) -> Result<bool, Self::Err>
+    where
+        S: crate::blob::BlobEncoding + 'static,
+        Handle<S>: crate::inline::InlineEncoding,
+    {
+        self.inner.contains_blob(handle)
+    }
+    fn blobs_diff<'a>(&'a self, old: &Self) -> Self::Iter<'a> {
+        self.inner.blobs_diff(&old.inner)
+    }
+}
+
+impl crate::collection::CollectionRead for KeyedWakeSnap {
+    type RecordsError =
+        <super::super::PileFileSnapshot as crate::collection::CollectionRead>::RecordsError;
+    type RecordIter<'a> =
+        <super::super::PileFileSnapshot as crate::collection::CollectionRead>::RecordIter<'a>;
+
+    fn records<'a>(&'a self) -> Result<Self::RecordIter<'a>, Self::RecordsError> {
+        self.inner.records()
+    }
+    fn collections(&self) -> Result<Vec<CollectionHandle>, Self::RecordsError> {
+        self.inner.collections()
+    }
+    fn select_records(
+        &self,
+        selectors: &BTreeSet<crate::collection::CollectionRecordSelector>,
+    ) -> Result<Vec<crate::collection::CollectionRecord>, Self::RecordsError> {
+        self.inner.select_records(selectors)
+    }
+}
+
+impl crate::repo::CapabilityProofRead for KeyedWakeSnap {
+    type ProofsError =
+        <super::super::PileFileSnapshot as crate::repo::CapabilityProofRead>::ProofsError;
+    type ProofIter<'a> =
+        <super::super::PileFileSnapshot as crate::repo::CapabilityProofRead>::ProofIter<'a>;
+
+    fn proofs<'a>(&'a self) -> Result<Self::ProofIter<'a>, Self::ProofsError> {
+        self.inner.proofs()
+    }
+}
+
+impl crate::collection::covered::RecordDelta for KeyedWakeSnap {
+    fn for_each_record_since(
+        &self,
+        since: Option<&Self>,
+        each: &mut dyn FnMut(&crate::collection::CollectionRecord),
+    ) {
+        self.inner
+            .for_each_record_since(since.map(|s| &s.inner), each)
+    }
+    fn keyed_replay_collections(&self, before: Option<&Self>) -> Vec<CollectionHandle> {
+        self.inner
+            .keyed_replay_collections(before.map(|b| &b.inner))
+    }
+    fn keyed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+        self.inner.keyed_record_collections(&before.inner)
+    }
+    fn keyed_seed_record_collections(&self, before: &Self) -> Option<Vec<CollectionHandle>> {
+        self.inner.keyed_seed_record_collections(&before.inner)
+    }
+    fn keyed_replay_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError> {
+        *self
+            .counts
+            .full_replays
+            .lock()
+            .unwrap()
+            .entry(collection)
+            .or_insert(0) += 1;
+        self.inner.keyed_replay_evidence(collection)
+    }
+    fn keyed_seed_evidence(
+        &self,
+        collection: CollectionHandle,
+    ) -> Result<crate::collection::covered::KeyedSeedEvidence, Self::RecordsError> {
+        self.inner.keyed_seed_evidence(collection)
+    }
+    fn keyed_replay_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<crate::collection::covered::KeyedReplayEvidence, Self::RecordsError>> {
+        self.inner.keyed_replay_delta(&before.inner, collection)
+    }
+    fn keyed_seed_delta(
+        &self,
+        before: &Self,
+        collection: CollectionHandle,
+    ) -> Option<Result<crate::collection::covered::KeyedSeedEvidence, Self::RecordsError>> {
+        self.inner.keyed_seed_delta(&before.inner, collection)
+    }
+    fn keyed_proofs_for(
+        &self,
+        collection: CollectionHandle,
+    ) -> Option<Result<Vec<KeyedCapabilityProof>, Self::RecordsError>> {
+        if self.disable_proofs_for {
+            return None;
+        }
+        *self
+            .counts
+            .proofs_for
+            .lock()
+            .unwrap()
+            .entry(collection)
+            .or_insert(0) += 1;
+        self.inner.keyed_proofs_for(collection)
+    }
+    fn changed_blob_handles(&self, before: &Self) -> Option<Vec<[u8; 32]>> {
+        if self.disable_changed_blobs {
+            return None;
+        }
+        self.inner.changed_blob_handles(&before.inner)
+    }
+    fn blobs_monotone_since(&self, before: &Self) -> bool {
+        self.inner.blobs_monotone_since(&before.inner)
+    }
+    fn legacy_proofs_changed(&self, before: &Self) -> Option<bool> {
+        self.inner.legacy_proofs_changed(&before.inner)
+    }
+}
+
+/// Store-level verification of targeted keyed blob wake (`c5c77dad` #3):
+/// - single-hop awaited commit sig + merge sig wake with 0 `keyed_replay_evidence` calls;
+/// - two-hop `KeyUnavailable -> SignatureUnavailable -> verified` on both a commit and a keyed
+///   ATTACH (with 0 `keyed_proofs_for` on attach/merge-only wakes);
+/// - `InvalidSignature` after key arrival clears awaited edges without re-awaiting;
+/// - sibling still-blocked commit remains awaited across other wakes;
+/// - both `changed_blob_handles = Some` and `None` (fallback `changes_for`) avoid full replay,
+///   while `keyed_proofs_for = None` preserves the existing `Plan::Full` (`no_proofs_for`) path;
+/// - final index matches fresh reopen on claims, published coverage, `unadmitted_keyed_in`, and
+///   `awaited_keyed_blobs_in`.
+#[test]
+fn keyed_awaited_blob_wake_avoids_full_replay_across_single_hop_two_hop_invalid_sig_and_fallbacks() {
+    use crate::collection::covered::Covered;
+    use crate::collection::CoverageRead;
+    use crate::repo::SnapshotSource;
+    use std::sync::{Arc, Mutex};
+
+    for (disable_changed_blobs, disable_proofs_for) in [
+        (false, false),
+        (true, false),
+        (false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyed-wake.pile");
+        std::fs::File::create(&path).unwrap();
+
+        let root1 = Signer::ml_dsa_44_from_seed(&[101; 32]).unwrap();
+        let del2 = Signer::ml_dsa_44_from_seed(&[102; 32]).unwrap();
+        let del3 = Signer::ml_dsa_44_from_seed(&[103; 32]).unwrap();
+        let host_attach = Signer::ml_dsa_44_from_seed(&[104; 32]).unwrap();
+        let host_key = host_attach.public_key().get_handle();
+        let del2_key = del2.public_key().get_handle();
+        let del3_key = del3.public_key().get_handle();
+
+        let pile = Arc::new(Mutex::new(PileFile::open(&path).unwrap()));
+        let counts = Arc::new(KeyedWakeCounts::default());
+        let mut covered = Covered::with_keyed_host(
+            KeyedWakeSource {
+                pile: Arc::clone(&pile),
+                counts: Arc::clone(&counts),
+                disable_changed_blobs,
+                disable_proofs_for,
+            },
+            host_key,
+        );
+
+        let binding = quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [root1.public_key()],
+            1,
+        )
+        .unwrap();
+        let (col_c, col_a, att_node, c_sig1, sig1, c_two, pk2, sig2, c_bad, pk3, c_blk, sig_blk, pk_host, merge_sig, attach_sig) = {
+            let mut p = pile.lock().unwrap();
+            let col_c = p
+                .register_collection::<SimpleArchive>(descriptor::named_with_policies::<
+                    SimpleArchive,
+                >("wake-col-c", binding))
+                .unwrap()
+                .handle();
+            let col_a = p
+                .register_collection::<crate::blob::encodings::succinctarchive::SuccinctArchiveBlob>(
+                    descriptor::attaching_with(
+                        col_c,
+                        &crate::collection::succinctarchive_union::simple_to_succinct(),
+                    ),
+                )
+                .unwrap()
+                .handle();
+            let empty_meta = crate::collection::empty_metadata_handle();
+            p.put::<SimpleArchive, _>(TribleSet::new().to_blob()).unwrap();
+
+            // Grant del2 and del3 WRITE proofs (storing root1's proof signatures,
+            // while deliberately NOT storing del2 or del3 public key blobs yet!).
+            for del_key in [del2_key, del3_key] {
+                let (proof, proof_sig) = KeyedCapabilityProof::new(
+                    col_c.into(),
+                    &root1,
+                    write_capability(),
+                    del_key,
+                )
+                .unwrap();
+                p.put::<SigningSignature, _>(proof_sig).unwrap();
+                p.append_successor_body(proof.as_bytes()).unwrap();
+            }
+
+            let mut data_handles = Vec::new();
+            for i in 0..10usize {
+                let label = format!("base-{i}");
+                let h = p
+                    .put::<SimpleArchive, _>(
+                        entity! { metadata::name: label.as_str() }
+                            .facts()
+                            .clone()
+                            .to_blob(),
+                    )
+                    .unwrap();
+                let (commit, _, sig) =
+                    KeyedCommit::sign(&root1, col_c, h.into(), empty_meta).unwrap();
+                p.put::<SigningSignature, _>(sig).unwrap();
+                p.append_successor_body(&commit.to_bytes()).unwrap();
+                data_handles.push(h);
+            }
+
+            let d_sig1 = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "single-hop-sig" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (c_sig1, _, sig1) =
+                KeyedCommit::sign(&root1, col_c, d_sig1.into(), empty_meta).unwrap();
+            p.append_successor_body(&c_sig1.to_bytes()).unwrap();
+
+            let d_two = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "two-hop" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (c_two, pk2, sig2) =
+                KeyedCommit::sign(&del2, col_c, d_two.into(), empty_meta).unwrap();
+            p.append_successor_body(&c_two.to_bytes()).unwrap();
+
+            let d_bad = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "bad-sig" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (c_bad_valid, pk3, _valid_sig3) =
+                KeyedCommit::sign(&del3, col_c, d_bad.into(), empty_meta).unwrap();
+            let bad_sig_blob: Blob<SigningSignature> =
+                Blob::new(anybytes::Bytes::from_source(vec![0x5Au8; 64]));
+            let bad_sig_handle = p.put::<SigningSignature, _>(bad_sig_blob).unwrap();
+            let mut bad_bytes = c_bad_valid.to_bytes();
+            bad_bytes[160..192].copy_from_slice(&bad_sig_handle.raw);
+            let c_bad = KeyedCommit::from_bytes_trusted(&bad_bytes).unwrap();
+            p.append_successor_body(&c_bad.to_bytes()).unwrap();
+
+            let d_blk = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "still-blocked" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (c_blk, _, sig_blk) =
+                KeyedCommit::sign(&root1, col_c, d_blk.into(), empty_meta).unwrap();
+            p.append_successor_body(&c_blk.to_bytes()).unwrap();
+
+            let merge_inputs: [CollectionData; MERGE_INPUTS] =
+                std::array::from_fn(|j| CollectionData::new(data_handles[j].raw));
+            let merged_h = p.put::<SimpleArchive, _>(TribleSet::new().to_blob()).unwrap();
+            let (k_merge, pk_host, merge_sig) = KeyedMerge::sign(
+                &host_attach,
+                col_c,
+                merge_inputs,
+                CollectionData::new(merged_h.raw),
+            )
+            .unwrap();
+            p.append_successor_body(&k_merge.to_bytes()).unwrap();
+
+            let att_node = CollectionData::new(data_handles[0].raw);
+            let att_blob = p.put::<SimpleArchive, _>(TribleSet::new().to_blob()).unwrap();
+            let (k_attach, _, attach_sig) = KeyedAttach::sign(
+                &host_attach,
+                col_a,
+                att_node,
+                CollectionData::new(att_blob.raw),
+            )
+            .unwrap();
+            p.append_successor_body(&k_attach.to_bytes()).unwrap();
+
+            (
+                col_c, col_a, att_node, c_sig1, sig1, c_two, pk2, sig2, c_bad, pk3, c_blk,
+                sig_blk, pk_host, merge_sig, attach_sig,
+            )
+        };
+
+        let scope_c = BTreeSet::from([col_c]);
+        let scope_a = BTreeSet::from([col_a]);
+
+        // Initial settle: 1 full replay each, and positive pre-hop checks that
+        // pk2 and pk3 are genuinely awaited (non-vacuous two-hop & bad-sig checks).
+        let idx_c0 = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        let idx_a0 = covered.snapshot().unwrap().index(&scope_a).unwrap();
+        assert_eq!(counts.full_replays_of(col_c), 1);
+        assert_eq!(counts.full_replays_of(col_a), 1);
+        assert_eq!(idx_c0.accepted_keyed_foundations_in(col_c).count(), 10);
+        assert_eq!(idx_c0.unadmitted_keyed_in(col_c), 4);
+        assert_eq!(
+            idx_c0.awaited_keyed_blobs_in(col_c),
+            BTreeSet::from([
+                Inline::new(c_sig1.signature().raw),
+                Inline::new(c_two.public_key().raw),
+                Inline::new(c_bad.public_key().raw),
+                Inline::new(c_blk.signature().raw),
+            ]),
+            "initial awaited set must prove pk2 and pk3 are absent before Step 2 and Step 4"
+        );
+        assert!(idx_a0.published().attachments(col_a, att_node).is_empty());
+
+        let expected_full_on_claim_wake = usize::from(disable_proofs_for);
+
+        // Step 1: Land sig1 -> single-hop commit wakes.
+        counts.reset();
+        pile.lock().unwrap().put::<SigningSignature, _>(sig1).unwrap();
+        let idx_c1 = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_c),
+            expected_full_on_claim_wake,
+            "sig1 wake (disable_changed_blobs={disable_changed_blobs}, disable_proofs_for={disable_proofs_for})"
+        );
+        if !disable_proofs_for {
+            assert_eq!(counts.proofs_for_of(col_c), 1);
+        }
+        assert_eq!(idx_c1.accepted_keyed_foundations_in(col_c).count(), 11);
+        assert_eq!(idx_c1.unadmitted_keyed_in(col_c), 3);
+        assert!(!idx_c1
+            .awaited_keyed_blobs_in(col_c)
+            .contains(&Inline::new(c_sig1.signature().raw)));
+        assert!(idx_c1
+            .awaited_keyed_blobs_in(col_c)
+            .contains(&Inline::new(c_blk.signature().raw)));
+
+        // Step 2: Land pk2 (first hop of two-hop commit c_two; sig2 still missing).
+        counts.reset();
+        pile.lock().unwrap().put::<SigningPublicKey, _>(pk2).unwrap();
+        let idx_c2 = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_c),
+            expected_full_on_claim_wake
+        );
+        assert_eq!(idx_c2.accepted_keyed_foundations_in(col_c).count(), 11);
+        assert_eq!(idx_c2.unadmitted_keyed_in(col_c), 3);
+        assert!(!idx_c2
+            .awaited_keyed_blobs_in(col_c)
+            .contains(&Inline::new(c_two.public_key().raw)));
+        assert!(idx_c2
+            .awaited_keyed_blobs_in(col_c)
+            .contains(&Inline::new(c_two.signature().raw)));
+
+        // Step 3: Land sig2 (second hop of two-hop commit c_two).
+        counts.reset();
+        pile.lock().unwrap().put::<SigningSignature, _>(sig2).unwrap();
+        let idx_c3 = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_c),
+            expected_full_on_claim_wake
+        );
+        assert_eq!(idx_c3.accepted_keyed_foundations_in(col_c).count(), 12);
+        assert_eq!(idx_c3.unadmitted_keyed_in(col_c), 2);
+        assert!(!idx_c3
+            .awaited_keyed_blobs_in(col_c)
+            .contains(&Inline::new(c_two.signature().raw)));
+
+        // Step 4: Land pk3 for c_bad (whose sig blob is already present but corrupt).
+        counts.reset();
+        pile.lock().unwrap().put::<SigningPublicKey, _>(pk3).unwrap();
+        let idx_c4 = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_c),
+            expected_full_on_claim_wake
+        );
+        assert_eq!(idx_c4.accepted_keyed_foundations_in(col_c).count(), 12);
+        assert_eq!(idx_c4.unadmitted_keyed_in(col_c), 2);
+        assert!(!idx_c4
+            .awaited_keyed_blobs_in(col_c)
+            .contains(&Inline::new(c_bad.public_key().raw)));
+        assert!(!idx_c4
+            .awaited_keyed_blobs_in(col_c)
+            .contains(&Inline::new(c_bad.signature().raw)));
+        assert_eq!(
+            idx_c4.awaited_keyed_blobs_in(col_c),
+            BTreeSet::from([Inline::new(c_blk.signature().raw)])
+        );
+
+        // Step 5: Two-hop host_attach key -> merge_sig (on C) and attach_sig (on A).
+        // Neither merge-only nor attach-only wakes need `keyed_proofs_for` OR full replay!
+        counts.reset();
+        pile.lock().unwrap().put::<SigningPublicKey, _>(pk_host).unwrap();
+        let idx_a1 = covered.snapshot().unwrap().index(&scope_a).unwrap();
+        let idx_c5a = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        assert_eq!(counts.full_replays_of(col_a), 0);
+        assert_eq!(counts.proofs_for_of(col_a), 0);
+        assert_eq!(counts.full_replays_of(col_c), 0);
+        assert_eq!(counts.proofs_for_of(col_c), 0);
+        assert!(idx_a1.published().attachments(col_a, att_node).is_empty());
+        assert_eq!(idx_c5a.published().frontier(col_c).count(), 12);
+
+        counts.reset();
+        {
+            let mut p = pile.lock().unwrap();
+            p.put::<SigningSignature, _>(attach_sig).unwrap();
+            p.put::<SigningSignature, _>(merge_sig).unwrap();
+        }
+        let idx_a2 = covered.snapshot().unwrap().index(&scope_a).unwrap();
+        let idx_c5b = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        assert_eq!(counts.full_replays_of(col_a), 0);
+        assert_eq!(counts.proofs_for_of(col_a), 0);
+        assert_eq!(counts.full_replays_of(col_c), 0);
+        assert_eq!(counts.proofs_for_of(col_c), 0);
+        assert_eq!(idx_a2.published().attachments(col_a, att_node).len(), 1);
+        assert_eq!(idx_c5b.published().frontier(col_c).count(), 5);
+
+        // Step 6: Land sig_blk -> final still-blocked sibling admits.
+        counts.reset();
+        pile.lock().unwrap().put::<SigningSignature, _>(sig_blk).unwrap();
+        let idx_c_final = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        let idx_a_final = covered.snapshot().unwrap().index(&scope_a).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_c),
+            expected_full_on_claim_wake
+        );
+        assert_eq!(idx_c_final.accepted_keyed_foundations_in(col_c).count(), 13);
+        assert_eq!(idx_c_final.unadmitted_keyed_in(col_c), 1);
+        assert!(idx_c_final.awaited_keyed_blobs_in(col_c).is_empty());
+
+        // Compare against a fresh reopen over the exact same combined scope.
+        let scope_all = BTreeSet::from([col_c, col_a]);
+        let idx_all = covered.snapshot().unwrap().index(&scope_all).unwrap();
+        let expected_claims_c: Vec<_> = idx_all
+            .accepted_keyed_foundations_in(col_c)
+            .copied()
+            .collect();
+        let expected_pub = idx_all.published().clone();
+        drop((
+            idx_c0, idx_a0, idx_c1, idx_c2, idx_c3, idx_c4, idx_a1, idx_c5a, idx_a2, idx_c5b,
+            idx_c_final, idx_a_final, idx_all,
+        ));
+        drop(covered);
+        let raw_pile = Arc::try_unwrap(pile).ok().unwrap().into_inner().unwrap();
+        raw_pile.close().unwrap();
+
+        let mut reopened = super::super::Pile::open_as_keyed(&path, host_key).unwrap();
+        let re_all = reopened.snapshot().unwrap().index(&scope_all).unwrap();
+        let re_claims_c: Vec<_> = re_all
+            .accepted_keyed_foundations_in(col_c)
+            .copied()
+            .collect();
+        assert_eq!(re_claims_c, expected_claims_c);
+        assert_eq!(re_all.published(), &expected_pub);
+        assert_eq!(re_all.unadmitted_keyed_in(col_c), 1);
+        assert!(re_all.awaited_keyed_blobs_in(col_c).is_empty());
+        assert_eq!(re_all.published().attachments(col_a, att_node).len(), 1);
+        drop(re_all);
+        reopened.close().unwrap();
+    }
+}
+
+/// Multi-collection, same-delta proof+blob, two simultaneous dependencies of one
+/// claim arriving together (both orders) plus a new claim in that batch, and
+/// scoped-read-of-D-before-C controls (`b604653b`, `adf28f51`, `0e39f80a`).
+#[test]
+fn keyed_awaited_blob_wake_handles_same_delta_proof_multi_collection_and_scoped_reads() {
+    use crate::collection::covered::Covered;
+    use crate::collection::CoverageRead;
+    use crate::repo::SnapshotSource;
+    use std::sync::{Arc, Mutex};
+
+    for sig_a_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyed-wake-multi.pile");
+        std::fs::File::create(&path).unwrap();
+
+        let root_a = Signer::ml_dsa_44_from_seed(&[111; 32]).unwrap();
+        let root_b = Signer::ml_dsa_44_from_seed(&[114; 32]).unwrap();
+        let shared_del = Signer::ml_dsa_44_from_seed(&[112; 32]).unwrap();
+        let two_dep_del = Signer::ml_dsa_44_from_seed(&[113; 32]).unwrap();
+        let root_a_key = root_a.public_key().get_handle();
+        let shared_del_key = shared_del.public_key().get_handle();
+        let two_dep_del_key = two_dep_del.public_key().get_handle();
+
+        let pile = Arc::new(Mutex::new(PileFile::open(&path).unwrap()));
+        let counts = Arc::new(KeyedWakeCounts::default());
+        let mut covered = Covered::with_keyed_host(
+            KeyedWakeSource {
+                pile: Arc::clone(&pile),
+                counts: Arc::clone(&counts),
+                disable_changed_blobs: false,
+                disable_proofs_for: false,
+            },
+            root_a_key,
+        );
+
+        let binding_1of1 = quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [root_a.public_key()],
+            1,
+        )
+        .unwrap();
+        let binding_2of2 = quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [root_a.public_key(), root_b.public_key()],
+            2,
+        )
+        .unwrap();
+        let empty_meta = crate::collection::empty_metadata_handle();
+
+        let (col_c, col_d, col_q, pk_shared, q_sig_a, q_sig_b, q_sig_a_raw, q_sig_b_raw) = {
+            let mut p = pile.lock().unwrap();
+            let col_c = p
+                .register_collection::<SimpleArchive>(descriptor::named_with_policies::<
+                    SimpleArchive,
+                >("multi-col-c", binding_1of1.clone()))
+                .unwrap()
+                .handle();
+            let col_d = p
+                .register_collection::<SimpleArchive>(descriptor::named_with_policies::<
+                    SimpleArchive,
+                >("multi-col-d", binding_1of1))
+                .unwrap()
+                .handle();
+            let col_q = p
+                .register_collection::<SimpleArchive>(descriptor::named_with_policies::<
+                    SimpleArchive,
+                >("multi-col-q-2of2", binding_2of2))
+                .unwrap()
+                .handle();
+            p.put::<SimpleArchive, _>(TribleSet::new().to_blob()).unwrap();
+            p.put::<SigningPublicKey, _>(root_a.public_key()).unwrap();
+            p.put::<SigningPublicKey, _>(root_b.public_key()).unwrap();
+            p.put::<SigningPublicKey, _>(two_dep_del.public_key()).unwrap();
+
+            // D already has WRITE proof for shared_del; C does not yet.
+            let (proof_d, proof_d_sig) = KeyedCapabilityProof::new(
+                col_d.into(),
+                &root_a,
+                write_capability(),
+                shared_del_key,
+            )
+            .unwrap();
+            p.put::<SigningSignature, _>(proof_d_sig).unwrap();
+            p.append_successor_body(proof_d.as_bytes()).unwrap();
+
+            // Both C and D have a commit by shared_del awaiting shared_del's public key K.
+            let d_c = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "c-shared" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (commit_c, pk_shared, sig_c) =
+                KeyedCommit::sign(&shared_del, col_c, d_c.into(), empty_meta).unwrap();
+            p.put::<SigningSignature, _>(sig_c).unwrap();
+            p.append_successor_body(&commit_c.to_bytes()).unwrap();
+
+            let d_d = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "d-shared" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (commit_d, _, sig_d) =
+                KeyedCommit::sign(&shared_del, col_d, d_d.into(), empty_meta).unwrap();
+            p.put::<SigningSignature, _>(sig_d).unwrap();
+            p.append_successor_body(&commit_d.to_bytes()).unwrap();
+
+            // On 2-of-2 collection col_q, two_dep_del has proofs from BOTH root_a and root_b,
+            // both with missing proof-signature blobs (q_sig_a and q_sig_b). Its commit
+            // therefore awaits BOTH q_sig_a AND q_sig_b simultaneously!
+            let (q_proof_a, q_sig_a) = KeyedCapabilityProof::new(
+                col_q.into(),
+                &root_a,
+                write_capability(),
+                two_dep_del_key,
+            )
+            .unwrap();
+            let (q_proof_b, q_sig_b) = KeyedCapabilityProof::new(
+                col_q.into(),
+                &root_b,
+                write_capability(),
+                two_dep_del_key,
+            )
+            .unwrap();
+            let q_sig_a_raw = q_sig_a.get_handle().raw;
+            let q_sig_b_raw = q_sig_b.get_handle().raw;
+            p.append_successor_body(q_proof_a.as_bytes()).unwrap();
+            p.append_successor_body(q_proof_b.as_bytes()).unwrap();
+
+            let d_q = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "q-two-deps" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (commit_q, _, sig_q) =
+                KeyedCommit::sign(&two_dep_del, col_q, d_q.into(), empty_meta).unwrap();
+            p.put::<SigningSignature, _>(sig_q).unwrap();
+            p.append_successor_body(&commit_q.to_bytes()).unwrap();
+
+            (col_c, col_d, col_q, pk_shared, q_sig_a, q_sig_b, q_sig_a_raw, q_sig_b_raw)
+        };
+
+        let scope_c = BTreeSet::from([col_c]);
+        let scope_d = BTreeSet::from([col_d]);
+        let scope_q = BTreeSet::from([col_q]);
+
+        // Settle C, D, and Q initially.
+        let idx_c0 = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        let idx_d0 = covered.snapshot().unwrap().index(&scope_d).unwrap();
+        let idx_q0 = covered.snapshot().unwrap().index(&scope_q).unwrap();
+        assert_eq!(idx_c0.unadmitted_keyed_in(col_c), 1);
+        assert_eq!(idx_d0.unadmitted_keyed_in(col_d), 1);
+        assert_eq!(idx_q0.unadmitted_keyed_in(col_q), 1);
+        assert_eq!(
+            idx_q0.awaited_keyed_blobs_in(col_q),
+            BTreeSet::from([Inline::new(q_sig_a_raw), Inline::new(q_sig_b_raw)]),
+            "2-of-2 delegated claim must simultaneously await both missing proof signatures"
+        );
+
+        // Part 1: In ONE delta, add a new proof to C AND land the shared key blob K
+        // awaited by BOTH C and D. Full replay must win for C, while D keeps targeted wake (0 full replays).
+        counts.reset();
+        {
+            let mut p = pile.lock().unwrap();
+            let (proof_c, proof_c_sig) = KeyedCapabilityProof::new(
+                col_c.into(),
+                &root_a,
+                write_capability(),
+                shared_del_key,
+            )
+            .unwrap();
+            p.put::<SigningSignature, _>(proof_c_sig).unwrap();
+            p.append_successor_body(proof_c.as_bytes()).unwrap();
+            p.put::<SigningPublicKey, _>(pk_shared).unwrap();
+        }
+
+        let idx_d1 = covered.snapshot().unwrap().index(&scope_d).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_d),
+            0,
+            "D must keep targeted wake when C gets a new proof in the same delta"
+        );
+        assert_eq!(idx_d1.accepted_keyed_foundations_in(col_d).count(), 1);
+        assert_eq!(idx_d1.unadmitted_keyed_in(col_d), 0);
+
+        let idx_c1 = covered.snapshot().unwrap().index(&scope_c).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_c),
+            1,
+            "C must run full replay when a new proof and awaited blob arrive in the same delta"
+        );
+        assert_eq!(idx_c1.accepted_keyed_foundations_in(col_c).count(), 1);
+        assert_eq!(idx_c1.unadmitted_keyed_in(col_c), 0);
+
+        // Part 2: In ONE delta, land BOTH simultaneous dependencies (q_sig_a and q_sig_b,
+        // in both arrival orders) PLUS a brand-new commit in col_q PLUS a new commit in D,
+        // then perform a scoped read of D BEFORE col_q!
+        counts.reset();
+        {
+            let mut p = pile.lock().unwrap();
+            if sig_a_first {
+                p.put::<SigningSignature, _>(q_sig_a).unwrap();
+                p.put::<SigningSignature, _>(q_sig_b).unwrap();
+            } else {
+                p.put::<SigningSignature, _>(q_sig_b).unwrap();
+                p.put::<SigningSignature, _>(q_sig_a).unwrap();
+            }
+
+            let d_new_q = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "q-new-in-batch" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (commit_new_q, _, sig_new_q) =
+                KeyedCommit::sign(&two_dep_del, col_q, d_new_q.into(), empty_meta)
+                    .unwrap();
+            p.put::<SigningSignature, _>(sig_new_q).unwrap();
+            p.append_successor_body(&commit_new_q.to_bytes()).unwrap();
+
+            let d_new_d = p
+                .put::<SimpleArchive, _>(
+                    entity! { metadata::name: "d-before-q" }
+                        .facts()
+                        .clone()
+                        .to_blob(),
+                )
+                .unwrap();
+            let (commit_new_d, _, sig_new_d) =
+                KeyedCommit::sign(&root_a, col_d, d_new_d.into(), empty_meta).unwrap();
+            p.put::<SigningSignature, _>(sig_new_d).unwrap();
+            p.append_successor_body(&commit_new_d.to_bytes()).unwrap();
+        }
+
+        // Scoped read of D BEFORE col_q!
+        let idx_d2 = covered.snapshot().unwrap().index(&scope_d).unwrap();
+        assert_eq!(counts.full_replays_of(col_d), 0);
+        assert_eq!(idx_d2.accepted_keyed_foundations_in(col_d).count(), 2);
+
+        // Now scoped read of col_q: 0 full replays, BOTH previously awaiting claim AND new claim
+        // admitted, and each newly arrived proof signature read exactly once!
+        let idx_q1 = covered.snapshot().unwrap().index(&scope_q).unwrap();
+        assert_eq!(
+            counts.full_replays_of(col_q),
+            0,
+            "col_q must settle both woken claim and new claim with 0 full replays (sig_a_first={sig_a_first})"
+        );
+        assert_eq!(counts.blob_gets_of(q_sig_a_raw), 1);
+        assert_eq!(counts.blob_gets_of(q_sig_b_raw), 1);
+        assert_eq!(idx_q1.accepted_keyed_foundations_in(col_q).count(), 2);
+        assert_eq!(idx_q1.unadmitted_keyed_in(col_q), 0);
+        assert!(idx_q1.awaited_keyed_blobs_in(col_q).is_empty());
+
+        // Compare C, D, and Q against fresh reopen over the exact same combined scope.
+        let scope_all = BTreeSet::from([col_c, col_d, col_q]);
+        let idx_all = covered.snapshot().unwrap().index(&scope_all).unwrap();
+        let exp_c: Vec<_> = idx_all
+            .accepted_keyed_foundations_in(col_c)
+            .copied()
+            .collect();
+        let exp_d: Vec<_> = idx_all
+            .accepted_keyed_foundations_in(col_d)
+            .copied()
+            .collect();
+        let exp_q: Vec<_> = idx_all
+            .accepted_keyed_foundations_in(col_q)
+            .copied()
+            .collect();
+        let exp_pub = idx_all.published().clone();
+        drop((idx_c0, idx_d0, idx_q0, idx_d1, idx_c1, idx_d2, idx_q1, idx_all));
+        drop(covered);
+        let raw_pile = Arc::try_unwrap(pile).ok().unwrap().into_inner().unwrap();
+        raw_pile.close().unwrap();
+
+        let mut reopened = super::super::Pile::open_as_keyed(&path, root_a_key).unwrap();
+        let re_all = reopened.snapshot().unwrap().index(&scope_all).unwrap();
+        assert_eq!(
+            re_all
+                .accepted_keyed_foundations_in(col_c)
+                .copied()
+                .collect::<Vec<_>>(),
+            exp_c
+        );
+        assert_eq!(
+            re_all
+                .accepted_keyed_foundations_in(col_d)
+                .copied()
+                .collect::<Vec<_>>(),
+            exp_d
+        );
+        assert_eq!(
+            re_all
+                .accepted_keyed_foundations_in(col_q)
+                .copied()
+                .collect::<Vec<_>>(),
+            exp_q
+        );
+        assert_eq!(re_all.published(), &exp_pub);
+        assert_eq!(re_all.unadmitted_keyed_in(col_c), 0);
+        assert_eq!(re_all.unadmitted_keyed_in(col_d), 0);
+        assert_eq!(re_all.unadmitted_keyed_in(col_q), 0);
+        assert!(re_all.awaited_keyed_blobs_in(col_c).is_empty());
+        assert!(re_all.awaited_keyed_blobs_in(col_d).is_empty());
+        assert!(re_all.awaited_keyed_blobs_in(col_q).is_empty());
+        drop(re_all);
+        reopened.close().unwrap();
+    }
+}
