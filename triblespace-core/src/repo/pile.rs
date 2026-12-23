@@ -419,20 +419,42 @@ fn compute_validation_state(
     classify_validation(Hash::<Blake3>::digest(bytes), expected)
 }
 
-/// Lazy payload validation stored inline in one physical-occurrence leaf.
+/// Lazy payload validation and scan-parsed header metadata stored inline in
+/// one physical-occurrence leaf.
 ///
-/// PATCH leaves are refcount-shared by immutable snapshots, so this atomic is
-/// one byte inside the existing leaf allocation rather than one heap object or
-/// hash-table entry per occurrence. Hashing happens before the compare/exchange:
-/// concurrent first misses may duplicate deterministic work, then converge on
-/// the first published result without holding a lock while Rayon executes.
+/// PATCH leaves are refcount-shared by immutable snapshots. Keeping `timestamp`
+/// and `length` (already parsed from the blob header at index-scan time) beside
+/// the validation atomic lets warm `metadata()` lookups and duplicate-put checks
+/// answer from RAM without decoding the blob header out of `&self.mmap`.
+/// Hashing happens before the compare/exchange: concurrent first misses may
+/// duplicate deterministic work, then converge on the first published result
+/// without holding a lock while Rayon executes.
 #[derive(Debug, Default)]
-struct CachedValidation(AtomicU8);
+struct CachedValidation {
+    state: AtomicU8,
+    timestamp: u64,
+    length: u64,
+}
 
 impl CachedValidation {
     const UNKNOWN: u8 = 0;
     const VALIDATED: u8 = 1;
     const INVALID: u8 = 2;
+
+    fn new(timestamp: u64, length: u64) -> Self {
+        Self {
+            state: AtomicU8::new(Self::UNKNOWN),
+            timestamp,
+            length,
+        }
+    }
+
+    fn metadata(&self) -> crate::repo::BlobMetadata {
+        crate::repo::BlobMetadata {
+            timestamp: self.timestamp,
+            length: self.length,
+        }
+    }
 
     fn decode(state: u8) -> Option<ValidationState> {
         match state {
@@ -451,7 +473,7 @@ impl CachedValidation {
     }
 
     fn cached(&self) -> Option<ValidationState> {
-        Self::decode(self.0.load(Ordering::Acquire))
+        Self::decode(self.state.load(Ordering::Acquire))
     }
 
     fn state(
@@ -467,7 +489,7 @@ impl CachedValidation {
         let computed = compute_validation_state(bytes, expected, strategy);
         let encoded = Self::encode(computed);
         match self
-            .0
+            .state
             .compare_exchange(Self::UNKNOWN, encoded, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => computed,
@@ -3469,12 +3491,18 @@ impl PileFileSnapshot {
         };
 
         let mut first_invalid = None;
+        let mut first_invalid_entry = None;
         let mut validate = |entry: IndexEntry| {
-            let record = indexed_blob_record(&self.mmap, self.covered_len, entry, hash);
             let validation = blob_occurrence_validation(&self.blobs, &hash.raw, entry);
+            if validation.cached() == Some(ValidationState::Invalid) {
+                first_invalid_entry.get_or_insert(entry);
+                return None;
+            }
+            let record = indexed_blob_record(&self.mmap, self.covered_len, entry, hash);
             match validation.state(&record.bytes, hash, strategy) {
                 ValidationState::Validated => Some(record),
                 ValidationState::Invalid => {
+                    first_invalid_entry.get_or_insert(entry);
                     first_invalid.get_or_insert_with(|| record.bytes.clone());
                     None
                 }
@@ -3490,9 +3518,12 @@ impl PileFileSnapshot {
             };
             candidate = next;
         }
-        Err(GetBlobError::ValidationError(first_invalid.expect(
-            "a present primary candidate was validated and rejected",
-        )))
+        let invalid_bytes = first_invalid.unwrap_or_else(|| {
+            let entry = first_invalid_entry
+                .expect("a present primary candidate was validated and rejected");
+            indexed_blob_record(&self.mmap, self.covered_len, entry, hash).bytes
+        });
+        Err(GetBlobError::ValidationError(invalid_bytes))
     }
 
     // metadata moved into BlobStoreMeta impl below
@@ -4325,7 +4356,12 @@ impl PileFile {
             header
         });
         let applied = match record.content {
-            PileRecordContent::Blob { hash, .. } => {
+            PileRecordContent::Blob {
+                hash,
+                timestamp,
+                data_len,
+                ..
+            } => {
                 let candidate = IndexEntry::new(start_offset);
                 // Replay is an index construction path, not a payload
                 // validation pass. One segmented relation retains every
@@ -4333,8 +4369,10 @@ impl PileFile {
                 // semantic resident set, and big-endian offsets preserve file
                 // order under PATCH's lexicographic infix traversal.
                 let key = blob_occurrence_key(&hash.raw, candidate);
-                self.blobs
-                    .insert(&Entry::with_value(&key, CachedValidation::default()));
+                self.blobs.insert(&Entry::with_value(
+                    &key,
+                    CachedValidation::new(timestamp, data_len as u64),
+                ));
                 Applied::Blob { hash }
             }
             PileRecordContent::Branch { branch_id, head } => {
@@ -5680,13 +5718,20 @@ impl PileFile {
 
             if let Some(mut entry) = first_blob_occurrence(&self.blobs, &hash.raw) {
                 loop {
-                    let record = indexed_blob_record(&self.mmap, self.applied_length, entry, &hash);
                     let validation = blob_occurrence_validation(&self.blobs, &hash.raw, entry);
-                    if matches!(
-                        validation.state(&record.bytes, &hash, ValidationStrategy::Serial),
-                        ValidationState::Validated
-                    ) {
-                        return Ok(handle.transmute());
+                    match validation.cached() {
+                        Some(ValidationState::Validated) => return Ok(handle.transmute()),
+                        Some(ValidationState::Invalid) => {}
+                        None => {
+                            let record =
+                                indexed_blob_record(&self.mmap, self.applied_length, entry, &hash);
+                            if matches!(
+                                validation.state(&record.bytes, &hash, ValidationStrategy::Serial),
+                                ValidationState::Validated
+                            ) {
+                                return Ok(handle.transmute());
+                            }
+                        }
                     }
                     let Some(next) = next_blob_occurrence(&self.blobs, &hash.raw, entry) else {
                         break;
@@ -6059,13 +6104,31 @@ impl crate::repo::BlobStoreMeta for PileFileSnapshot {
         Handle<S>: InlineEncoding,
     {
         let hash: &Inline<Hash<Blake3>> = handle.as_transmute();
-        match self.validated_blob_record::<Infallible>(hash, ValidationStrategy::ParallelIfLarge) {
-            Ok(record) => Ok(Some(crate::repo::BlobMetadata {
-                timestamp: record.timestamp,
-                length: record.bytes.len() as u64,
-            })),
-            Err(GetBlobError::BlobNotFound(_) | GetBlobError::ValidationError(_)) => Ok(None),
-            Err(GetBlobError::ConversionError(error)) => match error {},
+        let Some(mut candidate) = first_blob_occurrence(&self.blobs, &hash.raw) else {
+            return Ok(None);
+        };
+        loop {
+            let validation = blob_occurrence_validation(&self.blobs, &hash.raw, candidate);
+            match validation.cached() {
+                Some(ValidationState::Validated) => return Ok(Some(validation.metadata())),
+                Some(ValidationState::Invalid) => {}
+                None => {
+                    let record = indexed_blob_record(&self.mmap, self.covered_len, candidate, hash);
+                    if matches!(
+                        validation.state(&record.bytes, hash, ValidationStrategy::ParallelIfLarge),
+                        ValidationState::Validated
+                    ) {
+                        return Ok(Some(crate::repo::BlobMetadata {
+                            timestamp: record.timestamp,
+                            length: record.bytes.len() as u64,
+                        }));
+                    }
+                }
+            }
+            let Some(next) = next_blob_occurrence(&self.blobs, &hash.raw, candidate) else {
+                return Ok(None);
+            };
+            candidate = next;
         }
     }
 
@@ -13537,6 +13600,118 @@ mod tests {
             .collect();
         assert_eq!(new, vec![added.raw]);
         assert!(before.blob_handles_diff(&after).next().is_none());
+
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn warm_metadata_and_duplicate_put_read_no_blob_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh_empty_pile_path(&dir, "warm-meta.pile");
+        let reads = || BLOB_HEADER_READS.with(|reads| reads.get());
+
+        // 1. Equal content appended twice with distinct timestamps (101 vs 202):
+        //    first valid occurrence timestamp must be preserved on both cold and warm reads.
+        let good_bytes = b"warm metadata payload bytes".to_vec();
+        let good_hash = Hash::<Blake3>::digest(&Bytes::from_source(good_bytes.clone()));
+        let good_handle: Inline<Handle<UnknownBlob>> = Inline::new(good_hash.raw);
+        append_v3_blob_candidate(&path, good_hash, &good_bytes, 101);
+        append_v3_blob_candidate(&path, good_hash, &good_bytes, 202);
+
+        // 2. Corrupt primary (303) followed by valid fallback (404) for the same hash.
+        let fallback_bytes = b"valid fallback payload bytes".to_vec();
+        let fallback_hash = Hash::<Blake3>::digest(&Bytes::from_source(fallback_bytes.clone()));
+        let fallback_handle: Inline<Handle<UnknownBlob>> = Inline::new(fallback_hash.raw);
+        let corrupt_primary = b"corrupt primary payload bytes".to_vec();
+        append_v3_blob_candidate(&path, fallback_hash, &corrupt_primary, 303);
+        append_v3_blob_candidate(&path, fallback_hash, &fallback_bytes, 404);
+
+        // 3. Corrupt-only blob (505).
+        let broken_bytes = b"corrupt-only payload bytes".to_vec();
+        let broken_hash = Hash::<Blake3>::digest(&Bytes::from_source(
+            b"different expected bytes".to_vec(),
+        ));
+        let broken_handle: Inline<Handle<UnknownBlob>> = Inline::new(broken_hash.raw);
+        append_v3_blob_candidate(&path, broken_hash, &broken_bytes, 505);
+
+        let mut pile = Pile::open(&path).unwrap();
+        let snap1 = pile.snapshot().unwrap();
+
+        // Cold valid metadata: reads 1 header, returns first occurrence timestamp (101).
+        let start = reads();
+        let m1 = snap1.metadata(good_handle).unwrap().expect("good metadata");
+        assert_eq!(reads() - start, 1);
+        assert_eq!(m1.timestamp, 101);
+        assert_eq!(m1.length, good_bytes.len() as u64);
+
+        // Warm metadata on same snapshot and fresh snapshot: 0 header reads, same first timestamp!
+        let start = reads();
+        let m2 = snap1.metadata(good_handle).unwrap().expect("warm metadata");
+        let snap2 = pile.snapshot().unwrap();
+        let m3 = snap2
+            .metadata(good_handle)
+            .unwrap()
+            .expect("warm metadata across snapshot");
+        assert_eq!(reads() - start, 0, "warm metadata decoded a blob header");
+        assert_eq!((m2.timestamp, m2.length), (m1.timestamp, m1.length));
+        assert_eq!((m3.timestamp, m3.length), (m1.timestamp, m1.length));
+
+        // Duplicate put of an already-validated blob reads 0 blob headers.
+        let start = reads();
+        let put_h = pile
+            .put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(Bytes::from_source(good_bytes)))
+            .unwrap();
+        assert_eq!(put_h.raw, good_handle.raw);
+        assert_eq!(reads() - start, 0, "duplicate put decoded a blob header");
+
+        // Corrupt primary + valid fallback: cold reads 2 headers, returns fallback timestamp (404).
+        let start = reads();
+        let fm1 = snap2
+            .metadata(fallback_handle)
+            .unwrap()
+            .expect("fallback metadata");
+        assert_eq!(reads() - start, 2);
+        assert_eq!(fm1.timestamp, 404);
+        assert_eq!(fm1.length, fallback_bytes.len() as u64);
+
+        // Warm metadata on corrupt+fallback reads 0 headers and preserves fallback timestamp.
+        let start = reads();
+        let fm2 = snap2
+            .metadata(fallback_handle)
+            .unwrap()
+            .expect("warm fallback metadata");
+        assert_eq!(
+            reads() - start,
+            0,
+            "warm fallback metadata decoded a blob header"
+        );
+        assert_eq!((fm2.timestamp, fm2.length), (fm1.timestamp, fm1.length));
+
+        // Warm get() skips the known-invalid primary without decoding its header (only 1 header read).
+        let start = reads();
+        let loaded: Blob<UnknownBlob> = snap2.get(fallback_handle).unwrap();
+        assert_eq!(reads() - start, 1);
+        assert_eq!(loaded.bytes.as_ref(), fallback_bytes.as_slice());
+
+        // Corrupt-only blob: cold metadata reads 1 header -> None; warm reads 0 -> None.
+        let start = reads();
+        assert!(snap2.metadata(broken_handle).unwrap().is_none());
+        assert_eq!(reads() - start, 1);
+        let start = reads();
+        assert!(snap2.metadata(broken_handle).unwrap().is_none());
+        assert_eq!(
+            reads() - start,
+            0,
+            "warm corrupt-only metadata decoded a blob header"
+        );
+
+        // get() on warm corrupt-only blob still returns ValidationError with exact primary bytes.
+        match snap2.get::<Blob<UnknownBlob>, UnknownBlob>(broken_handle) {
+            Err(GetBlobError::ValidationError(bytes)) => {
+                assert_eq!(bytes.as_ref(), broken_bytes.as_slice());
+            }
+            other => panic!("expected ValidationError with exact corrupt bytes, got {other:?}"),
+        }
 
         pile.close().unwrap();
     }
