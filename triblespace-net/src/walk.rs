@@ -5703,7 +5703,7 @@ pub(crate) mod tests {
         }
 
         /// A References fetch of four minutes at a steady trickle keeps its walk
-        /// on both ends. (Serving one request ends after five.)
+        /// on both ends even before neighbour status is set (under five minutes).
         #[tokio::test(start_paused = true)]
         async fn a_references_fetch_of_minutes_at_a_trickle_lands() {
             let net = SimNet::new(0x3A29, SimConfig::default());
@@ -5723,6 +5723,91 @@ pub(crate) mod tests {
                 root,
                 &handles
             ));
+        }
+
+        /// A neighbour `blob/1` transfer that outlasts the 300 s total request
+        /// deadline lands as long as bytes keep moving within the idle bound.
+        #[tokio::test(start_paused = true)]
+        async fn a_neighbour_blob_fetch_longer_than_the_total_request_deadline_lands() {
+            let net = SimNet::new(0x3A36, SimConfig::default());
+            let kind = WalkKind::References;
+            // Thirty-two pieces fifteen seconds apart (~480 s > 300 s REQUEST_DEADLINE).
+            let (sender, collection, root, handles, receiver) =
+                holding(&net, (92, 93), &[15], Duration::from_secs(15), 1 << 15);
+            let receiver = Hosted::new(receiver, &net);
+            let _connection = sender.table.connect(receiver.peer).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            sender.table.current(receiver.peer).unwrap().set_neighbour(true);
+            let started = tokio::time::Instant::now();
+            let health = sender.exchange(receiver.peer, collection, kind).await;
+            assert!(health.pushes.last_ok, "{health:?}");
+            assert_eq!((health.pushes.ok, health.pushes.failed), (1, 0));
+            assert!(
+                started.elapsed() > crate::connection::REQUEST_DEADLINE + Duration::from_secs(60),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(holds(
+                &receiver.lander.node.lock().unwrap(),
+                collection,
+                root,
+                &handles
+            ));
+        }
+
+        /// The same 480 s trickle from a stranger (not a neighbour) is still
+        /// cut off at the 300 s total request deadline so a stranger cannot hold
+        /// a permit indefinitely.
+        #[tokio::test(start_paused = true)]
+        async fn a_stranger_blob_fetch_longer_than_the_total_request_deadline_ends() {
+            let net = SimNet::new(0x3A37, SimConfig::default());
+            let kind = WalkKind::References;
+            let (sender, collection, _, _, receiver) =
+                holding(&net, (94, 95), &[16], Duration::from_secs(15), 1 << 15);
+            let receiver = Hosted::new(receiver, &net);
+            let _connection = sender.table.connect(receiver.peer).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let started = tokio::time::Instant::now();
+            let health = sender.exchange(receiver.peer, collection, kind).await;
+            assert_eq!((health.pushes.ok, health.pushes.failed), (0, 1));
+            let took = started.elapsed();
+            assert!(
+                took >= crate::connection::REQUEST_DEADLINE
+                    && took < crate::connection::REQUEST_DEADLINE + Duration::from_secs(60),
+                "{took:?}"
+            );
+        }
+
+        /// Eight concurrent blobs each taking > 60 s fill every served slot on
+        /// the connection. Because the opener cap matches the server's served
+        /// cap, a small blob from another collection waits in the opener's
+        /// progress-watched line instead of starving in the server's queue, and
+        /// lands on its first walk.
+        #[tokio::test(start_paused = true)]
+        async fn a_small_fetch_behind_eight_minute_long_blobs_lands() {
+            let net = SimNet::new(0x3A38, SimConfig::default());
+            let kind = WalkKind::References;
+            // Eight 1 MiB blobs, 8 pieces * 12 s = ~96 s each (> 60 s WALK_DEADLINE).
+            let fills = (170..178).collect::<Vec<_>>();
+            let (sender, busy, _, _, mut receiver) =
+                holding(&net, (96, 97), &fills, Duration::from_secs(12), 1 << 17);
+            sender.table.service().at_once.add_permits(63);
+            let policy = one_way(&Node::new(96), &receiver);
+            let small = holding_another(&sender, &mut receiver, policy);
+            let receiver = Hosted::new(receiver, &net);
+            let _connection = sender.table.connect(receiver.peer).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            sender.table.current(receiver.peer).unwrap().set_neighbour(true);
+            sender.walks.open(receiver.peer, busy, kind);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let started = tokio::time::Instant::now();
+            let health = sender.exchange(receiver.peer, small, kind).await;
+            assert_eq!((health.pushes.ok, health.pushes.failed), (1, 0));
+            assert!(
+                started.elapsed() > WALK_DEADLINE,
+                "small fetch should have waited past WALK_DEADLINE behind the 8 active blobs: {:?}",
+                started.elapsed()
+            );
         }
 
         /// Beside `holding`, which is the busy collection: one more that the

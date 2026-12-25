@@ -86,15 +86,22 @@ pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// request stream once its permit is taken, and a walk stream with its tag and
 /// Open frame.
 const OPEN_DEADLINE: Duration = Duration::from_secs(60);
-/// Bound on serving one request stream.
-const REQUEST_DEADLINE: Duration = Duration::from_secs(300);
+/// Bound on serving one request stream (total for `dht/1` and strangers).
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(300);
+/// Bound on serving one neighbour `blob/1` request without byte progress in
+/// either direction, so a blob of any size lands at a steady rate while a
+/// stalled peer still frees its slot.
+pub(crate) const BLOB_IDLE_DEADLINE: Duration = Duration::from_secs(60);
 /// A stream delivers its tag within this bound or is dropped.
 const TAG_DEADLINE: Duration = Duration::from_secs(10);
 /// Connections per direction, neighbours not counted. Above it the least
 /// recently used one is evicted.
 pub(crate) const MAX_CONNECTIONS: usize = 64;
-/// Request streams each side opens on one connection.
-pub(crate) const MAX_REQUESTS_PER_CONNECTION: usize = 16;
+/// Request streams each side opens on one connection. Matched to
+/// [`MAX_SERVED_PER_CONNECTION`] so an honest opener waits in its own
+/// progress-watched line rather than sitting untimed in the server's
+/// per-connection queue.
+pub(crate) const MAX_REQUESTS_PER_CONNECTION: usize = MAX_SERVED_PER_CONNECTION;
 /// Request streams the accepting side holds on one connection, waiting for a
 /// permit or being served; one more is reset at once. An opener's own cap
 /// lapses when it abandons a stream the acceptor still holds, so this bound
@@ -590,11 +597,56 @@ impl<C: Conn> Conn for Connection<C> {
     }
 }
 
+/// Byte-progress clock shared by the two halves of a served neighbour `blob/1`
+/// stream so serving ends on stall instead of a fixed total duration.
+struct StreamProgress {
+    epoch: Instant,
+    last: AtomicU64,
+}
+
+impl StreamProgress {
+    fn now() -> Arc<Self> {
+        Arc::new(Self {
+            epoch: Instant::now(),
+            last: AtomicU64::new(0),
+        })
+    }
+
+    fn touch(&self) {
+        let elapsed = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.last.fetch_max(elapsed, Ordering::Relaxed);
+    }
+
+    fn deadline(&self, idle: Duration) -> Instant {
+        self.epoch + Duration::from_nanos(self.last.load(Ordering::Relaxed)) + idle
+    }
+}
+
+/// Run `fut` until it completes or `progress` sees no byte moved for `idle`.
+async fn serve_until_idle<F, T>(idle: Duration, progress: &StreamProgress, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    loop {
+        let deadline = progress.deadline(idle);
+        tokio::select! {
+            result = &mut fut => return Some(result),
+            () = tokio::time::sleep_until(deadline) => {
+                if Instant::now() >= progress.deadline(idle) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// A stream half whose bytes use its connection: every stream's but `recon/1`'s.
 pub struct Tracked<S> {
     inner: S,
     state: Arc<State>,
     request: Option<Arc<InFlight>>,
+    progress: Option<Arc<StreamProgress>>,
 }
 
 impl<S> Tracked<S> {
@@ -603,6 +655,7 @@ impl<S> Tracked<S> {
             inner,
             state: state.clone(),
             request,
+            progress: None,
         }
     }
 
@@ -611,7 +664,12 @@ impl<S> Tracked<S> {
     /// through.
     fn note<T>(&self, polled: Poll<io::Result<T>>, progressed: bool) -> Poll<io::Result<T>> {
         match polled {
-            Poll::Ready(Ok(_)) if progressed => self.state.touch(),
+            Poll::Ready(Ok(_)) if progressed => {
+                self.state.touch();
+                if let Some(progress) = &self.progress {
+                    progress.touch();
+                }
+            }
             Poll::Ready(Err(_)) => {
                 let handle = self
                     .request
@@ -1174,15 +1232,28 @@ async fn stream<T: Transport, S: Service>(
             let Ok(_global) = requests.acquire_owned().await else {
                 return;
             };
-            let served = tokio::time::timeout(
-                REQUEST_DEADLINE,
-                service.serve(state.peer, tag, &mut send, &mut recv),
-            )
-            .await;
+            let served = if tag == TAG_BLOB && _stranger.is_none() {
+                let progress = StreamProgress::now();
+                send.progress = Some(progress.clone());
+                recv.progress = Some(progress.clone());
+                serve_until_idle(
+                    BLOB_IDLE_DEADLINE,
+                    &progress,
+                    service.serve(state.peer, tag, &mut send, &mut recv),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    REQUEST_DEADLINE,
+                    service.serve(state.peer, tag, &mut send, &mut recv),
+                )
+                .await
+                .ok()
+            };
             match served {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => debug!(%error, "request stream failed"),
-                Err(_) => warn!("request stream deadline exceeded"),
+                Some(Ok(())) => {}
+                Some(Err(error)) => debug!(%error, "request stream failed"),
+                None => warn!("request stream deadline exceeded"),
             }
             let _ = send.shutdown().await;
         }

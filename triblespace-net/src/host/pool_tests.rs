@@ -8,8 +8,9 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::connection::{
     CONNECTION_IDLE_DEADLINE, DRAIN_GRACE, FRAME_OPEN, MAX_CONNECTIONS,
-    MAX_HELD_REQUESTS_PER_CONNECTION, MAX_RECON_FRAME_BYTES, MAX_REQUESTS_GLOBAL,
-    MAX_SERVED_PER_CONNECTION, MAX_STRANGER_REQUESTS, RESET_BUSY, RESET_UNKNOWN, write_frame,
+    BLOB_IDLE_DEADLINE, MAX_HELD_REQUESTS_PER_CONNECTION, MAX_RECON_FRAME_BYTES,
+    MAX_REQUESTS_GLOBAL, MAX_SERVED_PER_CONNECTION, MAX_STRANGER_REQUESTS, REQUEST_DEADLINE,
+    RESET_BUSY, RESET_UNKNOWN, write_frame,
 };
 use crate::protocol::{OP_FIND_VALUE, TAG_DHT, TAG_RECON, op_find_value, send_hash};
 use crate::recon::FRAME_PEER_REQUEST;
@@ -412,10 +413,10 @@ async fn request_streams_beyond_the_held_bound_are_reset() {
     // The connection's request slots are busy, and the opener abandons the
     // next requests while the server still holds them, waiting for a slot.
     let mut serving = Vec::new();
-    for _ in 0..MAX_REQUESTS_GLOBAL {
+    for _ in 0..MAX_SERVED_PER_CONNECTION {
         serving.push(held_find_value(&conn).await);
     }
-    for _ in MAX_REQUESTS_GLOBAL..MAX_HELD_REQUESTS_PER_CONNECTION {
+    for _ in MAX_SERVED_PER_CONNECTION..MAX_HELD_REQUESTS_PER_CONNECTION {
         let (mut send, recv) = held_find_value(&conn).await;
         send.shutdown().await.unwrap();
         drop((send, recv));
@@ -490,18 +491,26 @@ async fn strangers_leave_request_slots_to_neighbours() {
 async fn one_neighbour_leaves_request_slots_to_another() {
     let net = network(Duration::from_secs(1));
     let server = Node::join(&net, &key(1));
-    let greedy = Node::join(&net, &key(2));
+    // Greedy bypasses the opener cap on a raw transport connection, proving
+    // the server's own MAX_SERVED_PER_CONNECTION guard leaves slots to other.
+    let greedy = net.join(&key(2));
+    let greedy_id = greedy.transport.local_id();
     let other = Node::join(&net, &key(3));
-    let connection = greedy.table.connect(server.peer).await.unwrap();
+    let conn = greedy
+        .transport
+        .dial(server.peer, PILE_SYNC_ALPN)
+        .await
+        .unwrap();
+    let _recon = open_recon(&conn, 1).await;
     other.table.connect(server.peer).await.unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    for neighbour in [&greedy, &other] {
-        let current = server.table.current(neighbour.peer).unwrap();
+    for peer in [greedy_id, other.peer] {
+        let current = server.table.current(peer).unwrap();
         current.set_neighbour(true);
     }
     let mut holding = Vec::new();
     for _ in 0..MAX_REQUESTS_GLOBAL {
-        holding.push(held_find_value(&connection).await);
+        holding.push(held_find_value(&conn).await);
     }
     tokio::time::sleep(Duration::from_secs(5)).await;
 
@@ -510,6 +519,42 @@ async fn one_neighbour_leaves_request_slots_to_another() {
         server.table.available_requests(),
         MAX_REQUESTS_GLOBAL - MAX_SERVED_PER_CONNECTION
     );
+}
+
+/// A stalled neighbour `blob/1` request ends at [`BLOB_IDLE_DEADLINE`] and
+/// releases its permit, while a stalled neighbour `dht/1` request stays bound
+/// by [`REQUEST_DEADLINE`].
+#[tokio::test(start_paused = true)]
+async fn a_stalled_neighbour_blob_request_ends_at_the_idle_deadline() {
+    let net = network(Duration::from_secs(1));
+    let server = Node::join(&net, &key(1));
+    let peer = Node::join(&net, &key(2));
+    let connection = peer.table.connect(server.peer).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    server.table.current(peer.peer).unwrap().set_neighbour(true);
+
+    let (mut blob_send, mut blob_recv) = connection.open_bi().await.unwrap();
+    send_u8(&mut blob_send, crate::protocol::TAG_BLOB).await.unwrap();
+    let _dht = held_find_value(&connection).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(server.table.available_requests(), MAX_REQUESTS_GLOBAL - 2);
+
+    // Past BLOB_IDLE_DEADLINE (60s) but well before REQUEST_DEADLINE (300s):
+    // the stalled neighbour blob/1 slot is freed while dht/1 is still held.
+    tokio::time::sleep(BLOB_IDLE_DEADLINE + Duration::from_secs(5)).await;
+    assert_eq!(server.table.available_requests(), MAX_REQUESTS_GLOBAL - 1);
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), blob_recv.read(&mut byte))
+            .await
+            .expect("stalled blob stream closed")
+            .unwrap(),
+        0
+    );
+
+    // Past REQUEST_DEADLINE (300s): the stalled dht/1 slot is freed too.
+    tokio::time::sleep(REQUEST_DEADLINE).await;
+    assert_eq!(server.table.available_requests(), MAX_REQUESTS_GLOBAL);
 }
 
 /// A connection carries one `recon/1`: a second one is a protocol violation
