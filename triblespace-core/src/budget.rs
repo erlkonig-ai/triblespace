@@ -122,11 +122,22 @@ impl Meter {
         self.stopped
     }
 
-    /// Remaining byte allowance for pricing referenced inputs. Full and time
-    /// budgets need no byte census.
-    pub(crate) fn remaining_source_bytes(&self) -> Option<u64> {
+    /// Byte ceiling for pricing referenced inputs before [`Self::permits`].
+    /// Full and time budgets need no byte census.
+    ///
+    /// A node with finer children (`has_finer`) must be priced up to the whole
+    /// budget `maximum`, not just what remains after earlier units: stopping at
+    /// `remaining` can land inside `(remaining, maximum]` and make
+    /// [`Self::permits`] mistake a `never_fits` merge node for deferrable work
+    /// (`Progress::Partial`). A leaf (`!has_finer`) only needs to know whether
+    /// it fits in `remaining`.
+    pub(crate) fn input_pricing_cap(&self, has_finer: bool) -> Option<u64> {
         match self.budget {
-            Budget::SourceBytes(maximum) => Some(maximum.saturating_sub(self.source_bytes)),
+            Budget::SourceBytes(maximum) => Some(if has_finer {
+                maximum
+            } else {
+                maximum.saturating_sub(self.source_bytes)
+            }),
             Budget::Full | Budget::Time(_) => None,
         }
     }
@@ -223,5 +234,27 @@ mod tests {
             meter.spend(u64::MAX);
         }
         assert_eq!(meter.progress(), Progress::Complete);
+    }
+
+    #[test]
+    fn input_pricing_cap_uses_full_budget_for_nodes_with_finer_children() {
+        let mut meter = Meter::new(Budget::SourceBytes(100));
+        assert_eq!(meter.input_pricing_cap(true), Some(100));
+        assert_eq!(meter.input_pricing_cap(false), Some(100));
+        assert!(meter.permits(30, false));
+        meter.spend(30);
+        assert_eq!(meter.input_pricing_cap(true), Some(100));
+        assert_eq!(meter.input_pricing_cap(false), Some(70));
+
+        assert_eq!(Meter::new(Budget::Full).input_pricing_cap(true), None);
+        assert_eq!(Meter::new(Budget::Full).input_pricing_cap(false), None);
+        assert_eq!(
+            Meter::new(Budget::Time(Duration::from_secs(1))).input_pricing_cap(true),
+            None
+        );
+        assert_eq!(
+            Meter::new(Budget::Time(Duration::from_secs(1))).input_pricing_cap(false),
+            None
+        );
     }
 }

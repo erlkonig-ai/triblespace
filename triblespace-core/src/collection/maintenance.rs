@@ -116,9 +116,9 @@ where
     let input: Blob<SimpleArchive> = reader.get(handle).map_err(|error| {
         CollectionRealizationError::storage("load a parent node to attach", error)
     })?;
-    let bytes = match budget.remaining_source_bytes() {
+    let bytes = match budget.input_pricing_cap(has_finer) {
         None => metadata.length,
-        Some(remaining) => match mapping.input_bytes(&input, siblings, reader, remaining) {
+        Some(cap) => match mapping.input_bytes(&input, siblings, reader, cap) {
             Ok(bytes) => bytes.max(metadata.length),
             Err(error) => return Ok(AttachmentImage::Rejected(error)),
         },
@@ -2685,5 +2685,152 @@ mod tests {
             "the first merge, then the one the budget declined"
         );
         assert_eq!(meter.progress(), Progress::Partial);
+    }
+
+    /// When an earlier unit in the same pass shrinks `remaining` below the
+    /// whole `Budget::SourceBytes(maximum)`, a merge node (`has_finer == true`)
+    /// whose own SimpleArchive still fits in `remaining` but whose referenced
+    /// payloads exceed `maximum` must be priced past `maximum` so `Meter::permits`
+    /// recognizes it as `never_fits` (`Progress::Complete`) instead of stopping
+    /// inside `(remaining, maximum]` and returning a false `Progress::Partial`.
+    /// Conversely, a merge node whose total input sits in `(remaining, maximum]`
+    /// still returns `Progress::Partial` and attaches on the next pass.
+    #[test]
+    fn oversized_merge_does_not_mark_partial_when_earlier_unit_trimmed_remaining() {
+        use crate::blob::encodings::succinctarchive::SuccinctArchiveBlob;
+        use crate::blob::Blob;
+        use crate::collection::{
+            AdmissionPolicy, AttachMapping, CollectionAttachment, CollectionOperationError,
+            CollectionPolicy, CollectionStore, CollectionStoreExt,
+        };
+        use crate::repo::memoryrepo::MemoryRepo;
+        use crate::repo::StoreRead;
+        use crate::trible::{Fragment, Trible, TribleSet, TRIBLE_LEN};
+        use futures::executor::block_on;
+
+        struct TaggedPricedSuccinct;
+        impl AttachMapping for TaggedPricedSuccinct {
+            type Target = SuccinctArchiveBlob;
+
+            fn fragment(&self) -> Fragment {
+                SuccinctArchiveBlob::fragment(&())
+            }
+
+            fn bind(
+                parent: &Fragment,
+                attached: &Fragment,
+            ) -> Result<Self, CollectionOperationError> {
+                SuccinctArchiveBlob::bind(parent, attached)?;
+                Ok(Self)
+            }
+
+            fn input_bytes<R: StoreRead>(
+                &self,
+                node: &Blob<SimpleArchive>,
+                _siblings: &[CollectionData],
+                _reader: &R,
+                maximum: u64,
+            ) -> Result<u64, CollectionOperationError> {
+                let mut bytes = node.bytes.len() as u64;
+                for row in node.bytes.as_ref().chunks_exact(TRIBLE_LEN) {
+                    if bytes > maximum {
+                        break;
+                    }
+                    let extra = match row[0] {
+                        1 => 0u64,
+                        2 => 1_000u64,
+                        3 => 600u64,
+                        _ => 0u64,
+                    };
+                    bytes = bytes.saturating_add(extra);
+                }
+                Ok(bytes)
+            }
+
+            fn map<R: StoreRead>(
+                &self,
+                node: &Blob<SimpleArchive>,
+                siblings: &[CollectionData],
+                reader: &R,
+            ) -> Result<Blob<SuccinctArchiveBlob>, CollectionOperationError> {
+                SuccinctArchiveBlob::map(&(), node, siblings, reader)
+            }
+        }
+
+        let commit_group = |store: &mut MemoryRepo,
+                            root: Collection<SimpleArchive>,
+                            host: &SigningKey,
+                            tag: u8,
+                            count: u8| {
+            for n in 1..=count {
+                let mut data = [1u8; TRIBLE_LEN];
+                data[0] = tag;
+                data[1] = n;
+                data[16..32].fill(1);
+                let facts: TribleSet = [Trible::force_raw(data).unwrap()].into_iter().collect();
+                store.commit(root, host, Fragment::from(facts)).unwrap();
+            }
+            block_on(store.maintain(root, host)).unwrap();
+        };
+
+        let host = SigningKey::from_bytes(&[9; 32]);
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::direct(host.verifying_key()),
+            AdmissionPolicy::direct(host.verifying_key()),
+        );
+        let budget = Budget::SourceBytes(8_000);
+
+        // Case 1: oversized merge (tag 2: 512 + 8*1000 = 8512 > 8000, never fits)
+        // whose 8 foundations are already attached, visited after a 64-row merge
+        // (tag 1: 4096 <= 8000) trims remaining to 3904 >= 512.
+        let mut store = MemoryRepo::for_host(host.verifying_key());
+        let root = store.collection("oversized-after-trim", policy.clone()).unwrap();
+        let attached = store.attach(root, TaggedPricedSuccinct).unwrap();
+        commit_group(&mut store, root, &host, 2, 8);
+        // Attach the 8 foundations of the oversized merge first.
+        while block_on(store.ensure_attached_limited_with::<TaggedPricedSuccinct>(
+            attached, &host, budget,
+        ))
+        .unwrap().1
+            == Progress::Partial
+        {}
+        // Now add a 64-foundation merge (support 64 > 8, visited first, spends 4096).
+        commit_group(&mut store, root, &host, 1, 64);
+        let (_, progress) = block_on(store.ensure_attached_limited_with::<TaggedPricedSuccinct>(
+            attached, &host, budget,
+        ))
+        .unwrap();
+        assert_eq!(
+            progress,
+            Progress::Complete,
+            "an oversized merge node (> budget) whose children are already attached must not report Partial after an earlier unit trimmed remaining"
+        );
+
+        // Case 2 (positive control): a merge node (tag 3: 512 + 8*600 = 5312)
+        // that exceeds remaining (3904) but fits in a fresh 8000-byte budget
+        // must still report Partial and attach on the next pass.
+        let mut store = MemoryRepo::for_host(host.verifying_key());
+        let root = store.collection("deferrable-after-trim", policy).unwrap();
+        let attached = store.attach(root, TaggedPricedSuccinct).unwrap();
+        commit_group(&mut store, root, &host, 3, 8);
+        // Attach its 8 foundations first so only the merge itself is unattached,
+        // wait: attaching tag 3 on its own would attach the merge (5312 <= 8000),
+        // so add tag 1 (64 rows, visited first, spends 4096 -> remaining 3904)
+        // before running attachment upkeep.
+        commit_group(&mut store, root, &host, 1, 64);
+        let (_, first) = block_on(store.ensure_attached_limited_with::<TaggedPricedSuccinct>(
+            attached, &host, budget,
+        ))
+        .unwrap();
+        assert_eq!(
+            first,
+            Progress::Partial,
+            "a merge node in (remaining, maximum] genuinely fits a fresh pass and must report Partial"
+        );
+        let (_, second) = block_on(store.ensure_attached_limited_with::<TaggedPricedSuccinct>(
+            attached, &host, budget,
+        ))
+        .unwrap();
+        assert_eq!(second, Progress::Complete);
     }
 }
