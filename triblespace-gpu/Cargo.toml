@@ -8,7 +8,7 @@ description = "Opt-in GPU acceleration backends for TribleSpace"
 homepage = "https://trible.space"
 license = "MIT OR Apache-2.0"
 documentation = "https://docs.rs/triblespace-gpu"
-repository = "https://github.com/triblespace/triblespace-rs"
+repository = "https://github.com/erlkonig-ai/triblespace"
 readme = "README.md"
 
 [package.metadata.docs.rs]

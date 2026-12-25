@@ -6,7 +6,7 @@ description = "Shared implementation helpers for triblespace procedural macros"
 license = "MIT OR Apache-2.0"
 documentation = "https://docs.rs/triblespace-macros-common"
 homepage = "https://trible.space"
-repository = "https://github.com/triblespace/triblespace-rs"
+repository = "https://github.com/erlkonig-ai/triblespace"
 
 [dependencies]
 proc-macro2 = "1"

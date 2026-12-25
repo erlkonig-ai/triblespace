@@ -152,25 +152,25 @@ representation of admitted commits through the same snapshot. Call
 the store's `flush` operation when an application needs an explicit durability
 barrier.
 
-The [Getting Started](https://triblespace.github.io/triblespace-rs/getting-started.html)
+The [Getting Started](https://erlkonig-ai.github.io/triblespace/getting-started.html)
 chapter breaks the example down, while [Collection
-Workflows](https://triblespace.github.io/triblespace-rs/repository-workflows.html)
+Workflows](https://erlkonig-ai.github.io/triblespace/repository-workflows.html)
 explains descriptors, exact covers, `COMMIT`/`MERGE`/`DERIVE`, and lazy
 derived representations.
 
 ## Learn More
 
-The [Tribles Book](https://triblespace.github.io/triblespace-rs/) is the best
+The [Tribles Book](https://erlkonig-ai.github.io/triblespace/) is the best
 place to go deeper:
 
-1. [Introduction](https://triblespace.github.io/triblespace-rs/introduction.html)
-2. [Getting Started](https://triblespace.github.io/triblespace-rs/getting-started.html)
-3. [Architecture](https://triblespace.github.io/triblespace-rs/architecture.html)
-4. [Query Language](https://triblespace.github.io/triblespace-rs/query-language.html)
-5. [Incremental Queries](https://triblespace.github.io/triblespace-rs/incremental-queries.html)
-6. [Collection Workflows](https://triblespace.github.io/triblespace-rs/repository-workflows.html)
-7. [Distributed Sync](https://triblespace.github.io/triblespace-rs/distributed-sync.html)
-8. [Pile Format](https://triblespace.github.io/triblespace-rs/pile-format.html)
+1. [Introduction](https://erlkonig-ai.github.io/triblespace/introduction.html)
+2. [Getting Started](https://erlkonig-ai.github.io/triblespace/getting-started.html)
+3. [Architecture](https://erlkonig-ai.github.io/triblespace/architecture.html)
+4. [Query Language](https://erlkonig-ai.github.io/triblespace/query-language.html)
+5. [Incremental Queries](https://erlkonig-ai.github.io/triblespace/incremental-queries.html)
+6. [Collection Workflows](https://erlkonig-ai.github.io/triblespace/repository-workflows.html)
+7. [Distributed Sync](https://erlkonig-ai.github.io/triblespace/distributed-sync.html)
+8. [Pile Format](https://erlkonig-ai.github.io/triblespace/pile-format.html)
 
 To build the book locally: `cargo install mdbook && ./scripts/build_book.sh`
 

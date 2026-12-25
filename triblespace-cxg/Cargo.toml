@@ -7,7 +7,7 @@ rust-version = "1.89"
 description = "Construction grammar over TribleSpace JSON trees."
 homepage = "https://trible.space"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/triblespace/triblespace-rs"
+repository = "https://github.com/erlkonig-ai/triblespace"
 publish = false
 
 [dependencies]

@@ -1,7 +1,7 @@
 # Trible CLI
 
 Trible CLI is a friendly companion for exploring and managing
-[Tribles](https://github.com/triblespace/tribles-rust) and TribleSpace piles
+[Tribles](https://github.com/erlkonig-ai/triblespace) and TribleSpace piles
 from the command line.
 
 This crate tracks `triblespace` releases (major/minor), and may ship independent patch releases.

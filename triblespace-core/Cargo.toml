@@ -5,10 +5,10 @@ authors = ["Jan Bramkamp <crest@rlwinm.de>", "⚫️ <jp@bultmann.eu>", "Vanja S
 edition = "2021"
 rust-version = "1.89"
 description = "The triblespace core implementation."
-homepage = "https://tribles.space"
+homepage = "https://trible.space"
 license = "MIT OR Apache-2.0"
 documentation = "https://docs.rs/triblespace-core"
-repository = "https://github.com/triblespace/triblespace-rs"
+repository = "https://github.com/erlkonig-ai/triblespace"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]

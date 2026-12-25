@@ -6,7 +6,7 @@ description = "Instrumented wrappers around the triblespace procedural macros"
 license = "MIT OR Apache-2.0"
 documentation = "https://docs.rs/triblespace-macros"
 homepage = "https://trible.space"
-repository = "https://github.com/triblespace/triblespace-rs"
+repository = "https://github.com/erlkonig-ai/triblespace"
 
 [lib]
 proc-macro = true

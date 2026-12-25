@@ -1,7 +1,7 @@
 # triblespace-search
 
 Content-addressed BM25 + HNSW indexes on top of
-[triblespace](https://github.com/triblespace/triblespace-rs) piles.
+[triblespace](https://github.com/erlkonig-ai/triblespace) piles.
 
 Three typed blob representations. The portable BM25 carrier is
 architecture-independent; the native query accelerators are loaded zero-copy
