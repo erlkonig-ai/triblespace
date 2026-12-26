@@ -1588,12 +1588,22 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
     struct CountingAttached {
         inner: AttachedMapping<RenamedIdSet>,
         pending_by_target: std::sync::Mutex<BTreeMap<CollectionHandle, usize>>,
+        maintain_by_target: std::sync::Mutex<BTreeMap<CollectionHandle, usize>>,
     }
 
     impl CountingAttached {
         fn pending_calls(&self, handle: CollectionHandle) -> usize {
             *self
                 .pending_by_target
+                .lock()
+                .unwrap()
+                .get(&handle)
+                .unwrap_or(&0)
+        }
+
+        fn maintain_calls(&self, handle: CollectionHandle) -> usize {
+            *self
+                .maintain_by_target
                 .lock()
                 .unwrap()
                 .get(&handle)
@@ -1632,6 +1642,12 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
         where
             S: Store + AsyncBlobStoreAcquire + Send,
         {
+            *self
+                .maintain_by_target
+                .lock()
+                .unwrap()
+                .entry(handle)
+                .or_insert(0) += 1;
             self.inner.maintain(pile, snapshot, handle, algorithm, signer)
         }
     }
@@ -1681,6 +1697,7 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
     .with_registered(CountingAttached {
         inner: AttachedMapping::new(RENAMED_ID_SET),
         pending_by_target: Default::default(),
+        maintain_by_target: Default::default(),
     })
     .with_registered(Deferring {
         inner: DerivedMapping::new(COPY_NODES),
@@ -1688,34 +1705,38 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
         due: Default::default(),
     });
 
-    // Pass 1: A checks pending once (sees 0 and caches MaintenanceHop), B sees 0,
-    // C defers with `due = Some(now)`.
+    // Pass 1: changed attached mappings A and B skip redundant pending() and
+    // run maintain once (caching MaintenanceHop); C defers with `due = Some(now)`.
     driver
         .tick(&mut pile, &signer, &mut |_| {})
         .await
         .unwrap()
         .unwrap();
-    let a_after_pass1 = driver.registered().0 .1.pending_calls(att_a.handle());
-    let b_after_pass1 = driver.registered().0 .1.pending_calls(att_b.handle());
+    assert_eq!(driver.registered().0 .1.pending_calls(att_a.handle()), 0);
+    assert_eq!(driver.registered().0 .1.pending_calls(att_b.handle()), 0);
+    let a_after_pass1 = driver.registered().0 .1.maintain_calls(att_a.handle());
+    let b_after_pass1 = driver.registered().0 .1.maintain_calls(att_b.handle());
     assert_eq!(a_after_pass1, 1);
     assert_eq!(b_after_pass1, 1);
     assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 1);
 
     // Pass 2: C is due on an unchanged store. C runs and completes, while
-    // neither A nor B re-calls `pending()`.
+    // neither A nor B re-calls `pending()` or `maintain()`.
     driver
         .tick(&mut pile, &signer, &mut |_| {})
         .await
         .unwrap()
         .unwrap();
     assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(driver.registered().0 .1.pending_calls(att_a.handle()), 0);
+    assert_eq!(driver.registered().0 .1.pending_calls(att_b.handle()), 0);
     assert_eq!(
-        driver.registered().0 .1.pending_calls(att_a.handle()),
+        driver.registered().0 .1.maintain_calls(att_a.handle()),
         a_after_pass1,
         "deferring sibling due must not re-check unrelated attached mapping A"
     );
     assert_eq!(
-        driver.registered().0 .1.pending_calls(att_b.handle()),
+        driver.registered().0 .1.maintain_calls(att_b.handle()),
         b_after_pass1,
         "deferring sibling due must not re-check unrelated attached mapping B"
     );
@@ -1726,10 +1747,10 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
         .unwrap()
         .is_some()
     {}
-    let a_quiet = driver.registered().0 .1.pending_calls(att_a.handle());
+    let a_quiet = driver.registered().0 .1.maintain_calls(att_a.handle());
     assert_eq!(a_quiet, a_after_pass1);
 
-    // Commit ONLY to source_b: B attaches it, while A does NOT re-call pending().
+    // Commit ONLY to source_b: B attaches it, while A does NOT re-call pending() or maintain().
     pile.commit(
         source_b,
         &signer,
@@ -1746,8 +1767,9 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
         b_ticks += 1;
         assert!(b_ticks <= 4);
     }
+    assert_eq!(driver.registered().0 .1.pending_calls(att_a.handle()), 0);
     assert_eq!(
-        driver.registered().0 .1.pending_calls(att_a.handle()),
+        driver.registered().0 .1.maintain_calls(att_a.handle()),
         a_quiet,
         "unrelated commit on source_b must not re-check unchanged att_a"
     );
@@ -1778,8 +1800,9 @@ async fn unchanged_registered_hops_skip_pending_on_unrelated_writes_and_sibling_
         a_ticks += 1;
         assert!(a_ticks <= 4);
     }
+    assert_eq!(driver.registered().0 .1.pending_calls(att_a.handle()), 0);
     assert!(
-        driver.registered().0 .1.pending_calls(att_a.handle()) > a_quiet,
+        driver.registered().0 .1.maintain_calls(att_a.handle()) > a_quiet,
         "commit on source_a must wake att_a"
     );
     assert!(
@@ -1809,6 +1832,7 @@ async fn dynamic_due_now_and_consumed_deadline_with_future_retry_still_run() {
     struct CountingAttached {
         inner: AttachedMapping<RenamedIdSet>,
         pending_calls: AtomicUsize,
+        maintain_calls: AtomicUsize,
     }
 
     impl Mappings for CountingAttached {
@@ -1837,6 +1861,7 @@ async fn dynamic_due_now_and_consumed_deadline_with_future_retry_still_run() {
         where
             S: Store + AsyncBlobStoreAcquire + Send,
         {
+            self.maintain_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.maintain(pile, snapshot, handle, algorithm, signer)
         }
     }
@@ -1947,6 +1972,7 @@ async fn dynamic_due_now_and_consumed_deadline_with_future_retry_still_run() {
     .with_registered(CountingAttached {
         inner: AttachedMapping::new(RENAMED_ID_SET),
         pending_calls: AtomicUsize::new(0),
+        maintain_calls: AtomicUsize::new(0),
     })
     .with_registered(DynamicDueWithFutureRetry {
         inner: DerivedMapping::new(COPY_NODES),
@@ -1964,13 +1990,17 @@ async fn dynamic_due_now_and_consumed_deadline_with_future_retry_still_run() {
         .unwrap();
     assert_eq!(
         driver.registered().0 .1.pending_calls.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        driver.registered().0 .1.maintain_calls.load(Ordering::SeqCst),
         1
     );
     assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 1);
 
     // Pass 2 on an unchanged store: `due()` returns fresh `Some(Instant::now())`,
     // `begin_pass` clears `waiting` leaving `Some(+60s)`, and C MUST STILL RUN
-    // while A does NOT re-call `pending()`.
+    // while A does NOT re-call `pending()` or `maintain()`.
     let pass = driver
         .tick(&mut pile, &signer, &mut |_| {})
         .await
@@ -1980,8 +2010,13 @@ async fn dynamic_due_now_and_consumed_deadline_with_future_retry_still_run() {
     assert_eq!(driver.registered().1.attempts.load(Ordering::SeqCst), 2);
     assert_eq!(
         driver.registered().0 .1.pending_calls.load(Ordering::SeqCst),
-        1,
+        0,
         "unrelated attached mapping must not re-check pending when sibling due fires"
+    );
+    assert_eq!(
+        driver.registered().0 .1.maintain_calls.load(Ordering::SeqCst),
+        1,
+        "unrelated attached mapping must not re-maintain when sibling due fires"
     );
     assert_eq!(
         DerivedMapping::<CopyNodes>::new(COPY_NODES)
@@ -2476,6 +2511,164 @@ async fn pending_checked_event_is_emitted_even_when_pending_is_zero() {
             .any(|event| matches!(event, Event::HopStarted { .. })),
         "zero-pending target must skip HopStarted"
     );
+
+    drop(driver);
+    pile.close().unwrap();
+}
+
+
+#[tokio::test]
+async fn attached_hop_skips_redundant_pending_and_does_not_self_trigger_repeat() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use triblespace_core::collection::{CollectionRealizationError, CollectionSnapshotExt};
+    use triblespace_core::macros::entity;
+
+    struct CountingAttached {
+        inner: AttachedMapping<RenamedIdSet>,
+        pending_calls: Arc<AtomicUsize>,
+    }
+
+    impl Mappings for CountingAttached {
+        fn runs(&self, algorithm: Id) -> bool {
+            self.inner.runs(algorithm)
+        }
+
+        fn pending<R: StoreRead>(
+            &self,
+            snapshot: &R,
+            handle: CollectionHandle,
+            algorithm: Id,
+        ) -> Result<usize, CollectionRealizationError> {
+            self.pending_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.pending(snapshot, handle, algorithm)
+        }
+
+        fn maintain<'a, S>(
+            &'a self,
+            pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            handle: CollectionHandle,
+            algorithm: Id,
+            signer: &'a SigningKey,
+        ) -> triblespace_core::collection::Maintenance<'a, S>
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            self.inner.maintain(pile, snapshot, handle, algorithm, signer)
+        }
+
+        fn maintain_limited<'a, S>(
+            &'a self,
+            pile: &'a mut S,
+            snapshot: &S::Snapshot,
+            handle: CollectionHandle,
+            algorithm: Id,
+            signer: &'a SigningKey,
+            limit: Budget,
+        ) -> impl Future<Output = Result<(S::Snapshot, Progress), CollectionRealizationError>>
+            + Send
+            + 'a
+        where
+            S: Store + AsyncBlobStoreAcquire + Send,
+        {
+            self.inner
+                .maintain_limited(pile, snapshot, handle, algorithm, signer, limit)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("no-double-hop.pile");
+    std::fs::File::create(&path).unwrap();
+    let signer = SigningKey::from_bytes(&[97; 32]);
+    let mut pile = Pile::open_as(&path, signer.verifying_key()).unwrap();
+    let policy = direct_policy(signer.verifying_key());
+    let source = pile.collection("source", policy).unwrap();
+    let att = pile.attach(source, RenamedIdSet).unwrap();
+    pile.commit(
+        source,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+
+    let pending_calls = Arc::new(AtomicUsize::new(0));
+    let mut driver = Driver::new([Target::Handle(att.handle())], true, SuccinctBackend::Cpu)
+        .unwrap()
+        .without_census()
+        .with_registered(CountingAttached {
+            inner: AttachedMapping::new(RENAMED_ID_SET),
+            pending_calls: Arc::clone(&pending_calls),
+        });
+
+    // Tick 1: changed attached target skips redundant pending() and publishes 1 ATTACH.
+    let mut tick1_hops = 0usize;
+    let mut tick1_attaches = 0u128;
+    driver
+        .tick(&mut pile, &signer, &mut |ev| {
+            if let Event::HopFinished {
+                collection,
+                publications,
+                ..
+            } = ev
+            {
+                if collection == att.handle() {
+                    tick1_hops += 1;
+                    tick1_attaches += publications.attaches;
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(tick1_hops, 1);
+    assert!(tick1_attaches >= 1);
+
+    // Tick 2: no external write occurred; our own ATTACH must NOT self-trigger a 0-attach repeat.
+    let mut tick2_hops = 0usize;
+    let tick2 = driver
+        .tick(&mut pile, &signer, &mut |ev| {
+            if let Event::HopFinished { collection, .. } = ev {
+                if collection == att.handle() {
+                    tick2_hops += 1;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(tick2_hops, 0, "own ATTACH must not trigger a repeat hop");
+    assert!(tick2.is_none() || tick2.unwrap().maintained == 0);
+    assert_eq!(pending_calls.load(Ordering::Relaxed), 0);
+
+    // Positive control: a new commit on `source` still wakes and attaches on Tick 3.
+    pile.commit(
+        source,
+        &signer,
+        entity! { metadata::supersedes: &triblespace_core::id::genid() },
+    )
+    .unwrap();
+    let mut tick3_attaches = 0u128;
+    driver
+        .tick(&mut pile, &signer, &mut |ev| {
+            if let Event::HopFinished {
+                collection,
+                publications,
+                ..
+            } = ev
+            {
+                if collection == att.handle() {
+                    tick3_attaches += publications.attaches;
+                }
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tick3_attaches >= 1);
+    let snap = pile.snapshot().unwrap();
+    assert_eq!(snap.attached(att).unwrap().residual().len(), 0);
 
     drop(driver);
     pile.close().unwrap();

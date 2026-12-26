@@ -170,10 +170,11 @@ pub enum Event {
     },
 }
 
-struct CompletedHop {
+struct CompletedHop<R> {
     census: Option<(Census, Census)>,
     elapsed: Duration,
     progress: Progress,
+    after: R,
 }
 
 struct HopObservation<'a> {
@@ -194,7 +195,7 @@ impl<'a> HopObservation<'a> {
         }
     }
 
-    fn finish(mut self, result: &Result<CompletedHop>, publications: Publications) {
+    fn finish<R>(mut self, result: &Result<CompletedHop<R>>, publications: Publications) {
         self.finished = true;
         (self.observer)(Event::HopFinished {
             collection: self.collection,
@@ -1447,20 +1448,27 @@ async fn maintenance_pass_inner<
             let hop_algorithm = descriptor_facts
                 .as_ref()
                 .and_then(|facts| descriptor::mapping_algorithm(facts).ok().flatten());
-            let registered_pending = hop_algorithm
-                .filter(|algorithm| registered.runs(*algorithm))
-                .map(|algorithm| {
-                    let start = triblespace_core::debug::thread_usage::ThreadUsageSample::now();
-                    let result = registered.pending(&observed_pending, handle, algorithm);
-                    let usage = start.elapsed();
-                    observer(Event::PendingChecked {
-                        collection: handle,
-                        algorithm,
-                        pending: result.as_ref().ok().copied(),
-                        usage,
-                    });
-                    result
-                });
+            // When `is_partial` or `is_attached && changed`, the hop runs
+            // unconditionally regardless of `registered.pending()`, so skip
+            // running a full `select_attached` walk only to discard `Ok(0)`.
+            let registered_pending = if is_partial || (is_attached && changed) {
+                None
+            } else {
+                hop_algorithm
+                    .filter(|algorithm| registered.runs(*algorithm))
+                    .map(|algorithm| {
+                        let start = triblespace_core::debug::thread_usage::ThreadUsageSample::now();
+                        let result = registered.pending(&observed_pending, handle, algorithm);
+                        let usage = start.elapsed();
+                        observer(Event::PendingChecked {
+                            collection: handle,
+                            algorithm,
+                            pending: result.as_ref().ok().copied(),
+                            usage,
+                        });
+                        result
+                    })
+            };
             let needed = match registered_pending {
                 Some(Ok(0)) => {
                     // Attached registrations still run when their own or
@@ -1555,6 +1563,7 @@ async fn maintenance_pass_inner<
                     census,
                     elapsed: started.elapsed(),
                     progress,
+                    after: after.into_inner(),
                 })
             }
             .await;
@@ -1579,14 +1588,39 @@ async fn maintenance_pass_inner<
                 telemetry.finish_hop(started, result.is_ok());
                 telemetry.emit_due(pile);
             }
-            // Retain the start boundary even after an error or partial write.
-            // A later snapshot can contain records/proofs that the operation's
-            // frozen frontier did not consume. Its own writes also request one
-            // local catch-up; an unchanged sibling need not run again.
+            // Retain the start boundary after errors, partial writes, or any
+            // external change observed during the hop. For a completed
+            // attached-only publication where nothing outside `handle`'s own
+            // records changed between `before` and `after`, advance the
+            // watermark to `after` so our own ATTACHes do not trigger an
+            // immediate 0-attach repeat walk on the next tick.
+            let watermark = match &result {
+                Ok(hop)
+                    if is_attached
+                        && hop.progress == Progress::Complete
+                        && published.attaches > 0
+                        && published.merges == 0
+                        && published.derives == 0 =>
+                {
+                    let mut non_self = interests.clone();
+                    non_self.records = Default::default();
+                    for selector in interests.records.iter() {
+                        if selector != CollectionRecordSelector::Collection(handle) {
+                            non_self.records.insert(selector);
+                        }
+                    }
+                    if hop.after.changes_for(&before, &non_self).is_empty() {
+                        hop.after.clone()
+                    } else {
+                        before
+                    }
+                }
+                _ => before,
+            };
             state.hops.insert(
                 handle,
                 MaintenanceHop {
-                    before,
+                    before: watermark,
                     interests,
                     retry_on_pass: result.is_err(),
                     progress: result

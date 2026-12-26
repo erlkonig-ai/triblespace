@@ -1171,9 +1171,23 @@ where
     S: Store + AsyncBlobStoreAcquire,
     M: AttachMapping,
 {
+    attach_acquiring_with_memo::<S, M>(store, attached, signing_key, budget, None).await
+}
+
+pub(super) async fn attach_acquiring_with_memo<S, M>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signing_key: &SigningKey,
+    budget: Budget,
+    oversized: Option<&super::maintenance::OversizedAttachments>,
+) -> Result<Progress, CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire,
+    M: AttachMapping,
+{
     let mut meter = Meter::new(budget);
     acquiring_with(store, WantedRetry::OnAcquired, |store, unfetched, wanted, frontier| {
-        super::maintenance::attach_frontier::<S, M>(
+        super::maintenance::attach_frontier_with_memo::<S, M>(
             store,
             attached,
             signing_key,
@@ -1181,6 +1195,7 @@ where
             wanted,
             frontier,
             &mut meter,
+            oversized,
         )
     })
     .await?;
@@ -1200,10 +1215,24 @@ where
     S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedAttachStore,
     M: AttachMapping,
 {
+    attach_keyed_acquiring_with_memo::<S, M>(store, attached, signer, budget, None).await
+}
+
+pub(super) async fn attach_keyed_acquiring_with_memo<S, M>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signer: &crate::signing::Signer,
+    budget: Budget,
+    oversized: Option<&super::maintenance::OversizedAttachments>,
+) -> Result<Progress, CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire + crate::repo::KeyedAttachStore,
+    M: AttachMapping,
+{
     let mut meter = Meter::new(budget);
     acquiring_with(store, WantedRetry::OnAcquired, |store, unfetched, wanted, frontier| {
         super::maintenance::attach_frontier_keyed::<S, M>(
-            store, attached, signer, unfetched, wanted, frontier, &mut meter,
+            store, attached, signer, unfetched, wanted, frontier, &mut meter, oversized,
         )
     })
     .await?;

@@ -109,11 +109,18 @@ impl Meter {
                 first || !self.stopped
             }
         };
-        let never_fits = matches!(self.budget, Budget::SourceBytes(maximum) if bytes > maximum);
-        if !permitted && !(has_finer && never_fits) {
+        if !permitted && !self.never_fits(bytes, has_finer) {
             self.deferred = true;
         }
         permitted
+    }
+
+    pub(crate) fn budget(&self) -> Budget {
+        self.budget
+    }
+
+    pub(crate) fn never_fits(&self, bytes: u64, has_finer: bool) -> bool {
+        has_finer && matches!(self.budget, Budget::SourceBytes(maximum) if bytes > maximum)
     }
 
     /// Whether a time budget has stopped this call. Nothing more will start,

@@ -77,14 +77,38 @@ use super::{
 /// base of the tier logarithm.
 pub const MERGE_FAN_IN: usize = super::records::MERGE_INPUTS;
 
+/// Content-addressed `PATCH` memo of immutable parent nodes whose resident
+/// inputs already exceed an attachment mapping's full `Budget::SourceBytes`
+/// limit while finer children exist (`never_fits`).
+pub(super) type OversizedAttachments =
+    std::sync::Mutex<Option<crate::patch::PATCH<32, crate::patch::IdentitySchema, ()>>>;
+
+fn oversized_key(
+    attached: CollectionHandle,
+    node: CollectionData,
+    maximum: u64,
+    siblings: &[CollectionData],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&attached.raw);
+    hasher.update(&node.raw);
+    hasher.update(&maximum.to_le_bytes());
+    for sibling in siblings {
+        hasher.update(&sibling.raw);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 enum AttachmentStep {
     Deferred,
+    NeverFits,
     Completed(u64),
     Rejected(CollectionOperationError),
 }
 
 enum AttachmentImage<T: CollectionEncoding> {
     Deferred,
+    NeverFits,
     Ready(u64, Blob<T>),
     Rejected(CollectionOperationError),
 }
@@ -111,7 +135,11 @@ where
         return Ok(AttachmentImage::Deferred);
     };
     if !budget.permits(metadata.length, has_finer) {
-        return Ok(AttachmentImage::Deferred);
+        return Ok(if budget.never_fits(metadata.length, has_finer) {
+            AttachmentImage::NeverFits
+        } else {
+            AttachmentImage::Deferred
+        });
     }
     let input: Blob<SimpleArchive> = reader.get(handle).map_err(|error| {
         CollectionRealizationError::storage("load a parent node to attach", error)
@@ -124,7 +152,11 @@ where
         },
     };
     if !budget.permits(bytes, has_finer) {
-        return Ok(AttachmentImage::Deferred);
+        return Ok(if budget.never_fits(bytes, has_finer) {
+            AttachmentImage::NeverFits
+        } else {
+            AttachmentImage::Deferred
+        });
     }
     Ok(match mapping.map(&input, siblings, reader) {
         Ok(image) => AttachmentImage::Ready(bytes, image),
@@ -1161,6 +1193,8 @@ where
 /// names at most one absence per node visited; the walk visits each node
 /// once, and each blob is named once per pass, so `wanted` holds at most
 /// one group per node of the parent's lattice.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach_frontier<S, M>(
     store: &mut S,
     attached: Collection<M::Target>,
@@ -1174,6 +1208,33 @@ where
     S: Store,
     M: AttachMapping,
 {
+    attach_frontier_with_memo::<S, M>(
+        store,
+        attached,
+        signing_key,
+        unfetched,
+        wanted,
+        frontier,
+        budget,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attach_frontier_with_memo<S, M>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signing_key: &SigningKey,
+    unfetched: &Unfetched,
+    wanted: &mut Vec<Vec<CollectionData>>,
+    frontier: &mut OperationFrontier<S::Snapshot>,
+    budget: &mut Meter,
+    oversized: Option<&OversizedAttachments>,
+) -> Result<(), CollectionRealizationError>
+where
+    S: Store,
+    M: AttachMapping,
+{
     attach_frontier_by::<S, M, _>(
         store,
         attached,
@@ -1182,6 +1243,7 @@ where
         wanted,
         frontier,
         budget,
+        oversized,
         |store, frontier, node, output| {
             let record = publish_attachment(store, signing_key, attached.handle(), node, output)?;
             frontier.include_record(record);
@@ -1202,6 +1264,7 @@ pub(super) fn attach_frontier_keyed<S, M>(
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
     budget: &mut Meter,
+    oversized: Option<&OversizedAttachments>,
 ) -> Result<(), CollectionRealizationError>
 where
     S: Store + crate::repo::KeyedAttachStore,
@@ -1215,6 +1278,7 @@ where
         wanted,
         frontier,
         budget,
+        oversized,
         |store, frontier, node, output| {
             let record = publish_keyed_attachment(store, signer, attached.handle(), node, output)?;
             frontier.include_keyed_attachment(
@@ -1236,6 +1300,7 @@ fn attach_frontier_by<S, M, P>(
     wanted: &mut Vec<Vec<CollectionData>>,
     frontier: &mut OperationFrontier<S::Snapshot>,
     budget: &mut Meter,
+    oversized: Option<&OversizedAttachments>,
     mut publish: P,
 ) -> Result<(), CollectionRealizationError>
 where
@@ -1256,10 +1321,12 @@ where
         unfetched,
         wanted,
         budget,
+        oversized,
         |node, mapping, siblings, has_finer, budget| {
             let image = attachment_image(&planning, mapping, node, siblings, has_finer, budget)?;
             Ok(match image {
                 AttachmentImage::Deferred => AttachmentStep::Deferred,
+                AttachmentImage::NeverFits => AttachmentStep::NeverFits,
                 AttachmentImage::Rejected(error) => AttachmentStep::Rejected(error),
                 AttachmentImage::Ready(bytes, output) => {
                     publish(store, frontier, node, output)?;
@@ -1358,6 +1425,7 @@ where
 /// One frontier walk for immediate and staged maintenance. Only the execution
 /// boundary differs; host scope, sibling selection, limits and missing-child
 /// handling are shared. No query value is produced by this operation.
+#[allow(clippy::too_many_arguments)]
 fn visit_attachments<R, M, F>(
     planning: &R,
     attached: Collection<M::Target>,
@@ -1365,6 +1433,7 @@ fn visit_attachments<R, M, F>(
     unfetched: &Unfetched,
     wanted: &mut Vec<Vec<CollectionData>>,
     budget: &mut Meter,
+    oversized: Option<&OversizedAttachments>,
     mut attempt: F,
 ) -> Result<(), CollectionRealizationError>
 where
@@ -1413,10 +1482,34 @@ where
             .producers(parent, node)
             .into_iter()
             .any(|inputs| inputs.iter().any(|input| input != node));
+        let memo_key = match (oversized, has_finer, budget.budget()) {
+            (Some(memo), true, Budget::SourceBytes(maximum)) => {
+                let key = oversized_key(attached.handle(), node, maximum, &siblings);
+                if memo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|patch| patch.has_prefix(&key))
+                {
+                    return Ok(Step::Descend);
+                }
+                Some((memo, key))
+            }
+            _ => None,
+        };
         match attempt(node, &bound.mapping, &siblings, has_finer, budget)? {
             AttachmentStep::Completed(bytes) => {
                 budget.spend(bytes);
                 Ok(Step::Cover)
+            }
+            AttachmentStep::NeverFits => {
+                if let Some((memo, key)) = memo_key {
+                    let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .get_or_insert_with(crate::patch::PATCH::new)
+                        .insert(&Entry::new(&key));
+                }
+                Ok(Step::Descend)
             }
             AttachmentStep::Deferred
             | AttachmentStep::Rejected(CollectionOperationError::Capacity(_)) => Ok(Step::Descend),
@@ -1595,10 +1688,12 @@ fn prepare_by<M: AttachMapping, R: StoreRead, H>(
         &Unfetched::default(),
         &mut Vec::new(),
         &mut meter,
+        None,
         |node, mapping, siblings, has_finer, budget| {
             Ok(
                 match attachment_image(reader, mapping, node, siblings, has_finer, budget)? {
                     AttachmentImage::Deferred => AttachmentStep::Deferred,
+                    AttachmentImage::NeverFits => AttachmentStep::NeverFits,
                     AttachmentImage::Rejected(error) => AttachmentStep::Rejected(error),
                     AttachmentImage::Ready(bytes, image) => {
                         prepared.images.push((node, image.transmute()));
@@ -2670,6 +2765,7 @@ mod tests {
             &Unfetched::default(),
             &mut Vec::new(),
             &mut meter,
+            None,
             |_, _, _, has_finer, budget| {
                 offered += 1;
                 Ok(if budget.permits(1, has_finer) {

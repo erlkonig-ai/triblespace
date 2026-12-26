@@ -27,6 +27,7 @@ use std::time::Instant;
 use ed25519_dalek::SigningKey;
 
 use crate::blob::encodings::simplearchive::SimpleArchive;
+use crate::trible::TribleSet;
 use crate::budget::{Budget, Progress};
 use crate::id::Id;
 use crate::inline::encodings::hash::Handle;
@@ -37,7 +38,6 @@ use crate::repo::{
     SnapshotSource, Store, StoreRead,
 };
 use crate::signing::Signer;
-use crate::trible::TribleSet;
 
 use super::{
     descriptor, AttachMapping, Collection, CollectionHandle, CollectionRead,
@@ -352,6 +352,7 @@ impl<A: Mappings, B: Mappings> Mappings for (A, B) {
 pub struct AttachedMapping<M> {
     algorithm: Id,
     mapping: PhantomData<fn() -> M>,
+    oversized: super::maintenance::OversizedAttachments,
 }
 
 /// One derived mapping `M` that every host can compute, registered for the
@@ -366,6 +367,7 @@ impl<M> AttachedMapping<M> {
         Self {
             algorithm,
             mapping: PhantomData,
+            oversized: std::sync::Mutex::new(None),
         }
     }
 
@@ -440,8 +442,14 @@ where
         let attached = Collection::<M::Target>::open(snapshot, handle)
             .map_err(|error| resolution("open attached collection descriptor", error));
         Box::pin(async move {
-            pile.maintain_attached_limited_with::<M>(attached?, signer, limit)
-                .await
+            super::api::maintain_attached_limited_with_memo::<S, M>(
+                pile,
+                attached?,
+                signer,
+                limit,
+                &self.oversized,
+            )
+            .await
         })
     }
 
@@ -466,8 +474,14 @@ where
         let attached = Collection::<M::Target>::open(snapshot, handle)
             .map_err(|error| resolution("open attached collection descriptor", error));
         Box::pin(async move {
-            pile.maintain_attached_keyed_limited_with::<M>(attached?, signer, limit)
-                .await
+            super::api::maintain_attached_keyed_limited_with_memo::<S, M>(
+                pile,
+                attached?,
+                signer,
+                limit,
+                &self.oversized,
+            )
+            .await
         })
     }
 }
@@ -595,4 +609,175 @@ where
         }
     }
     Ok(targets)
+}
+
+
+#[cfg(test)]
+mod oversized_memo_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+    use crate::blob::encodings::simplearchive::SimpleArchive;
+    use crate::blob::{Blob, IntoBlob};
+    use crate::budget::Budget;
+    use crate::collection::records::{mapping_algorithm, KIND_COLLECTION_MAPPING};
+    use crate::collection::{
+        private_policy, AttachMapping, CollectionData, CollectionOperationError,
+        CollectionSnapshotExt, CollectionStoreExt,
+    };
+    use crate::id::{id_hex, ExclusiveId};
+    use crate::metadata;
+    use crate::repo::memoryrepo::MemoryRepo;
+    use crate::repo::SnapshotSource;
+    use crate::macros::entity;
+
+    const OVERSIZED_TEST_ALG: Id = id_hex!("D1000000000000000000000000000001");
+    static MERGE_PRICE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct CountingOversizedMapping;
+
+    impl AttachMapping for CountingOversizedMapping {
+        type Target = SimpleArchive;
+
+        fn fragment(&self) -> crate::trible::Fragment {
+            entity! {
+                metadata::tag: KIND_COLLECTION_MAPPING,
+                mapping_algorithm: OVERSIZED_TEST_ALG,
+            }
+        }
+
+        fn bind(
+            _parent: &crate::trible::Fragment,
+            attached: &crate::trible::Fragment,
+        ) -> Result<Self, CollectionOperationError> {
+            let alg = descriptor::mapping_algorithm(attached.facts())
+                .map_err(|e| CollectionOperationError::Fatal(e.to_string()))?;
+            if alg != Some(OVERSIZED_TEST_ALG) {
+                return Err(CollectionOperationError::Fatal("wrong alg".into()));
+            }
+            Ok(Self)
+        }
+
+        fn input_bytes<R: StoreRead>(
+            &self,
+            node: &Blob<SimpleArchive>,
+            _siblings: &[CollectionData],
+            _reader: &R,
+            _maximum: u64,
+        ) -> Result<u64, CollectionOperationError> {
+            // Merge nodes (8 tribles = 512 bytes) report 5000 bytes; single-trible leaves (64 bytes) report 64 bytes.
+            let len = node.bytes.len() as u64;
+            if len > 128 {
+                MERGE_PRICE_CALLS.fetch_add(1, Ordering::Relaxed);
+                Ok(5000)
+            } else {
+                Ok(len)
+            }
+        }
+
+        fn map<R: StoreRead>(
+            &self,
+            node: &Blob<SimpleArchive>,
+            _siblings: &[CollectionData],
+            _reader: &R,
+        ) -> Result<Blob<SimpleArchive>, CollectionOperationError> {
+            Ok(node.clone())
+        }
+    }
+
+    #[test]
+    fn attached_mapping_memoizes_oversized_merge_nodes_and_respects_budget_increase() {
+        MERGE_PRICE_CALLS.store(0, Ordering::Relaxed);
+        let signer = SigningKey::from_bytes(&[71; 32]);
+        let mut store = crate::collection::covered::Covered::with_host(
+            MemoryRepo::default(),
+            Some(signer.verifying_key()),
+        );
+        let policy = private_policy(signer.verifying_key());
+        let root = store.collection("root", policy).unwrap();
+        let attached = store.attach(root, CountingOversizedMapping).unwrap();
+
+        // 8 commits carry into 1 tier-1 merge node (> 128 bytes).
+        for i in 0..8u8 {
+            let e = ExclusiveId::force(Id::new([0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i + 1]).unwrap());
+            store
+                .commit(
+                    root,
+                    &signer,
+                    entity! { &e @ metadata::name: "leaf".to_blob().get_handle() },
+                )
+                .unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(store.maintain(root, &signer)).unwrap();
+
+        let reg = AttachedMapping::<CountingOversizedMapping>::new(OVERSIZED_TEST_ALG);
+        let snap1 = store.snapshot().unwrap();
+        let (snap_after1, prog1) = rt
+            .block_on(reg.maintain_limited(
+                &mut store,
+                &snap1,
+                attached.handle(),
+                OVERSIZED_TEST_ALG,
+                &signer,
+                Budget::SourceBytes(1024),
+            ))
+            .unwrap();
+        assert!(prog1.is_complete());
+        assert_eq!(snap_after1.attached(attached).unwrap().residual().len(), 0);
+        let after_pass1 = MERGE_PRICE_CALLS.load(Ordering::Relaxed);
+        assert_eq!(after_pass1, 1, "merge node should be priced once on pass 1");
+
+        // Add a 9th commit and run again with the same 1024-byte budget:
+        // the already-memoized oversized merge node must NOT be re-priced!
+        let e9 = ExclusiveId::force(id_hex!("AA000000000000000000000000000009"));
+        store
+            .commit(
+                root,
+                &signer,
+                entity! { &e9 @ metadata::name: "leaf9".to_blob().get_handle() },
+            )
+            .unwrap();
+
+        let snap2 = store.snapshot().unwrap();
+        let (snap_after2, prog2) = rt
+            .block_on(reg.maintain_limited(
+                &mut store,
+                &snap2,
+                attached.handle(),
+                OVERSIZED_TEST_ALG,
+                &signer,
+                Budget::SourceBytes(1024),
+            ))
+            .unwrap();
+        assert!(prog2.is_complete());
+        assert_eq!(snap_after2.attached(attached).unwrap().residual().len(), 0);
+        assert_eq!(
+            MERGE_PRICE_CALLS.load(Ordering::Relaxed),
+            after_pass1,
+            "memoized oversized merge node must not be re-priced under the same budget"
+        );
+
+        // Positive control: raising the budget above 5000 bytes changes the memo
+        // key so the merge node IS re-priced and attached.
+        let snap3 = store.snapshot().unwrap();
+        let (snap_after3, prog3) = rt
+            .block_on(reg.maintain_limited(
+                &mut store,
+                &snap3,
+                attached.handle(),
+                OVERSIZED_TEST_ALG,
+                &signer,
+                Budget::SourceBytes(8192),
+            ))
+            .unwrap();
+        assert!(prog3.is_complete());
+        assert!(
+            MERGE_PRICE_CALLS.load(Ordering::Relaxed) > after_pass1,
+            "larger budget must miss the smaller-budget memo and price the merge node"
+        );
+        assert_eq!(snap_after3.attached(attached).unwrap().cover().len(), 2);
+    }
 }

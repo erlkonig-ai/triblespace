@@ -3162,3 +3162,74 @@ mod grant_tests {
         assert_eq!(store.snapshot().unwrap().proofs().unwrap().count(), 1);
     }
 }
+
+pub(super) async fn maintain_attached_limited_with_memo<S, M>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signing_key: &SigningKey,
+    limit: Budget,
+    oversized: &super::maintenance::OversizedAttachments,
+) -> Result<(S::Snapshot, Progress), CollectionRealizationError>
+where
+    S: Store + AsyncBlobStoreAcquire + Send,
+    M: AttachMapping,
+    Handle<M::Target>: InlineEncoding,
+{
+    super::exact_derived::acquire_attached_lineage(store, attached).await?;
+    let snapshot = store
+        .snapshot()
+        .map_err(|error| CollectionRealizationError::storage("observe attached parent", error))?;
+    let (parent, _, _) = super::maintenance::attached_lineage(&snapshot, attached)?;
+    drop(snapshot);
+    realize_root(store, parent, signing_key, true).await?;
+    let progress = super::exact_derived::attach_acquiring_with_memo::<S, M>(
+        store,
+        attached,
+        signing_key,
+        limit,
+        Some(oversized),
+    )
+    .await?;
+    let snapshot = store
+        .snapshot()
+        .map_err(|error| CollectionRealizationError::storage("freeze post-attach snapshot", error))?;
+    Ok((snapshot, progress))
+}
+
+pub(super) async fn maintain_attached_keyed_limited_with_memo<S, M>(
+    store: &mut S,
+    attached: Collection<M::Target>,
+    signer: &crate::signing::Signer,
+    budget: Budget,
+    oversized: &super::maintenance::OversizedAttachments,
+) -> Result<(S::Snapshot, Progress), CollectionRealizationError>
+where
+    S: Store
+        + AsyncBlobStoreAcquire
+        + crate::repo::KeyedAttachStore
+        + crate::repo::KeyedMergeStore
+        + Send,
+    M: AttachMapping,
+    Handle<M::Target>: InlineEncoding,
+{
+    super::maintenance::refuse_unbelieved_keyed_signer(store, signer)?;
+    super::exact_derived::acquire_attached_lineage(store, attached).await?;
+    let snapshot = store
+        .snapshot()
+        .map_err(|error| CollectionRealizationError::storage("observe attached parent", error))?;
+    let (parent, _, _) = super::maintenance::attached_lineage(&snapshot, attached)?;
+    drop(snapshot);
+    realize_root_keyed(store, parent, signer).await?;
+    let progress = super::exact_derived::attach_keyed_acquiring_with_memo::<S, M>(
+        store,
+        attached,
+        signer,
+        budget,
+        Some(oversized),
+    )
+    .await?;
+    let snapshot = store
+        .snapshot()
+        .map_err(|error| CollectionRealizationError::storage("freeze post-attach snapshot", error))?;
+    Ok((snapshot, progress))
+}
