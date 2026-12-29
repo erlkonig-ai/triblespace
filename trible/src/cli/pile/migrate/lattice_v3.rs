@@ -325,6 +325,10 @@ impl<'a> V3Filter<'a> {
 
 impl CollectionFrameFilter for V3Filter<'_> {
     fn carries(&mut self, frame: &CollectionFrame) -> bool {
+        // This migration only rebuilds the legacy lattice.
+        if frame.generation == CollectionFrameGeneration::Keyed {
+            return true;
+        }
         let collection = frame.collection.map(|handle| handle.raw);
         if let Some(collection) = collection {
             self.class(collection);
@@ -370,6 +374,7 @@ fn role_label(role: CollectionFrameRole) -> &'static str {
 fn generation_label(generation: CollectionFrameGeneration) -> &'static str {
     match generation {
         CollectionFrameGeneration::Current => "current",
+        CollectionFrameGeneration::Keyed => "keyed",
         CollectionFrameGeneration::RetiredV8V9 => "retired v8/v9",
         CollectionFrameGeneration::RetiredOpaque => "retired v2/v6/v7",
         CollectionFrameGeneration::LegacyUnsigned => "legacy unsigned",

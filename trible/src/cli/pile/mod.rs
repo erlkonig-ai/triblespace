@@ -96,17 +96,18 @@ pub enum PileCommand {
         /// Fresh destination pile to create.
         #[arg(long = "into")]
         into: PathBuf,
-        /// Leave a drained generation behind: `RETIRED=CURRENT`, two
-        /// collection handles. Every frame naming RETIRED or a collection
-        /// derived from it is not carried, after checking that every commit
-        /// of RETIRED is present in CURRENT, admitted under CURRENT's WRITE
+        /// Leave a drained legacy generation behind: `RETIRED=CURRENT`.
+        /// This checks legacy commits and leaves keyed claims in place.
+        /// Legacy collection records for RETIRED and its derivatives are
+        /// omitted after checking that CURRENT carries every legacy commit
+        /// of RETIRED, admitted under CURRENT's WRITE
         /// policy. Repeat for several generations; a generation may be
         /// retired once, and never while it is another pair's CURRENT.
         #[arg(long = "drop-drained", value_name = "RETIRED=CURRENT")]
         drop_drained: Vec<String>,
-        /// Explicitly leave collections and their resident descriptor
-        /// descendants behind. Repeat names or full handles. Unlike default
-        /// compact, this opts into reachability GC: unrooted blobs are dropped.
+        /// Leave legacy and keyed collection records behind, including
+        /// resident descriptor descendants. Repeat names or full handles.
+        /// This opts into reachability GC: unrooted blobs are dropped.
         /// Proofs, WANTs, pins and unknown frames retain their ordinary roots.
         /// Absent handles and missing or ambiguous names are refused. This
         /// does not revoke grants or prevent sync from restoring the data.

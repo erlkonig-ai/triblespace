@@ -518,3 +518,135 @@ fn an_unreached_corrupt_blob_is_refused_until_compact_allows_corrupt() {
                 .and(predicate::str::contains("corrupt blob frames without a valid copy: 1")),
         );
 }
+
+#[test]
+fn compact_keyed_exclusion_keeps_other_signatures_and_recovers_all_four_roles() {
+    use triblespace::prelude::*;
+    use triblespace_core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace_core::capability::keyed::KeyedCapabilityProof;
+    use triblespace_core::collection::records::{
+        collection_parent, collection_representation, collection_source, KeyedDerive,
+        SourceLocator, KIND_COLLECTION_DESCRIPTOR,
+    };
+    use triblespace_core::metadata::{self, MetaDescribe};
+    use triblespace_core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source.pile");
+    std::fs::File::create(&source).unwrap();
+    let mut pile = Pile::open(&source).unwrap();
+    let signer = Signer::ml_dsa_44_from_seed(&[81; 32]).unwrap();
+    let policy = triblespace_core::collection::private_policy(
+        SigningKey::from_bytes(&[82; 32]).verifying_key(),
+    );
+    let old = pile.collection("drop-me", policy.clone()).unwrap();
+    let live = pile.collection("keep-me", policy).unwrap();
+    // Selection is about physical claims, independent of WRITE admission.
+    let shared = pile.put::<UTF8String, _>("both").unwrap();
+    let gone = pile
+        .commit_keyed(old, &signer, entity! { metadata::description: shared })
+        .unwrap();
+    let mut fragment = entity! { metadata::description: shared };
+    fragment.describe_with(entity! { metadata::name: "retained metadata" });
+    let kept = pile.commit_keyed(live, &signer, fragment).unwrap();
+    let derived = pile
+        .register_collection::<SimpleArchive>(entity! {
+            metadata::tag: KIND_COLLECTION_DESCRIPTOR,
+            collection_source: old.handle(),
+            collection_representation*: <SimpleArchive as MetaDescribe>::describe(),
+        })
+        .unwrap();
+    let attached = pile
+        .register_collection::<SimpleArchive>(entity! {
+            metadata::tag: KIND_COLLECTION_DESCRIPTOR,
+            collection_parent: derived.handle(),
+            collection_representation*: <SimpleArchive as MetaDescribe>::describe(),
+        })
+        .unwrap();
+    // A grant can name the same resource. It is not a collection claim.
+    let delegate = Signer::Ed25519(SigningKey::from_bytes(&[45; 32]));
+    let recipient = pile
+        .put::<SigningPublicKey, _>(delegate.public_key())
+        .unwrap();
+    let (proof, signature) = KeyedCapabilityProof::new(
+        old.handle().into(),
+        &signer,
+        Inline::new([44; 32]),
+        recipient,
+    )
+    .unwrap();
+    pile.put::<SigningSignature, _>(signature).unwrap();
+    pile.insert_keyed_proof(&proof).unwrap();
+    let (leaf, _, _) = KeyedDerive::sign(
+        &signer,
+        derived.handle(),
+        SourceLocator::of(gone.data().raw),
+        gone.data(),
+    )
+    .unwrap();
+    pile.insert_keyed_derive(&leaf).unwrap();
+    pile.attach_keyed(&signer, attached.handle(), gone.data(), kept.data())
+        .unwrap();
+    pile.merge_keyed(
+        &signer,
+        old.handle(),
+        std::array::from_fn(|i| Inline::new([i as u8; 32])),
+        gone.data(),
+    )
+    .unwrap();
+    pile.close().unwrap();
+
+    for selector in [
+        None,
+        Some("drop-me".to_string()),
+        Some(hex::encode(old.handle().raw)),
+    ] {
+        let sub = tempdir().unwrap();
+        let into = sub.path().join("kept.pile");
+        let diff = sub.path().join("diff.pile");
+        let mut cmd = compact(&source, &into, &diff, None, false);
+        if let Some(name) = &selector {
+            cmd.arg("--drop-collection").arg(name);
+        }
+        let report = if selector.is_some() {
+            "keyed collection frames: 5 (1536 bytes) -> 1 (256 bytes)"
+        } else {
+            "keyed collection frames: 5 (1536 bytes) -> 5 (1536 bytes)"
+        };
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains(report));
+        check(&source, &into, &diff, None).assert().success();
+        for (path, is_copy) in [(&into, true), (&diff, false)] {
+            let mut file = Pile::open(path).unwrap();
+            let snap = file.snapshot().unwrap();
+            let expected = usize::from(is_copy == selector.is_none());
+            assert_eq!(snap.keyed_commits(old.handle()).unwrap().len(), expected);
+            assert_eq!(
+                snap.keyed_derives(derived.handle()).unwrap().len(),
+                expected
+            );
+            assert_eq!(
+                snap.keyed_attaches(attached.handle()).unwrap().len(),
+                expected
+            );
+            assert_eq!(snap.keyed_merges(old.handle()).unwrap().len(), expected);
+            let grants = snap.keyed_proofs(old.handle().into()).unwrap();
+            assert_eq!(grants.len(), usize::from(is_copy));
+            if is_copy {
+                assert_eq!(grants[0].as_bytes(), proof.as_bytes());
+                grants[0].verify_signatures(&snap).unwrap();
+            }
+            let remaining = snap.keyed_commits(live.handle()).unwrap();
+            assert_eq!(remaining.len(), usize::from(is_copy));
+            if is_copy {
+                assert_eq!(remaining[0].to_bytes(), kept.to_bytes());
+                remaining[0].verify(&snap).unwrap();
+                let _: Blob<UTF8String> = snap.get(shared).unwrap();
+                let _: Blob<SimpleArchive> = snap.get(kept.metadata()).unwrap();
+            }
+            drop(snap);
+            file.close().unwrap();
+        }
+    }
+}

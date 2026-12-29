@@ -101,10 +101,10 @@ GC never deletes the historical frames.
 
 ## Keyed successor records
 
-Native keyed COMMIT and AUTH frames remain physically opaque to the retained
-Pile copier. Its existing conservative rule preserves each distinct frame
-and every resident blob. This includes detached key/signature blobs and
-proof operands, even when a claim lacks enough exact-resource WRITE shares.
+Plain retained copying preserves each distinct keyed frame and every
+resident blob. Explicit collection exclusion recognises keyed collection
+records (see below). AUTH frames always stay with the copy, along
+with their detached key/signature blobs and proof operands, even when a claim lacks enough exact-resource WRITE shares.
 Yard reclamation and semantic reframe still refuse these opaque frames; this
 is not a production migration path.
 
@@ -167,7 +167,7 @@ preflight refusal; it is a different operation from retained Pile copying.
 
 A retained rewrite can also leave collection-algebra frames behind.
 `PileFile::rewrite_retained_into_filtered` asks a `CollectionFrameFilter`
-about every COMMIT, MERGE and DERIVE frame it would carry, in every encoding
+about every COMMIT, MERGE, ATTACH and DERIVE frame it would carry, in every encoding
 the pile still recognises, before drained generations and supersession apply.
 A frame a concatenated pile holds twice is considered once. Its retention
 follows what it carries: a frame left behind roots nothing, a carried legacy
@@ -191,7 +191,7 @@ evaluating a stateful filter or walking the blob closure again. Later source
 appends are outside that prefix. Whole-file tools must still quiesce writers
 and check source length; this is a frozen observation, not a reusable recipe.
 The lattice v3 cutover (`trible-migrate SRC lattice-v3`) is this rewrite
-with only the roots its operator names: it drops every MERGE, since each host
+with only the roots its operator names: it drops legacy MERGEs, since each host
 folds and rebuilds only its own, the DERIVEs of mappings that became attached
 indexes or were deleted, and every blob only those reached, including the
 descriptor of a collection no kept record names unless a root keeps it.
@@ -213,6 +213,17 @@ resident blob. `--drop-drained` still applies its existing validation when
 combined. Neither mode retracts distributed assertions or revokes authority;
 normal synchronization can restore excluded records to a later replica.
 Retained proof evidence can still name an excluded collection.
+
+For keyed frames the filter uses the collection of a COMMIT or MERGE, the
+target of a DERIVE and the attached collection of an ATTACH. It checks the
+record layout and padding independently of signature admission. A carried
+keyed record roots its aligned fields, including detached signing blobs.
+Opaque frames with unknown kinds or invalid keyed bodies keep the sliding scan. Keyed
+AUTH proofs remain outside the collection filter. The legacy drain check
+alone never authorizes dropping keyed claims. Use explicit exclusion with
+`--dropped-into` to preserve the difference and check it with `pile subtract
+--check`. The two outputs together cover the original frames. Check the
+retained collections separately before using the smaller file on its own.
 
 ## Conservative Reachability
 

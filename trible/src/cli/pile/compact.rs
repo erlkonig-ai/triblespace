@@ -78,6 +78,8 @@ struct RecordCensus {
     current_wants: usize,
     retired_want_records: usize,
     retired_team_records: usize,
+    keyed: usize,
+    keyed_bytes: u64,
     opaque: usize,
     opaque_bytes: u64,
 }
@@ -111,6 +113,22 @@ fn census_records(path: &Path, mut records: PileRecords) -> Result<RecordCensus>
             PileRecordContent::RetiredPeerEvidenceV1
             | PileRecordContent::RetiredStoreScopeV1
             | PileRecordContent::RetiredArtifactOfferV1 => census.retired_team_records += 1,
+            PileRecordContent::Opaque {
+                kind:
+                    triblespace_core::repo::pile::OpaqueKind::Described(
+                        triblespace_core::capability::keyed::KEYED_CAPABILITY_PROOF_MAGIC,
+                    ),
+            } => census.capability_proofs += 1,
+            PileRecordContent::Opaque { .. }
+                if CollectionFrame::from_keyed_envelope(
+                    &records.bytes()[record.offset..record.offset + record.len],
+                )
+                .is_some() =>
+            {
+                census.keyed += 1;
+                census.keyed_bytes +=
+                    u64::try_from(record.len).context("frame length exceeds u64")?;
+            }
             PileRecordContent::Opaque { .. } => {
                 census.opaque += 1;
                 census.opaque_bytes +=
@@ -608,7 +626,7 @@ pub(super) fn run(request: Request) -> Result<()> {
     }
 
     println!(
-        "Compacted {} into {}:\n  bytes: {} -> {}\n  blob records: {} -> {}\n  collection records: {} -> {}\n  capability proofs: {} -> {}\n  retired capability proofs: {} -> {} (carried exactly)\n  current WANT records: {} -> {}\n  retired WANT log records: {} -> {} (dropped)\n  retired team records: {} -> {} (dropped)\n  frames of unknown kind: {} ({} bytes) -> {} ({} bytes) (carried exactly)\n  active wants: {}\n  active legacy pins: {}",
+        "Compacted {} into {}:\n  bytes: {} -> {}\n  blob records: {} -> {}\n  collection records: {} -> {}\n  capability proofs: {} -> {}\n  retired capability proofs: {} -> {} (carried exactly)\n  current WANT records: {} -> {}\n  retired WANT log records: {} -> {} (dropped)\n  retired team records: {} -> {} (dropped)\n  keyed collection frames: {} ({} bytes) -> {} ({} bytes)\n  frames of unknown kind: {} ({} bytes) -> {} ({} bytes) (carried exactly)\n  active wants: {}\n  active legacy pins: {}",
         source_path.display(),
         destination_path.display(),
         source_census.bytes,
@@ -627,6 +645,10 @@ pub(super) fn run(request: Request) -> Result<()> {
         destination_census.retired_want_records,
         source_census.retired_team_records,
         destination_census.retired_team_records,
+        source_census.keyed,
+        source_census.keyed_bytes,
+        destination_census.keyed,
+        destination_census.keyed_bytes,
         source_census.opaque,
         source_census.opaque_bytes,
         destination_census.opaque,

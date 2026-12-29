@@ -1,5 +1,6 @@
 //! Keyed publication and indexed replay. The keyed records use the native
-//! envelope and retain its conservative opaque-frame rewrite semantics.
+//! envelope. Explicit collection filters see keyed claims, while ordinary
+//! copying preserves the conservative opaque-frame semantics.
 
 use super::{
     envelope_blocks_for_prefixed_payload, mapped_frame, CollectionInsertError, InsertError,
@@ -347,7 +348,7 @@ impl PileFileSnapshot {
     }
 
     /// Every collection any record in this snapshot names, in handle order:
-    /// the legacy record index, keyed ATTACH frames and keyed foundations.
+    /// the legacy record index, keyed ATTACH and MERGE frames and keyed foundations.
     ///
     /// This is the operator's question "which collections does this pile
     /// name?", for listing and lookup. Naming is not trust: no frame is read
@@ -363,6 +364,7 @@ impl PileFileSnapshot {
     pub fn named_collections(&self) -> Vec<CollectionHandle> {
         let mut collections = self.mapping_collections();
         collections.extend(self.keyed_commit_collections());
+        collections.extend(self.resources_of(KeyedFrameKind::Merge));
         collections.into_iter().collect()
     }
 
@@ -420,14 +422,8 @@ impl PileFileSnapshot {
             let corrupt = || ReadError::CorruptPile {
                 valid_length: offset,
             };
-            if !has_minimal_span(body, N) {
-                return Err(corrupt());
-            }
-            let (record, padding) = body.split_at(N);
-            if padding.iter().any(|byte| *byte != 0) {
-                return Err(corrupt());
-            }
-            let value = decode(record.try_into().expect("fixed size")).map_err(|_| corrupt())?;
+            let record = canonical_record(body).ok_or_else(corrupt)?;
+            let value = decode(record).map_err(|_| corrupt())?;
             records.insert(
                 crate::collection::collection_record_fingerprint(record).raw(),
                 value,
@@ -771,6 +767,62 @@ impl PileFileSnapshot {
             return Some(Vec::new());
         }
         Some(self.blobs.difference(&before.blobs).into_prefixes().collect())
+    }
+}
+
+/// The same envelope check for indexed reads and physical selection.
+fn canonical_record<const N: usize>(body: &[u8]) -> Option<&[u8; N]> {
+    if !has_minimal_span(body, N) || body.get(N..)?.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    body[..N].try_into().ok()
+}
+
+impl super::CollectionFrame {
+    /// Identify a structurally valid keyed collection envelope, without
+    /// admitting its claim. Proofs and unfamiliar or malformed frames stay
+    /// outside the collection filter.
+    pub fn from_keyed_envelope(frame: &[u8]) -> Option<Self> {
+        use super::CollectionFrameRole::*;
+        let rest = frame.strip_prefix(&FRAME_MAGIC)?;
+        let blocks = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
+        if (blocks as usize).checked_mul(ENVELOPE_BLOCK_LEN)? != frame.len() {
+            return None;
+        }
+        let body = frame.get(FRAME_KIND_OFFSET..)?;
+        let kind: [u8; 32] = body.get(..32)?.try_into().ok()?;
+        let (role, collection) = match kind {
+            KIND_COLLECTION_KEYED_COMMIT => (
+                Commit,
+                KeyedCommit::from_bytes_trusted(canonical_record(body)?)
+                    .ok()?
+                    .collection(),
+            ),
+            KIND_COLLECTION_KEYED_DERIVE => (
+                Derive,
+                KeyedDerive::from_bytes_trusted(canonical_record(body)?)
+                    .ok()?
+                    .target(),
+            ),
+            KIND_COLLECTION_KEYED_ATTACH => (
+                Attach,
+                KeyedAttach::from_bytes_trusted(canonical_record(body)?)
+                    .ok()?
+                    .attached(),
+            ),
+            KIND_COLLECTION_KEYED_MERGE => (
+                Merge,
+                KeyedMerge::from_bytes_trusted(canonical_record(body)?)
+                    .ok()?
+                    .collection(),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            generation: super::CollectionFrameGeneration::Keyed,
+            role,
+            collection: Some(collection),
+        })
     }
 }
 

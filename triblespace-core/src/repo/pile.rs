@@ -6683,6 +6683,8 @@ pub struct RetainedRewritePlan {
 /// The encoding generation of one collection-algebra frame.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CollectionFrameGeneration {
+    /// A keyed COMMIT, MERGE, DERIVE or ATTACH with detached signing blobs.
+    Keyed,
     /// A current literal-prefix COMMIT, exact-eight MERGE, locator DERIVE, or ATTACH.
     Current,
     /// A signed equation under a kind lattice v2 retired: the binary MERGE
@@ -6729,7 +6731,7 @@ pub struct CollectionFrame {
 /// Decides which collection-algebra frames a retained rewrite carries.
 ///
 /// The rewrite asks once about every distinct frame it would carry: every
-/// current collection record, every retired v8/v9 equation, every legacy
+/// current or keyed collection record, every retired v8/v9 equation, every legacy
 /// header and every retired signed frame it crosses as opaque, before it
 /// applies drained generations or supersession. A frame repeated at a later
 /// offset (a pile made by concatenation) is asked about once. Frames of
@@ -7459,7 +7461,16 @@ impl PileFile {
                 // of it, at every offset, that name a resident blob.
                 FrameRetention::CarriedFrames => {
                     for (offset, len) in &selection.opaque_frames {
-                        for handle in frame_windows(mapped_frame(reader, *offset, *len)) {
+                        let frame = mapped_frame(reader, *offset, *len);
+                        // Every keyed field (including the kind, key and
+                        // signature handles) starts at a 32-byte boundary.
+                        // Preserve the sliding scan for everything else.
+                        let stride = if CollectionFrame::from_keyed_envelope(frame).is_some() {
+                            32
+                        } else {
+                            1
+                        };
+                        for handle in frame_windows(frame).step_by(stride) {
                             if resident(handle) {
                                 roots.retain_recursive(handle);
                             }
@@ -7864,7 +7875,11 @@ impl PileFile {
                 repeated_frames += 1;
                 continue;
             }
-            if let Some(stated) = retired_signed_collection_frame(frame) {
+            // Explicit selection includes keyed claims. The separate drain
+            // proof below only covers the legacy record grammar.
+            if let Some(stated) = CollectionFrame::from_keyed_envelope(frame)
+                .or_else(|| retired_signed_collection_frame(frame))
+            {
                 if !filter.carries(&stated) {
                     filtered_frames += 1;
                     continue;
@@ -10374,6 +10389,23 @@ mod tests {
         frame.resize(ENVELOPE_BLOCK_LEN, 0);
 
         let dir = tempfile::tempdir().unwrap();
+        // The physical filter needs a complete, canonical envelope. Matching
+        // bytes in a legacy frame or a longer future layout are not enough.
+        let stated = CollectionFrame::from_keyed_envelope(&frame).unwrap();
+        assert_eq!(stated.generation, CollectionFrameGeneration::Keyed);
+        assert_eq!(stated.role, CollectionFrameRole::Commit);
+        assert_eq!(stated.collection, Some(record.collection()));
+        let mut malformed = frame.clone();
+        malformed[0] ^= 1;
+        assert!(CollectionFrame::from_keyed_envelope(&malformed).is_none());
+        malformed.clone_from(&frame);
+        malformed[ENVELOPE_BLOCK_LEN - 1] = 1;
+        assert!(CollectionFrame::from_keyed_envelope(&malformed).is_none());
+        malformed.clone_from(&frame);
+        malformed.resize(2 * ENVELOPE_BLOCK_LEN, 0);
+        malformed[FRAME_MAGIC_LEN..FRAME_KIND_OFFSET].copy_from_slice(&2u32.to_le_bytes());
+        assert!(CollectionFrame::from_keyed_envelope(&malformed).is_none());
+
         let path = fresh_empty_pile_path(&dir, "keyed-commit-opaque.pile");
         let mut pile = Pile::open(&path).unwrap();
         let before = pile

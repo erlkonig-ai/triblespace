@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `trible pile compact --drop-collection` now selects keyed COMMIT, DERIVE,
+  ATTACH and MERGE records by collection and follows their resident descriptor
+  dependencies. The report counts keyed frames and bytes separately. Ordinary
+  compaction still preserves them and the exclusion never selects proof records.
+
 - A newly selected collection can start receiving from an invited peer as soon
   as it answers, even if the selector passed over it while waiting.
 

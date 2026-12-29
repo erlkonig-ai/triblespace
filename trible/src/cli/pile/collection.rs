@@ -1502,7 +1502,16 @@ pub(super) fn resolve_exclusions(
     snapshot: &PileSnapshot,
     references: &[String],
 ) -> Result<BTreeSet<CollectionHandle>> {
-    let rows = enumerate(snapshot)?;
+    // Only identities and descriptor edges matter here. Walk the replay
+    // index once, without decoding every claim to calculate unused counts.
+    let rows = enumerate_references(
+        snapshot,
+        snapshot
+            .named_collections()
+            .into_iter()
+            .map(|handle| (handle, Refs::default()))
+            .collect(),
+    );
     let mut excluded = references
         .iter()
         .map(|reference| {
