@@ -1,14 +1,22 @@
 //! One source-bound, shared RIBLT prefix per collection component.
 //!
 //! A generation owns an immutable native PATCH and a grow-only cell prefix in
-//! file-backed chunks ([`crate::riblt_store`]). Publication replaces only the
-//! latest Arc; running exchanges retain their old source and cells together.
-//! Growth never changes or moves an existing cell, and no configured budget
-//! caps it: exchanges bound it by [`cell_bound`] and the wire's u32 index
-//! domain. It scatters the exact frozen source into the new tail and keeps no
-//! second retained symbol/mapping inventory. Updates scatter native PATCH
-//! differences into one copy of at most [`INHERITED_CELLS`] of the already
-//! prepared prefix, including removals.
+//! file-backed chunks ([`crate::riblt_store`]). Growth never changes or moves
+//! an existing cell, and no configured budget caps it: exchanges bound it by
+//! [`cell_bound`] and the wire's u32 index domain. It scatters the exact
+//! immutable source into the new tail and keeps no second retained
+//! symbol/mapping inventory.
+//!
+//! The cells follow the latest snapshot; they do not mirror every snapshot.
+//! Publication scatters the native PATCH difference, removals included, into
+//! the whole prepared prefix of its predecessor. When no exchange holds a
+//! [`Lease`] on the predecessor, its cells move on and are updated in place:
+//! no chunk is copied and no prepared tail is dropped. While an exchange does
+//! hold one, the new generation shares the predecessor's chunks, and only a
+//! chunk the difference writes into is copied (and one a transport view
+//! still holds). A generation whose cells moved on prepares them again from
+//! its own source if anyone reads it later, so a lease steers cost, never
+//! correctness.
 //!
 //! Profile 1: exact 32-byte symbols; SipHash-2-4 over precisely those bytes (no
 //! Rust Hash length prefix), with the same u64 used as checksum and mapping
@@ -25,11 +33,14 @@
 //! removes only our own encoding and copies. noq may copy and coalesce small
 //! chunks into its send buffer and can retain larger owned chunks as they
 //! are (more than 1,452 bytes in noq 1.0.1: a whole 64-cell run of 3,648
-//! bytes), which keeps the mapped chunk alive until noq releases it; the
-//! frozen or copy-on-write chunk makes that longer lifetime sound. There is
+//! bytes), which keeps the mapped chunk alive until noq releases it; copy on
+//! write makes that longer lifetime sound, because a write into a chunk noq
+//! still holds copies the chunk first. There is
 //! no kernel zero-copy (sendfile): QUIC encrypts every packet in user space.
 
 use std::hash::Hasher;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use riblt::{CodedSymbol, HashKey, HashedSymbol, RandomMapping, Symbol};
@@ -49,14 +60,6 @@ pub(crate) const INITIAL_CELLS: usize = 1024;
 /// The last cell index a RIBLT_CELL frame can carry (its index is a u32).
 /// A structural limit of the wire format, not a tuning constant.
 pub(crate) const MAX_INDEX: usize = u32::MAX as usize;
-/// Prepared cells a new generation inherits from its predecessor: about 3.56
-/// MiB of file per component (57-byte frames; 3 MiB as 48-byte native
-/// records before the frames were cached), enough for differences of about
-/// 48,000 keys. Cells
-/// beyond it are prepared again by the session that needs them, in its own
-/// generation, and die with it; this bounds the copy every publication
-/// pays, never what a session may grow.
-pub(crate) const INHERITED_CELLS: usize = 65_536;
 /// Additive headroom of [`cell_bound`], covering the high relative overhead
 /// of peeling small differences.
 pub(crate) const CELL_HEADROOM: usize = 65_536;
@@ -221,6 +224,28 @@ pub(crate) struct Generation {
     source: Tree,
     key: HashKey,
     cells: Mutex<Records<CellFrame>>,
+    /// Live [`Lease`]s. Read only as a hint for what publication does with
+    /// these cells.
+    readers: AtomicUsize,
+}
+
+/// An exchange's claim on a generation while it reads cells from it. While
+/// one is held, the next publication shares this generation's chunks instead
+/// of moving them on, so the exchange keeps its prepared cells.
+pub(crate) struct Lease(Arc<Generation>);
+
+impl Deref for Lease {
+    type Target = Generation;
+
+    fn deref(&self) -> &Generation {
+        &self.0
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Generation {
@@ -245,12 +270,15 @@ impl Generation {
             if added.summary().leaf_count() == 0 && removed.summary().leaf_count() == 0 {
                 return Ok(old.clone());
             }
-            cells = old
-                .cells
-                .lock()
-                .map_err(|_| CacheError::Poisoned)?
-                .try_clone_prefix(INHERITED_CELLS)
-                .map_err(|_| CacheError::Storage)?;
+            let mut prepared = old.cells.lock().map_err(|_| CacheError::Poisoned)?;
+            // A lease taken after this check finds the cells gone and
+            // prepares them again from its own source: slower, still exact.
+            cells = if old.readers.load(Ordering::Relaxed) == 0 {
+                std::mem::take(&mut *prepared)
+            } else {
+                prepared.clone()
+            };
+            drop(prepared);
             scatter(&removed, &key, &mut cells, 0, -1)?;
             scatter(&added, &key, &mut cells, 0, 1)?;
         }
@@ -260,7 +288,21 @@ impl Generation {
             source,
             key,
             cells: Mutex::new(cells),
+            readers: AtomicUsize::new(0),
         }))
+    }
+
+    /// Test-only: the identity of each chunk mapping holding this
+    /// generation's prepared cells, in order.
+    #[cfg(test)]
+    pub(crate) fn chunk_ids(&self) -> Vec<usize> {
+        self.cells.lock().unwrap().chunk_ids()
+    }
+
+    /// Claim this generation for an exchange until the lease is dropped.
+    pub(crate) fn lease(self: Arc<Self>) -> Lease {
+        self.readers.fetch_add(1, Ordering::Relaxed);
+        Lease(self)
     }
 
     pub(crate) fn source(&self) -> &Tree {
@@ -309,7 +351,7 @@ impl Generation {
         self.prepare(&mut cells, start)?;
         let chunk_end = (start / crate::riblt_store::CHUNK + 1) * crate::riblt_store::CHUNK;
         let count = max.min(cells.len() - start).min(chunk_end - start);
-        cells.view(start, count).map_err(|_| CacheError::Storage)
+        Ok(cells.view(start, count))
     }
 
     /// Prepare the cells through `index`, in doubling steps.
@@ -325,24 +367,26 @@ impl Generation {
             .max(INITIAL_CELLS)
             .min(MAX_INDEX.saturating_add(1));
         let start = cells.len();
-        // A view may share the partial chunk this growth writes into.
-        cells.unshare(start).map_err(|_| CacheError::Storage)?;
-        cells.resize(length).map_err(|_| CacheError::Storage)?;
-        for index in start..length {
-            cells.set(
-                index,
-                &CellFrame {
-                    index: index as u32,
-                    cell: Cell::default(),
-                },
-            );
-        }
         // Failed growth must not publish a partial tail.
-        if let Err(error) = scatter(&self.source, &self.key, cells, start, 1) {
+        let grown = cells
+            .resize(length)
+            .and_then(|()| {
+                (start..length).try_for_each(|index| {
+                    cells.set(
+                        index,
+                        &CellFrame {
+                            index: index as u32,
+                            cell: Cell::default(),
+                        },
+                    )
+                })
+            })
+            .map_err(|_| CacheError::Storage)
+            .and_then(|()| scatter(&self.source, &self.key, cells, start, 1));
+        if grown.is_err() {
             cells.truncate(start);
-            return Err(error);
         }
-        Ok(())
+        grown
     }
 }
 
@@ -359,8 +403,13 @@ fn scatter(
     if offset >= end {
         return Ok(());
     }
-    let mut failed = false;
+    // The first failure stops every later write; the caller discards the
+    // partly scattered cells.
+    let mut failed = None;
     source.for_each_key(|bytes| {
+        if failed.is_some() {
+            return;
+        }
         let symbol = HashedSymbol::new_keyed(KeySymbol(bytes), key);
         let mut mapping = RandomMapping::new(symbol.mapping_seed);
         while mapping.last_index() < end {
@@ -368,21 +417,20 @@ fn scatter(
             if index >= offset {
                 let mut frame = cells.get(index).expect("index below len");
                 let cell = &mut frame.cell;
-                if let Some(count) = cell.count.checked_add(direction) {
-                    cell.symbol = cell.symbol.xor(&symbol.symbol);
-                    cell.hash ^= symbol.hash;
-                    cell.count = count;
-                    cells.set(index, &frame);
-                } else {
-                    failed = true;
+                let Some(count) = cell.count.checked_add(direction) else {
+                    failed = Some(CacheError::CountOverflow);
+                    return;
+                };
+                cell.symbol = cell.symbol.xor(&symbol.symbol);
+                cell.hash ^= symbol.hash;
+                cell.count = count;
+                if cells.set(index, &frame).is_err() {
+                    failed = Some(CacheError::Storage);
+                    return;
                 }
             }
             mapping.next_index();
         }
     });
-    if failed {
-        Err(CacheError::CountOverflow)
-    } else {
-        Ok(())
-    }
+    failed.map_or(Ok(()), Err)
 }

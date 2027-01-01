@@ -71,7 +71,7 @@ use crate::host::{CollectionSnapshot, StoreSnapshot};
 use crate::patch_repair::PatchSummary;
 use crate::protocol::RawHash;
 use crate::riblt_cache::{
-    CELL_FRAME_BYTES, CacheError, Cell, CellFrame, Generation, KeySymbol, MAX_INDEX, cell_bound,
+    CELL_FRAME_BYTES, CacheError, Cell, CellFrame, KeySymbol, Lease, MAX_INDEX, cell_bound,
 };
 use crate::riblt_decode::{DecodeError, ResidualDecoder};
 use crate::riblt_resume::ResumeCache;
@@ -639,7 +639,7 @@ pub(crate) struct Exchange<R> {
 /// only its recovered windows: the fetch/landing and peer-FIN stages have no
 /// frame deadline, so they must not pin per-cell state.
 struct Riblt {
-    cache: Option<Arc<Generation>>,
+    cache: Option<Lease>,
     decoder: ResidualDecoder,
     generated: usize,
     written: usize,
@@ -784,7 +784,7 @@ impl<R: BlobStoreGet + Clone> Exchange<R> {
         pinned: Arc<CollectionSnapshot>,
     ) -> Self {
         assert_ne!(kind, WalkKind::Authorization, "grant walks are Prefix only");
-        let cache = pinned.cache(kind);
+        let cache = pinned.cache(kind).lease();
         let profile = cache.key();
         let mut exchange = Self::start(collection, kind, pinned, None, true, true);
         // Full component, never the per-neighbour agreement difference G.

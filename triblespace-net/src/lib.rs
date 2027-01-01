@@ -49,6 +49,8 @@ pub mod recon;
 pub mod reconcile;
 pub(crate) mod riblt_cache;
 #[cfg(test)]
+mod riblt_cache_bench;
+#[cfg(test)]
 mod riblt_cache_tests;
 pub(crate) mod riblt_decode;
 #[cfg(test)]

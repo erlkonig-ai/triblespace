@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A cached RIBLT cell prefix follows the latest snapshot instead of being
+  copied for each one. Publishing a changed component scatters its difference
+  into the whole prepared prefix of its predecessor. When no exchange leases
+  that predecessor, its cells move on and are updated in place: no chunk is
+  copied and nothing past the old 65,536-cell inheritance cap is dropped and
+  prepared again. While an exchange does read it, the new generation shares
+  its chunks and copies only the ones the difference writes into (and one a
+  transport view still holds). Chunks are shared by reference count instead
+  of being frozen read-only, so a view no longer costs an `mprotect`. A
+  generation whose cells moved on prepares them again from its own source if
+  it is read later. The latest generation now keeps every cell it has
+  prepared, bounded by the largest exchange the process has run for that
+  component. `INHERITED_CELLS` is gone.
+
 - `Peer::subscribe_snapshots()` exposes the peer's latest frozen backing-store
   snapshot. Subscribers can retain earlier snapshots while refresh and
   incoming landing publish newer ones. Shutdown ends the stream.

@@ -224,7 +224,9 @@ impl ResidualDecoder {
         while let Some(index) = self.ready.pop_front() {
             let mut row = self.rows.get(index).expect("queued rows exist");
             row.queued = false;
-            self.rows.set(index, &row);
+            self.rows
+                .set(index, &row)
+                .map_err(|_| DecodeError::Storage)?;
             let cell = row.cell;
             // Another peel can invalidate a queued candidate before this turn.
             if !cell.is_pure_with_key(Some(&self.key)) {
@@ -252,7 +254,9 @@ impl ResidualDecoder {
                 apply(&mut row.cell, &symbol, if remote { -1 } else { 1 })?;
                 self.zeros += usize::from(zero(&row.cell));
                 self.enqueue(mapped, &mut row);
-                self.rows.set(mapped, &row);
+                self.rows
+                    .set(mapped, &row)
+                    .map_err(|_| DecodeError::Storage)?;
                 mapping.next_index();
             }
             let window = if remote {

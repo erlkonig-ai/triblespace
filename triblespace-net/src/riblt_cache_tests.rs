@@ -13,8 +13,7 @@ use triblespace_core::repo::{SnapshotSource, StoreChanges, StoreSnapshot as _};
 use crate::exchange::Tree;
 use crate::host::StoreSnapshot;
 use crate::riblt_cache::{
-    CELL_FRAME_BYTES, CacheError, Cell, Generation, INHERITED_CELLS, INITIAL_CELLS, KeySymbol,
-    MAX_INDEX,
+    CELL_FRAME_BYTES, CacheError, Cell, Generation, INITIAL_CELLS, KeySymbol, MAX_INDEX,
 };
 use crate::riblt_store::CHUNK;
 use crate::walk::WalkKind;
@@ -161,6 +160,8 @@ fn riblt_cache_concurrent_growth_and_advance_never_mix_generations() {
     let old =
         Generation::advance(collection, WalkKind::References, references(0..64), None).unwrap();
     old.cell(0).unwrap();
+    // The readers are exchanges: their lease keeps the old cells theirs.
+    let lease = old.clone().lease();
     let barrier = Arc::new(Barrier::new(4));
     let readers: Vec<_> = [2047, 4095, 8191]
         .into_iter()
@@ -184,6 +185,7 @@ fn riblt_cache_concurrent_growth_and_advance_never_mix_generations() {
     for reader in readers {
         reader.join().unwrap();
     }
+    drop(lease);
     assert_eq!(old.prepared().unwrap(), 8192);
     assert_ne!(old.summary(), next.summary());
     exact_prefix(&old, 8192);
@@ -236,12 +238,15 @@ fn riblt_cache_grows_past_the_retired_cell_budget_in_file_backed_chunks() {
         same_cell(&generation.cell(index).unwrap(), cell, index);
     }
     exact_prefix(&generation, retired + 1);
-    // An edit inherits at most INHERITED_CELLS cells, keeps the old lease
-    // whole, and prepares the rest again, exactly, only when asked.
+    // An edit keeps every prepared cell. Nobody leases the old generation,
+    // so its cells move on and are updated in place: nothing is copied, and
+    // nothing has to be prepared again. The old one rebuilds from its own
+    // source when read.
     let Tree::References(mut edited) = generation.source().clone() else {
         unreachable!()
     };
     edited.insert(&Entry::new(&bytes(64)));
+    let copies = crate::riblt_store::chunk_copies();
     let next = Generation::advance(
         CollectionHandle::new([25; 32]),
         WalkKind::References,
@@ -249,16 +254,17 @@ fn riblt_cache_grows_past_the_retired_cell_budget_in_file_backed_chunks() {
         Some(&generation),
     )
     .unwrap();
-    assert_eq!(next.prepared().unwrap(), INHERITED_CELLS);
+    assert_eq!(crate::riblt_store::chunk_copies(), copies);
+    assert_eq!(next.prepared().unwrap(), retired * 2);
     assert_eq!(
         next.retained_bytes().unwrap(),
-        INHERITED_CELLS * CELL_FRAME_BYTES
+        retired * 2 / CHUNK * CHUNK * CELL_FRAME_BYTES
     );
-    assert_eq!(generation.prepared().unwrap(), retired * 2);
+    assert_eq!(generation.prepared().unwrap(), 0);
     exact_prefix(&next, retired + 1);
     assert_eq!(next.prepared().unwrap(), retired * 2);
     exact_prefix(&generation, 4096);
-    // A small prefix is inherited whole.
+    // A small prefix is kept whole too.
     let small = Generation::advance(
         CollectionHandle::new([26; 32]),
         WalkKind::References,
@@ -548,17 +554,20 @@ fn riblt_cache_bounded_cold_edit_growth_cost_receipt() {
     let latest =
         Generation::advance(collection, WalkKind::References, latest_source, Some(&old)).unwrap();
     let update = started.elapsed();
+    // Unleased, the old cells moved on: the edit updated them in place.
     let old_bytes = old.retained_bytes().unwrap();
     let update_bytes = latest.retained_bytes().unwrap();
+    assert_eq!(old.prepared().unwrap(), 0);
+    assert_eq!(latest.prepared().unwrap(), 65_536);
     let started = std::time::Instant::now();
     latest.cell(131_071).unwrap();
     let growth = started.elapsed();
-    assert_eq!(old.prepared().unwrap(), 65_536);
     assert_eq!(latest.prepared().unwrap(), 131_072);
-    assert!(old_bytes >= 65_536 * CELL_FRAME_BYTES);
+    assert_eq!(old_bytes, 0);
+    assert!(update_bytes >= 65_536 * CELL_FRAME_BYTES);
     assert!(latest.retained_bytes().unwrap() >= 131_072 * CELL_FRAME_BYTES);
     eprintln!(
-        "RIBLT_CACHE_COST sample=1 fixture_construction=excluded update_source=native_cow_32remove_32add source=raw_be_u64_zero24 old_keys=0..65536 latest_keys=32..65568 cell_bytes={} old_prepared={} latest_prepared={} leased_old_alloc={} latest_alloc_after_edit={} latest_alloc_after_growth={} cold_us={} edit_including_diff_clone_scatter_us={} growth_us={} old_root={:?} latest_root={:?}",
+        "RIBLT_CACHE_COST sample=1 fixture_construction=excluded update_source=native_cow_32remove_32add source=raw_be_u64_zero24 old_keys=0..65536 latest_keys=32..65568 cell_bytes={} old_prepared={} latest_prepared={} unleased_old_alloc={} latest_alloc_after_edit={} latest_alloc_after_growth={} cold_us={} edit_including_diff_scatter_us={} growth_us={} old_root={:?} latest_root={:?}",
         CELL_FRAME_BYTES,
         old.prepared().unwrap(),
         latest.prepared().unwrap(),
@@ -743,4 +752,359 @@ fn riblt_cache_views_never_change_as_the_cache_grows_or_advances() {
     drop(next);
     assert_eq!(&full[..], &full_bytes[..]);
     assert_eq!(&partial[..], &partial_bytes[..]);
+}
+
+/// The chunks a difference writes into, below `prepared`: where the
+/// upstream mapping sends each changed key under the generation's key.
+fn touched_chunks(key: &riblt::HashKey, changed: &[u64], prepared: usize) -> Vec<usize> {
+    let mut chunks: Vec<usize> = changed
+        .iter()
+        .flat_map(|&number| {
+            let symbol = riblt::HashedSymbol::new_keyed(KeySymbol(bytes(number)), key);
+            let mut mapping = RandomMapping::new(symbol.mapping_seed);
+            let mut hit = Vec::new();
+            while mapping.last_index() < prepared {
+                hit.push(mapping.last_index() / CHUNK);
+                mapping.next_index();
+            }
+            hit
+        })
+        .collect();
+    chunks.sort_unstable();
+    chunks.dedup();
+    chunks
+}
+
+/// Every prepared cell, as frames and as cells, against the upstream encoder
+/// over the generation's own source.
+fn exact_frames(generation: &Generation) {
+    let prepared = generation.prepared().unwrap();
+    let mut encoder = upstream(generation);
+    let mut start = 0;
+    while start < prepared {
+        let frames = generation.frames(start, CHUNK).unwrap();
+        for (at, frame) in frames.chunks(CELL_FRAME_BYTES).enumerate() {
+            let index = start + at;
+            let expected = encoder.produce_next_coded_symbol();
+            assert_eq!(
+                frame,
+                &encoded_cell_frame(index, &expected)[..],
+                "frame {index}"
+            );
+            same_cell(&generation.cell(index).unwrap(), &expected, index);
+        }
+        start += frames.len() / CELL_FRAME_BYTES;
+    }
+    assert_eq!(
+        generation.prepared().unwrap(),
+        prepared,
+        "checking grew nothing"
+    );
+}
+
+#[test]
+fn riblt_cache_an_unleased_edit_updates_every_prepared_chunk_in_place() {
+    let collection = CollectionHandle::new([30; 32]);
+    let old =
+        Generation::advance(collection, WalkKind::References, references(0..500), None).unwrap();
+    old.cell(3 * CHUNK).unwrap();
+    assert_eq!(old.prepared().unwrap(), 4 * CHUNK);
+    let before = old.chunk_ids();
+    let copies = crate::riblt_store::chunk_copies();
+    let next = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(3..505),
+        Some(&old),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::riblt_store::chunk_copies(),
+        copies,
+        "no chunk copied"
+    );
+    assert_eq!(
+        next.chunk_ids(),
+        before,
+        "the same mappings, updated in place"
+    );
+    assert_eq!(next.prepared().unwrap(), 4 * CHUNK, "no tail dropped");
+    assert_eq!(old.prepared().unwrap(), 0, "the old cells moved on");
+    exact_frames(&next);
+    // The old generation still answers for its own source, prepared again.
+    exact_prefix(&old, CHUNK + 1);
+}
+
+#[test]
+fn riblt_cache_a_leased_edit_copies_only_the_chunks_its_difference_touches() {
+    let collection = CollectionHandle::new([31; 32]);
+    let old =
+        Generation::advance(collection, WalkKind::References, references(0..500), None).unwrap();
+    old.cell(7 * CHUNK).unwrap();
+    let prepared = old.prepared().unwrap();
+    assert_eq!(prepared, 8 * CHUNK);
+    let lease = old.clone().lease();
+    let before = old.chunk_ids();
+    // One removal and one insertion.
+    let touched = touched_chunks(&old.key(), &[0, 500], prepared);
+    assert!(
+        touched.len() < before.len(),
+        "a small edit leaves some chunks alone"
+    );
+    let copies = crate::riblt_store::chunk_copies();
+    let next = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(1..501),
+        Some(&old),
+    )
+    .unwrap();
+    assert_eq!(crate::riblt_store::chunk_copies() - copies, touched.len());
+    let after = next.chunk_ids();
+    for (chunk, (was, is)) in before.iter().zip(&after).enumerate() {
+        assert_eq!(
+            was == is,
+            !touched.contains(&chunk),
+            "chunk {chunk} shared iff untouched"
+        );
+    }
+    assert_eq!(old.chunk_ids(), before, "the reader keeps its own cells");
+    exact_frames(&old);
+    exact_frames(&next);
+    drop(lease);
+}
+
+#[test]
+fn riblt_cache_edits_and_growth_across_partial_chunks_match_upstream() {
+    let collection = CollectionHandle::new([32; 32]);
+    let old =
+        Generation::advance(collection, WalkKind::References, references(0..64), None).unwrap();
+    // INITIAL_CELLS of the first chunk, viewed, and leased by a reader.
+    let view = old.frames(INITIAL_CELLS - 8, 8).unwrap();
+    let viewed = view.to_vec();
+    let lease = old.clone().lease();
+    let next = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(8..72),
+        Some(&old),
+    )
+    .unwrap();
+    assert_eq!(next.prepared().unwrap(), INITIAL_CELLS);
+    // Both grow across the chunk boundary, each from its own source.
+    next.cell(2 * CHUNK).unwrap();
+    old.cell(CHUNK + 5).unwrap();
+    assert_eq!(&view[..], &viewed[..]);
+    exact_frames(&old);
+    exact_frames(&next);
+    // An unleased edit of the grown head, then growth of the partial tail.
+    drop(lease);
+    let last = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(9..80),
+        Some(&next),
+    )
+    .unwrap();
+    assert_eq!(last.prepared().unwrap(), 4 * CHUNK);
+    last.cell(5 * CHUNK).unwrap();
+    exact_frames(&last);
+    assert_eq!(&view[..], &viewed[..]);
+}
+
+#[test]
+fn riblt_cache_random_edits_growth_leases_and_views_match_full_recomputation() {
+    // A deterministic walk: edits of the latest generation, growth of the
+    // latest or of a leased older one, views kept and dropped. After every
+    // step each live generation equals a full upstream recomputation of its
+    // own source, and every kept view still holds the bytes it was given.
+    let collection = CollectionHandle::new([33; 32]);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = move |n: u64| {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % n
+    };
+    // Growth targets past a generation's own prepared end, landing on and
+    // around chunk boundaries; at most eight chunks.
+    let offsets = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK + 7];
+    let target = |prepared: usize, pick: u64| {
+        (prepared + offsets[pick as usize % offsets.len()]).min(8 * CHUNK - 1)
+    };
+    let mut members: Vec<u64> = (0..120).collect();
+    let mut latest = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(members.clone()),
+        None,
+    )
+    .unwrap();
+    let mut leases: Vec<crate::riblt_cache::Lease> = Vec::new();
+    let mut views: Vec<(anybytes::Bytes, Vec<u8>)> = Vec::new();
+    let mut next_member = 1_000;
+    // Witnesses that the walk exercised what it claims to.
+    let (mut leased_edits, mut old_growth, mut checked_views) = (0, 0, 0);
+    let mut most_prepared = 0;
+    for step in 0..60 {
+        match random(6) {
+            0 | 1 => {
+                if random(2) == 0 {
+                    leases.push(latest.clone().lease());
+                }
+                leased_edits += usize::from(!leases.is_empty());
+                for _ in 0..=random(12) {
+                    if random(2) == 0 && !members.is_empty() {
+                        members.swap_remove(random(members.len() as u64) as usize);
+                    } else {
+                        members.push(next_member);
+                        next_member += 1;
+                    }
+                }
+                latest = Generation::advance(
+                    collection,
+                    WalkKind::References,
+                    references(members.clone()),
+                    Some(&latest),
+                )
+                .unwrap();
+            }
+            2 | 3 => {
+                let pick = random(u64::MAX);
+                match leases.len() {
+                    0 => latest
+                        .cell(target(latest.prepared().unwrap(), pick))
+                        .unwrap(),
+                    n => {
+                        let lease = &leases[random(n as u64) as usize];
+                        let index = target(lease.prepared().unwrap(), pick);
+                        old_growth += usize::from(
+                            !std::ptr::eq::<Generation>(&**lease, &*latest)
+                                && lease.prepared().unwrap() <= index,
+                        );
+                        lease.cell(index).unwrap()
+                    }
+                };
+            }
+            4 => {
+                let generation: &Generation = match leases.len() {
+                    0 => &latest,
+                    n => &leases[random(n as u64) as usize],
+                };
+                let prepared = generation.prepared().unwrap().max(1);
+                let frames = generation
+                    .frames(random(prepared as u64) as usize, 64)
+                    .unwrap();
+                views.push((frames.clone(), frames.to_vec()));
+            }
+            _ => {
+                if !leases.is_empty() && random(2) == 0 {
+                    leases.swap_remove(random(leases.len() as u64) as usize);
+                } else if !views.is_empty() {
+                    views.swap_remove(random(views.len() as u64) as usize);
+                }
+            }
+        }
+        for lease in &leases {
+            exact_frames(lease);
+            most_prepared = most_prepared.max(lease.prepared().unwrap());
+        }
+        exact_frames(&latest);
+        most_prepared = most_prepared.max(latest.prepared().unwrap());
+        for (view, bytes) in &views {
+            assert_eq!(&view[..], &bytes[..], "a view changed at step {step}");
+            checked_views += 1;
+        }
+    }
+    eprintln!(
+        "RIBLT_WALK leased_edits={leased_edits} old_growth={old_growth} view_checks={checked_views} most_prepared={most_prepared}"
+    );
+    assert!(
+        leased_edits > 0 && old_growth > 0 && checked_views > 0 && most_prepared > 2 * CHUNK,
+        "leased edits {leased_edits}, old growth {old_growth}, view checks {checked_views}, most prepared {most_prepared}"
+    );
+}
+
+#[test]
+fn riblt_cache_a_failed_copy_publishes_nothing_and_readers_stay_exact() {
+    let collection = CollectionHandle::new([34; 32]);
+    let old =
+        Generation::advance(collection, WalkKind::References, references(0..200), None).unwrap();
+    old.cell(CHUNK).unwrap();
+    let lease = old.clone().lease();
+    let before = old.chunk_ids();
+    // Leased: the new generation must copy what it writes, and cannot.
+    crate::riblt_store::fail_chunks_after(Some(0));
+    let failed = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(1..201),
+        Some(&old),
+    );
+    crate::riblt_store::fail_chunks_after(None);
+    assert_eq!(failed.err(), Some(CacheError::Storage));
+    assert_eq!(old.chunk_ids(), before, "the reader's cells are untouched");
+    exact_frames(&old);
+    drop(lease);
+    // Unleased but viewed: the cells move on, the viewed chunk must be copied
+    // and cannot. Nothing is published; the old generation prepares its
+    // cells again, and the view keeps its bytes.
+    let view = old.frames(0, 64).unwrap();
+    let viewed = view.to_vec();
+    crate::riblt_store::fail_chunks_after(Some(0));
+    let failed = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(1..201),
+        Some(&old),
+    );
+    crate::riblt_store::fail_chunks_after(None);
+    assert_eq!(failed.err(), Some(CacheError::Storage));
+    exact_prefix(&old, CHUNK + 1);
+    assert_eq!(&view[..], &viewed[..]);
+    let next = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(1..201),
+        Some(&old),
+    )
+    .unwrap();
+    exact_frames(&next);
+}
+
+#[test]
+fn riblt_cache_dropping_generations_leases_and_views_unmaps_every_chunk() {
+    let live = crate::riblt_store::live_chunks();
+    let collection = CollectionHandle::new([35; 32]);
+    let old =
+        Generation::advance(collection, WalkKind::References, references(0..300), None).unwrap();
+    old.cell(2 * CHUNK).unwrap();
+    assert_eq!(crate::riblt_store::live_chunks() - live, 4);
+    let view = old.frames(CHUNK, 64).unwrap();
+    let lease = old.clone().lease();
+    let next = Generation::advance(
+        collection,
+        WalkKind::References,
+        references(1..301),
+        Some(&old),
+    )
+    .unwrap();
+    let copied = next
+        .chunk_ids()
+        .iter()
+        .zip(old.chunk_ids())
+        .filter(|(is, was)| **is != *was)
+        .count() as isize;
+    assert_eq!(crate::riblt_store::live_chunks() - live, 4 + copied);
+    drop(lease);
+    drop(old);
+    drop(next);
+    assert_eq!(
+        crate::riblt_store::live_chunks() - live,
+        1,
+        "only the viewed chunk"
+    );
+    drop(view);
+    assert_eq!(crate::riblt_store::live_chunks(), live);
 }
