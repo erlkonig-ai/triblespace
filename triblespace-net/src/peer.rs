@@ -442,6 +442,30 @@ where
         self.sender.clear_snapshot();
         publication.last_store_snapshot = None;
     }
+
+    /// Observe the store and publish a serving snapshot if anything it is
+    /// built from changed: appends made elsewhere, or held sets the
+    /// held-set thread published. Only a peer that serves reobserves: a
+    /// leech or a peer that never refreshed publishes nothing.
+    fn reobserve(&self) {
+        if self.sender.current_snapshot().is_none() {
+            return;
+        }
+        let mut publication = self.publication.lock().expect("publication mutex");
+        let mut guard = self.store.lock().expect("store mutex");
+        let Some(store) = guard.as_mut() else {
+            return;
+        };
+        let snapshot = self.latest.advance(store);
+        drop(guard);
+        let published = snapshot
+            .map_err(anyhow::Error::new)
+            .and_then(|snapshot| self.publish(&mut publication, snapshot, false));
+        if let Err(error) = published {
+            tracing::warn!(%error, "collection serving snapshot unavailable");
+            self.withdraw(&mut publication);
+        }
+    }
 }
 
 /// The landing task's handle on a peer: it lands into the peer's store and
@@ -493,27 +517,8 @@ where
     }
 
     fn reobserve(&self) {
-        let Some(serving) = self.0.upgrade() else {
-            return;
-        };
-        // Only a peer that serves reobserves: a leech or a peer that never
-        // refreshed publishes nothing.
-        if serving.sender.current_snapshot().is_none() {
-            return;
-        }
-        let mut publication = serving.publication.lock().expect("publication mutex");
-        let mut guard = serving.store.lock().expect("store mutex");
-        let Some(store) = guard.as_mut() else {
-            return;
-        };
-        let snapshot = serving.latest.advance(store);
-        drop(guard);
-        let published = snapshot
-            .map_err(anyhow::Error::new)
-            .and_then(|snapshot| serving.publish(&mut publication, snapshot, false));
-        if let Err(error) = published {
-            tracing::warn!(%error, "collection serving snapshot unavailable");
-            serving.withdraw(&mut publication);
+        if let Some(serving) = self.0.upgrade() {
+            serving.reobserve();
         }
     }
 }
@@ -823,7 +828,10 @@ where
     /// held-set thread: a collection's first closure is computed there and
     /// published once whole (until then its held set is unknown, and its
     /// references tree is not exchanged), and neither landing nor this call
-    /// waits for it. The thread ends once the store is gone.
+    /// waits for it. Whenever it publishes held sets, it observes the store
+    /// and publishes a serving snapshot, so a grown held set is exchanged at
+    /// once; a step that publishes nothing observes nothing. The thread ends
+    /// once the store is gone.
     ///
     /// That thread is the only one that reads for the held sets (a store
     /// snapshot reads no blob for them), and only it repairs what it reads
@@ -849,6 +857,7 @@ where
             let work = self.store().drive_held();
             if let Some(mut work) = work {
                 let fetch = self.held_repair();
+                let serving = Arc::downgrade(&self.serving);
                 // A thread that cannot start drops the work; the queue waits
                 // for the next driver, and the held sets stay unknown.
                 let spawned =
@@ -859,7 +868,22 @@ where
                             // index while it reads, so it is the one that may
                             // wait for a fetch and land what it fetched.
                             repair::Repair::install(fetch);
-                            while work.step(HELD_STEP, HELD_IDLE) {}
+                            // What it publishes is served at once: the
+                            // references tree of a new commit's blobs is
+                            // exchanged when it moves, not at the landing
+                            // task's next reobservation. A step that
+                            // published nothing observes nothing.
+                            let mut published = work.published();
+                            while work.step(HELD_STEP, HELD_IDLE) {
+                                let now = work.published();
+                                if now != published {
+                                    published = now;
+                                    match serving.upgrade() {
+                                        Some(serving) => serving.reobserve(),
+                                        None => break,
+                                    }
+                                }
+                            }
                         });
                 match spawned {
                     Ok(_) => self.held_driven = true,

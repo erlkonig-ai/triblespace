@@ -288,21 +288,35 @@ trait Drive: Send + Sync {
     fn wait(&self, timeout: Duration);
     /// The work is gone; another may drive the index.
     fn undrive(&self);
+    /// The generation of the held sets last published.
+    fn published(&self) -> u64;
 }
 
 impl HeldWork {
     /// Compute for about `budget`, or, when there is nothing to do, wait up
     /// to `idle` for work. `false` once the store is gone. The budget is
     /// checked between steps only: a blob read or a judgement of proofs in
-    /// progress finishes first; the index is not held meanwhile.
+    /// progress finishes first; the index is not held meanwhile. A step
+    /// that published held sets returns without waiting, so its driver can
+    /// serve them at once ([`Self::published`]).
     pub fn step(&mut self, budget: Duration, idle: Duration) -> bool {
         let Some(index) = self.0.upgrade() else {
             return false;
         };
-        if !index.advance(budget) {
+        let published = index.published();
+        if !index.advance(budget) && index.published() == published {
             index.wait(idle);
         }
         true
+    }
+
+    /// The generation of the held sets the index last published, `None`
+    /// once the store is gone. It moves whenever a snapshot taken now could
+    /// see held sets that an earlier one could not, so a driver that
+    /// compares it across a [`Self::step`] knows when the store has news to
+    /// observe; an unchanged generation is no news.
+    pub fn published(&self) -> Option<u64> {
+        self.0.upgrade().map(|index| index.published())
     }
 
     /// Compute until nothing can run, without waiting for more: the whole
@@ -1530,6 +1544,10 @@ impl<T: HeldSource + Send> Drive for HeldIndex<T> {
 
     fn undrive(&self) {
         self.lock().driven = false;
+    }
+
+    fn published(&self) -> u64 {
+        self.lock_driver().generation
     }
 }
 

@@ -1853,7 +1853,7 @@ pub(crate) async fn run<T: Transport, S: Service, R>(
     let mut tick = tokio::time::interval(PEERING_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-        schedules.observe(schedule::roots(&snapshot), crate::clock::mono_now());
+        schedules.observe(schedule::trees(&snapshot), crate::clock::mono_now());
         peerings.observe(snapshot.clone());
         sink.apply(grants.observe(snapshot));
     }
@@ -1887,7 +1887,7 @@ pub(crate) async fn run<T: Transport, S: Service, R>(
                 // A withdrawn observation is not an unselection; the next
                 // one is compared with the last one seen.
                 if let Some(snapshot) = snapshots.borrow_and_update().clone() {
-                    schedules.observe(schedule::roots(&snapshot), crate::clock::mono_now());
+                    schedules.observe(schedule::trees(&snapshot), crate::clock::mono_now());
                     peerings.observe(snapshot.clone());
                     sink.apply(grants.observe(snapshot));
                 }
@@ -1906,8 +1906,11 @@ pub(crate) async fn run<T: Transport, S: Service, R>(
             () = retry_due => sink.apply(grants.retry(crate::clock::mono_now())),
             () = repeat_due => grants.repeat(crate::clock::mono_now()),
             () = push_due => {
-                for (peer, collection, kind) in schedules.poll(crate::clock::mono_now()) {
-                    walks.open(peer, collection, kind);
+                for (peer, collection, kind, why) in schedules.poll(crate::clock::mono_now()) {
+                    match why {
+                        schedule::Why::Repair => walks.open(peer, collection, kind),
+                        schedule::Why::Change => walks.offer(peer, collection, kind),
+                    }
                 }
             }
             Some((peer, connected)) = dialled.recv() => peerings.dialled(peer, connected),

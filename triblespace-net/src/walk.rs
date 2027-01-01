@@ -258,9 +258,21 @@ pub(crate) struct Walks<R> {
     /// Connection-scoped sound common-held keys: prior acknowledged base
     /// plus both completed deltas, possibly ahead of lagging physical pins.
     agreed: PATCH<65, IdentitySchema, Agreement>,
+    /// The summary of the tree each neighbour last confirmed holding, on the
+    /// connection it confirmed on: every confirmed exchange, whichever walk,
+    /// so a change is offered to nobody that already holds exactly it
+    /// ([`Walks::holds`]). No base for any walk: an observation only.
+    confirmed: PATCH<65, IdentitySchema, Confirmed>,
     /// Peer cell prefixes kept for resuming cut-off cached RIBLT exchanges,
     /// keyed by profile and peer root, never by peer.
     resume: Arc<crate::riblt_resume::ResumeCache>,
+}
+
+/// What a neighbour confirmed holding of one tree, on one connection.
+#[derive(Clone, Copy)]
+struct Confirmed {
+    connection: u64,
+    summary: PatchSummary,
 }
 
 /// A Prefix base belongs only to the connection that confirmed it. A
@@ -290,6 +302,7 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             snapshot: None,
             selected: PATCH::new(),
             agreed: PATCH::new(),
+            confirmed: PATCH::new(),
             resume: crate::riblt_resume::ResumeCache::new(crate::riblt_resume::RESUME_BUDGET_BYTES),
         }
     }
@@ -482,8 +495,16 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
         }
         let Some(agreed) = ended.agreed else {
             self.agreed.remove(&key);
+            self.confirmed.remove(&key);
             return false;
         };
+        self.confirmed.replace(&Entry::with_value(
+            &key,
+            Confirmed {
+                connection,
+                summary: agreed.summary(),
+            },
+        ));
         let current = match kind {
             WalkKind::Authorization => self
                 .grant_pin(connection, peer, collection)
@@ -524,6 +545,21 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             .collect::<Vec<_>>();
         for key in dropped {
             self.agreed.remove(&key);
+        }
+        let dropped = self
+            .confirmed
+            .iter()
+            .filter(|key| {
+                key[..32] == peer
+                    && self
+                        .confirmed
+                        .get(key)
+                        .is_some_and(|confirmed| confirmed.connection == connection)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        for key in dropped {
+            self.confirmed.remove(&key);
         }
     }
 
@@ -566,9 +602,42 @@ impl<R: BlobStoreGet + Clone> Walks<R> {
             for key in forgotten {
                 self.agreed.remove(&key);
             }
+            let forgotten = self
+                .confirmed
+                .iter()
+                .filter(|key| dropped.contains(&key[32..64]))
+                .copied()
+                .collect::<Vec<_>>();
+            for key in forgotten {
+                self.confirmed.remove(&key);
+            }
         }
         self.selected = selected;
         self.snapshot = Some(snapshot);
+    }
+
+    /// Whether `peer` confirmed holding exactly C's current `kind` tree on
+    /// `connection`: the last exchange of it with the peer confirmed, and
+    /// the tree has not moved since. Offering the peer that tree again
+    /// would exchange nothing.
+    pub(crate) fn holds(
+        &self,
+        connection: u64,
+        peer: PeerId,
+        collection: CollectionHandle,
+        kind: WalkKind,
+    ) -> bool {
+        let Some(confirmed) = self
+            .confirmed
+            .get(&agreed_key(peer, collection.raw, kind))
+            .filter(|confirmed| confirmed.connection == connection)
+            .copied()
+        else {
+            return false;
+        };
+        self.exchangeable(collection, kind).is_some_and(|current| {
+            Tree::pinned(kind, current.repair()).summary() == confirmed.summary
+        })
     }
 
     fn local(&self, collection: CollectionHandle) -> Option<Arc<CollectionSnapshot>> {
@@ -1044,6 +1113,17 @@ impl WalksHandle {
         });
     }
 
+    /// Offer `peer` a change of C's `kind` tree: open an exchange of it,
+    /// unless the peer already confirmed holding exactly the current tree
+    /// on its current connection.
+    pub(crate) fn offer(&self, peer: PeerId, collection: CollectionHandle, kind: WalkKind) {
+        let _ = self.0.send(Command::Offer {
+            peer,
+            collection,
+            kind,
+        });
+    }
+
     /// This connection closed; a replacement may already carry walks.
     pub(crate) fn closed(&self, link: Link) {
         let _ = self.0.send(Command::Closed { link });
@@ -1084,6 +1164,12 @@ impl WalksHandle {
 
 pub(crate) enum Command {
     Open {
+        peer: PeerId,
+        collection: CollectionHandle,
+        kind: WalkKind,
+    },
+    /// [`WalksHandle::offer`].
+    Offer {
         peer: PeerId,
         collection: CollectionHandle,
         kind: WalkKind,
@@ -1299,6 +1385,19 @@ where
                 collection,
                 kind,
             } => self.open(peer, collection, kind),
+            Command::Offer {
+                peer,
+                collection,
+                kind,
+            } => {
+                let held = self.connections.current(peer).is_some_and(|connection| {
+                    self.walks
+                        .holds(connection.link().id(), peer, collection, kind)
+                });
+                if !held {
+                    self.open(peer, collection, kind);
+                }
+            }
             Command::Closed { link } => {
                 let peer = link.peer();
                 self.running.retain(|(other, _, _), running| {
