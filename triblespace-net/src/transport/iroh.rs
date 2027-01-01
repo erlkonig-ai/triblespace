@@ -692,11 +692,12 @@ pub async fn bind_with_endpoint_and_mesh(
     bind_with_endpoint_mesh_and_protocols(ep, mesh_cfg, &[]).await
 }
 
-/// Like [`bind_with_endpoint_and_mesh`], also serving `protocols` (checked
-/// by [`check_served_protocols`] in [`bind_serving`]). They are registered
-/// before the node's own handlers, so even an unchecked list cannot displace
-/// pile sync, mesh or rendezvous.
-pub async fn bind_with_endpoint_mesh_and_protocols(
+/// Like [`bind_with_endpoint_and_mesh`], also serving `protocols`. Private:
+/// its only production caller is [`bind_serving`], which has already run
+/// [`check_served_protocols`]. Registering them first keeps pile sync's
+/// handler in place, but with the mesh off nothing else occupies the mesh
+/// and rendezvous names, so the check is what keeps those reserved.
+async fn bind_with_endpoint_mesh_and_protocols(
     ep: iroh::Endpoint,
     mesh_cfg: Option<&MeshPeerConfig>,
     protocols: &[ServedProtocol],
