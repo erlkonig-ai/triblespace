@@ -162,6 +162,29 @@ pub struct PeerConfig {
     pub mesh: Option<MeshPeerConfig>,
 }
 
+/// A protocol the node's endpoint serves beside pile sync, on its own ALPN.
+///
+/// The endpoint is the node's one identity on the network, so everything the
+/// node speaks over QUIC (a body's senses, say) can share it rather than bind
+/// a second endpoint under the same key. The transport verifies the peer's
+/// authenticated typed key exactly as it does for sync, then hands the
+/// established connection to `accept`, which owns it from there: admission of
+/// that peer, its streams, and its tasks. `accept` runs on the network
+/// runtime and must not block; spawn or send instead.
+#[derive(Clone)]
+pub struct ServedProtocol {
+    pub alpn: Vec<u8>,
+    pub accept: Arc<dyn Fn(iroh::endpoint::Connection) + Send + Sync>,
+}
+
+impl std::fmt::Debug for ServedProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServedProtocol")
+            .field("alpn", &String::from_utf8_lossy(&self.alpn))
+            .finish_non_exhaustive()
+    }
+}
+
 /// The key under which a pile's sync configuration and selection live.
 ///
 /// `Legacy` exists only as a bridge for the Ed25519 -> ML-DSA-44 cutover and
@@ -1213,9 +1236,23 @@ pub fn spawn<R>(
 where
     R: BlobStoreGet + Clone + Send + Sync + 'static,
 {
+    spawn_serving(identity, authority, config, daemon_addresses, Vec::new())
+}
+
+/// [`spawn`], with the endpoint also serving `protocols` beside pile sync.
+pub fn spawn_serving<R>(
+    identity: impl Into<iroh::Identity>,
+    authority: impl Into<SyncAuthority>,
+    config: PeerConfig,
+    daemon_addresses: Vec<SocketAddr>,
+    protocols: Vec<ServedProtocol>,
+) -> anyhow::Result<(NetSender<R>, NetReceiver, HostStarted)>
+where
+    R: BlobStoreGet + Clone + Send + Sync + 'static,
+{
     let identity = identity.into();
     let (sender, receiver, wiring) = wire(identity.endpoint_id(), authority);
-    let started = start(identity, config, daemon_addresses, wiring)?;
+    let started = start(identity, config, daemon_addresses, protocols, wiring)?;
     Ok((sender, receiver, started))
 }
 
@@ -1227,6 +1264,7 @@ pub(crate) fn start<R>(
     identity: iroh::Identity,
     config: PeerConfig,
     daemon_addresses: Vec<SocketAddr>,
+    protocols: Vec<ServedProtocol>,
     wiring: HostWiring<R>,
 ) -> anyhow::Result<HostStarted>
 where
@@ -1245,7 +1283,8 @@ where
                 }
             };
             runtime.block_on(async move {
-                let harness = match crate::transport::iroh::bind(identity, &config).await {
+                let bound = crate::transport::iroh::bind_serving(identity, &config, &protocols);
+                let harness = match bound.await {
                     Ok(harness) => harness,
                     Err(error) => {
                         let _ = startup_tx.send(Err(error));

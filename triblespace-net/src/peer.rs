@@ -39,7 +39,7 @@ use crate::landing::Land;
 use crate::protocol::RawHash;
 use crate::reconcile::{ReconcileStats, Reconciler, ReplicationMode};
 
-pub use crate::host::{MeshPeerConfig, PeerConfig};
+pub use crate::host::{MeshPeerConfig, PeerConfig, ServedProtocol};
 pub use iroh_mesh::{Invite as MeshInvite, Scope as MeshScope};
 
 mod snapshot;
@@ -569,14 +569,27 @@ where
     /// typed `identity` and whose pile is configured under `authority`.
     /// No team scope or connection proof exists.
     pub fn new(
-        mut store: S,
+        store: S,
         identity: impl Into<iroh::Identity>,
         authority: impl Into<host::SyncAuthority>,
         config: PeerConfig,
     ) -> Result<Self, PeerOpenError> {
+        Self::serving(store, identity, authority, config, Vec::new())
+    }
+
+    /// [`Peer::new`], with the node's endpoint also serving `protocols`
+    /// beside pile sync ([`ServedProtocol`]).
+    pub fn serving(
+        mut store: S,
+        identity: impl Into<iroh::Identity>,
+        authority: impl Into<host::SyncAuthority>,
+        config: PeerConfig,
+        protocols: Vec<ServedProtocol>,
+    ) -> Result<Self, PeerOpenError> {
         let daemon = daemon_addresses(&mut store, config.daemon);
-        let (sender, receiver, started) = host::spawn(identity, authority, config, daemon)
-            .map_err(PeerOpenError::HostStartup)?;
+        let (sender, receiver, started) =
+            host::spawn_serving(identity, authority, config, daemon, protocols)
+                .map_err(PeerOpenError::HostStartup)?;
         Ok(Self::assemble(
             store,
             sender,
@@ -613,7 +626,7 @@ where
                     Some(daemon_addresses(store.as_mut()?, config.daemon))
                 })
                 .unwrap_or_default();
-            host::start(identity, config, daemon, wiring)
+            host::start(identity, config, daemon, Vec::new(), wiring)
                 .map(Some)
                 .map_err(PeerOpenError::HostStartup)
         });

@@ -17,7 +17,7 @@ mod dnssd;
 mod mesh;
 
 use super::{Alpn, Conn, Harness, Incoming, PeerId, Transport};
-use crate::host::{MeshPeerConfig, PeerConfig};
+use crate::host::{MeshPeerConfig, PeerConfig, ServedProtocol};
 
 /// Capacity for the inbound-connection channel. Inbound connection forwarding
 /// fails closed when this queue is full so
@@ -521,6 +521,68 @@ async fn bind_n0_endpoint(
     Ok(ep)
 }
 
+/// The ALPNs the node itself speaks, which a [`ServedProtocol`] may not claim:
+/// pile sync, and the mesh and rendezvous handlers a mesh attaches.
+fn reserved_alpns() -> [&'static [u8]; 3] {
+    [
+        crate::protocol::PILE_SYNC_ALPN,
+        iroh_mesh::MESH_ALPN,
+        iroh_mesh::RENDEZVOUS_ALPN,
+    ]
+}
+
+/// Refuse a protocol list the router would silently rewrite: an empty ALPN,
+/// one the node speaks itself, or the same ALPN twice (a later registration
+/// replaces an earlier one).
+pub fn check_served_protocols(protocols: &[ServedProtocol]) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for protocol in protocols {
+        let alpn = protocol.alpn.as_slice();
+        anyhow::ensure!(!alpn.is_empty(), "a served protocol needs an ALPN");
+        anyhow::ensure!(
+            !reserved_alpns().contains(&alpn),
+            "ALPN {:?} is the node's own",
+            String::from_utf8_lossy(alpn)
+        );
+        anyhow::ensure!(
+            seen.insert(alpn),
+            "ALPN {:?} is served twice",
+            String::from_utf8_lossy(alpn)
+        );
+    }
+    Ok(())
+}
+
+/// Hands an established connection on a [`ServedProtocol`]'s ALPN to its
+/// owner, after the same identity check sync connections get.
+#[derive(Clone)]
+struct ServedHandler(ServedProtocol);
+
+impl std::fmt::Debug for ServedHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl iroh::protocol::ProtocolHandler for ServedHandler {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> Result<(), iroh::protocol::AcceptError> {
+        if !supported_peer(&connection) {
+            warn!(
+                peer = %connection.remote_id(),
+                alpn = %String::from_utf8_lossy(&self.0.alpn),
+                "refusing an unsupported identity"
+            );
+            connection.close(UNSUPPORTED_IDENTITY.into(), b"unsupported identity");
+            return Ok(());
+        }
+        (self.0.accept)(connection);
+        Ok(())
+    }
+}
+
 /// The rustls provider for every TLS session the sync endpoint makes: its
 /// QUIC connections and its relay HTTPS.
 ///
@@ -588,6 +650,16 @@ pub async fn bind(
     identity: impl Into<iroh::Identity>,
     config: &PeerConfig,
 ) -> anyhow::Result<Harness<IrohTransport>> {
+    bind_serving(identity, config, &[]).await
+}
+
+/// [`bind`], with the endpoint also serving `protocols` beside pile sync.
+pub async fn bind_serving(
+    identity: impl Into<iroh::Identity>,
+    config: &PeerConfig,
+    protocols: &[ServedProtocol],
+) -> anyhow::Result<Harness<IrohTransport>> {
+    check_served_protocols(protocols)?;
     let mut builder = n0_endpoint_builder(identity, &config.relays);
     if let Some(addr) = config.bind {
         // Exactly this socket: the default wildcard sockets are dropped.
@@ -597,7 +669,7 @@ pub async fn bind(
             .map_err(|error| anyhow::anyhow!("iroh bind address {addr}: {error}"))?;
     }
     let ep = bind_n0_endpoint(builder, &config.relays).await?;
-    Ok(bind_with_endpoint_and_mesh(ep, config.mesh.as_ref()).await)
+    Ok(bind_with_endpoint_mesh_and_protocols(ep, config.mesh.as_ref(), protocols).await)
 }
 
 /// Wire the protocol forwarder and router over an already-bound endpoint, then
@@ -617,9 +689,24 @@ pub async fn bind_with_endpoint_and_mesh(
     ep: iroh::Endpoint,
     mesh_cfg: Option<&MeshPeerConfig>,
 ) -> Harness<IrohTransport> {
+    bind_with_endpoint_mesh_and_protocols(ep, mesh_cfg, &[]).await
+}
+
+/// Like [`bind_with_endpoint_and_mesh`], also serving `protocols` (checked
+/// by [`check_served_protocols`] in [`bind_serving`]). They are registered
+/// before the node's own handlers, so even an unchecked list cannot displace
+/// pile sync, mesh or rendezvous.
+pub async fn bind_with_endpoint_mesh_and_protocols(
+    ep: iroh::Endpoint,
+    mesh_cfg: Option<&MeshPeerConfig>,
+    protocols: &[ServedProtocol],
+) -> Harness<IrohTransport> {
     use iroh::protocol::Router;
 
     let mut router_builder = Router::builder(ep.clone());
+    for protocol in protocols {
+        router_builder = router_builder.accept(&protocol.alpn, ServedHandler(protocol.clone()));
+    }
 
     // Protocol ALPNs forward into the harness channel; the host loop
     // dispatches them to the protocol handlers above the seam.
@@ -688,6 +775,87 @@ mod tests {
             .bind()
             .await
             .unwrap()
+    }
+
+    type Accepted = mpsc::UnboundedReceiver<iroh::endpoint::Connection>;
+
+    /// A [`ServedProtocol`] whose accepted connections arrive on a channel.
+    fn served(alpn: &[u8]) -> (ServedProtocol, Accepted) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let protocol = ServedProtocol {
+            alpn: alpn.to_vec(),
+            accept: Arc::new(move |connection| {
+                let _ = tx.send(connection);
+            }),
+        };
+        (protocol, rx)
+    }
+
+    #[test]
+    fn served_protocols_may_not_claim_the_nodes_own_alpns_or_repeat() {
+        let ok = [served(b"organ-live/1").0, served(b"other/1").0];
+        assert!(check_served_protocols(&ok).is_ok());
+        for alpn in reserved_alpns() {
+            assert!(check_served_protocols(&[served(alpn).0]).is_err());
+        }
+        assert!(check_served_protocols(&[served(b"").0]).is_err());
+        let twice = [served(b"organ-live/1").0, served(b"organ-live/1").0];
+        assert!(check_served_protocols(&twice).is_err());
+    }
+
+    /// The node's one endpoint serves another protocol beside sync: a
+    /// connection on that ALPN reaches its owner authenticated as the dialler,
+    /// while a sync connection on the same endpoint still reaches the host.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_served_protocol_shares_the_sync_endpoint() {
+        const ALPN: &[u8] = b"/triblespace/served-test/0";
+        let (protocol, mut accepted) = served(ALPN);
+        let mut listener =
+            bind_with_endpoint_mesh_and_protocols(loopback(0x71).await, None, &[protocol]).await;
+        let dialler = loopback(0x72).await;
+        let addr = EndpointAddr::from_parts(
+            listener.transport.endpoint().id(),
+            listener
+                .transport
+                .endpoint()
+                .bound_sockets()
+                .into_iter()
+                .map(TransportAddr::Ip),
+        );
+        let deadline = Duration::from_secs(10);
+
+        let served_conn = tokio::time::timeout(deadline, dialler.connect(addr.clone(), ALPN))
+            .await
+            .expect("dial within the deadline")
+            .expect("the served ALPN is offered");
+        let owned = tokio::time::timeout(deadline, accepted.recv())
+            .await
+            .expect("handed over within the deadline")
+            .expect("the owner received the connection");
+        assert_eq!(owned.remote_id(), dialler.id());
+        assert_eq!(owned.alpn(), ALPN);
+
+        let sync_conn = tokio::time::timeout(deadline, dialler.connect(addr, PILE_SYNC_ALPN))
+            .await
+            .expect("dial within the deadline")
+            .expect("sync is still offered");
+        let incoming = tokio::time::timeout(deadline, listener.incoming.recv())
+            .await
+            .expect("forwarded within the deadline")
+            .expect("the host received the sync connection");
+        assert_eq!(incoming.alpn, PILE_SYNC_ALPN);
+        assert_eq!(incoming.conn.0.remote_id(), dialler.id());
+        assert!(
+            accepted.try_recv().is_err(),
+            "sync never reaches the served owner"
+        );
+
+        served_conn.close(0u32.into(), b"done");
+        sync_conn.close(0u32.into(), b"done");
+        owned.close(0u32.into(), b"done");
+        incoming.conn.close(0, b"done");
+        dialler.close().await;
+        listener.transport.shutdown().await;
     }
 
     /// No relay given: relays are off, not n0's.
