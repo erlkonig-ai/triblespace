@@ -1844,3 +1844,117 @@ fn keyed_awaiting_tracks_claim_attach_merge_separately_and_prunes_reverse_by_blo
     assert!(index.keyed_collections_awaiting_blob(blob_s.raw).is_empty());
     assert_eq!(index.keyed_collections_awaiting_blob(blob_k.raw), vec![col_d]);
 }
+
+/// The support a reader attaches is kept by the fold rather than unioned
+/// over the frontier on every read, and the two are the same set: across
+/// random histories of commits by several writers, host merges over
+/// overlapping inputs (forks of one lattice), absorptions, merge results
+/// that are also commits, merges arriving before their inputs, merges no
+/// host signed, and leaves of a derived collection, in any arrival order,
+/// after every record. The kept support also shares its subtries with the
+/// previous observation's: comparing two supports walks what arrived.
+#[test]
+fn the_kept_support_is_the_union_over_the_frontier() {
+    let source = collection(0x51);
+    let target = collection(0x52);
+    let lineages = Lineages([(target, source)].into_iter().collect());
+    // A tiny deterministic generator: reproducible without a dependency.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let mut witnessed = [0usize; 4];
+    for history in 0..64 {
+        let mut records = Vec::new();
+        // Payloads written so far, per lattice: merges mostly join these.
+        let mut written: [Vec<CollectionData>; 2] = [Vec::new(), Vec::new()];
+        for _ in 0..(40 + next(80)) {
+            let pick = next(100);
+            let lattice = usize::from(next(4) == 0);
+            let into = [source, target][lattice];
+            records.push(match pick {
+                // Commits (or leaves, into the target) by three writers.
+                0..=54 => {
+                    let payload = data(1 + next(120) as u8);
+                    written[lattice].push(payload);
+                    if into == target {
+                        derive(
+                            1 + next(3) as u8,
+                            target,
+                            data(1 + next(120) as u8),
+                            payload,
+                        )
+                    } else {
+                        commit(1 + next(3) as u8, source, payload)
+                    }
+                }
+                // Merges of eight distinct payloads, mostly ones written
+                // before; the host's (key 1) are believed, key 2's are
+                // not. The result is one of the inputs (absorption), an
+                // existing payload (possibly closing a cycle) or a fresh
+                // node.
+                _ => {
+                    let pool = &written[lattice];
+                    let mut inputs = Vec::new();
+                    while inputs.len() < 8 {
+                        let payload = if pool.len() >= 16 && next(10) != 0 {
+                            pool[next(pool.len() as u64) as usize]
+                        } else {
+                            data(1 + next(120) as u8)
+                        };
+                        if !inputs.contains(&payload) {
+                            inputs.push(payload);
+                        }
+                    }
+                    let result = match next(4) {
+                        0 => inputs[next(8) as usize],
+                        1 => data(1 + next(120) as u8),
+                        _ => data(121 + next(120) as u8),
+                    };
+                    written[lattice].push(result);
+                    merge(if pick < 92 { 1 } else { 2 }, into, &inputs, result)
+                }
+            });
+        }
+        // Some histories arrive merges first.
+        if history % 4 == 0 {
+            records.sort_by_key(|record| !matches!(record, CollectionRecord::Merge(_)));
+        }
+        let mut index = hosted(1);
+        let mut previous: Option<CoverageSet> = None;
+        for record in &records {
+            index.apply(record, &lineages);
+            for c in [source, target] {
+                let coverage = index.published();
+                let (kept, unattested) = coverage.frontier_support(c);
+                let (unioned, missing) = coverage.union_over(c, coverage.frontier(c));
+                assert!(unattested.is_empty() && missing.is_empty());
+                assert_eq!(kept, unioned, "history {history}");
+                let frontier = coverage.frontier(c).count();
+                if frontier > kept.len() as usize / 2 {
+                    witnessed[0] += 1;
+                }
+                if frontier < kept.len() as usize {
+                    witnessed[1] += 1;
+                }
+                if coverage.has_blocked(c) {
+                    witnessed[2] += 1;
+                }
+            }
+            let (kept, _) = index.published().frontier_support(source);
+            if let Some(previous) = previous.replace(kept.clone()) {
+                // What arrived is exactly the difference, and nothing left.
+                assert!(previous.difference(&kept).is_empty());
+                if kept != previous {
+                    witnessed[3] += 1;
+                }
+            }
+        }
+    }
+    // The histories exercised what the law is about: frontiers of
+    // foundations, frontiers a merge shrank, blocked merges, and growth.
+    assert!(witnessed.iter().all(|count| *count > 50), "{witnessed:?}");
+}

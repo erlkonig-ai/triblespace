@@ -193,6 +193,19 @@ pub struct Coverage {
     /// supports by the same fold, so a read is a lookup and not a walk over
     /// the records that produced the lattice.
     frontiers: PATCH<32, IdentitySchema, FrontierSet>,
+    /// Per collection, the union of what its frontier covers, kept by the
+    /// same fold ([`Self::frontier_support`]). A driven node on the
+    /// frontier widens it by its row; a join's row contains its inputs'
+    /// rows, so a join that puts its result on widens it too and takes
+    /// nothing away. Only a join whose result stays off the frontier, which
+    /// needs another driven host join consuming that result, recomputes it
+    /// over the frontier. So a read is a lookup, not a union over every
+    /// frontier node (a reader that believes none of the writers' merges
+    /// has a frontier of every foundation), and the support grows by one
+    /// insert per foundation, sharing subtries with every earlier
+    /// observation: the supports of two snapshots differ by what arrived
+    /// between them, and so does the cost of comparing them.
+    supports: PATCH<32, IdentitySchema, CoverageSet>,
     /// Per collection, the believed merges that could not be driven yet
     /// because an input of the same collection has no support: a record that
     /// arrived ahead of its input. Keyed per join, not per result, so the
@@ -320,15 +333,21 @@ impl Coverage {
 
     /// The union of what the frontier of one collection covers: the support
     /// a reader attaching that frontier stands on, a set of that collection's
-    /// own foundations. Frontier nodes without a support cannot exist, so the
-    /// reported list is always empty; it is kept for symmetry with
+    /// own foundations: without a cycle of host joins, every foundation it
+    /// believes. Kept by the fold, so this is a constant-time clone however
+    /// long the frontier is. Frontier nodes without a support cannot exist,
+    /// so the reported list is always empty; it is kept for symmetry with
     /// [`Self::union_over`].
     pub fn frontier_support(
         &self,
         collection: CollectionHandle,
     ) -> (CoverageSet, Vec<CollectionData>) {
-        let nodes: Vec<_> = self.frontier(collection).collect();
-        self.union_over(collection, nodes)
+        let support = self
+            .supports
+            .get(&collection.raw)
+            .cloned()
+            .unwrap_or_default();
+        (support, Vec::new())
     }
 
     /// Whether any believed merge of this collection is still waiting for an
@@ -2593,11 +2612,53 @@ impl CoverageIndex {
         // not: a second route to a result that already has its support still
         // consumes that route's inputs.
         self.advance_frontier(collection, attestation);
+        self.support_frontier(collection, attestation);
         if grew {
             Driven::Grew
         } else {
             Driven::Unchanged
         }
+    }
+
+    /// Keep one collection's frontier support after `attestation` was
+    /// driven and the frontier moved for it ([`Coverage::supports`]).
+    fn support_frontier(&mut self, collection: CollectionHandle, attestation: Attestation) {
+        let result = attestation.result();
+        let on_frontier = self
+            .published
+            .frontiers
+            .get(&collection.raw)
+            .is_some_and(|frontier| frontier.get(&result.raw).is_some());
+        let support = if on_frontier {
+            let Some(row) = self.published.rows.get(&row_key(collection, result)) else {
+                return;
+            };
+            let mut support = self
+                .published
+                .supports
+                .get(&collection.raw)
+                .cloned()
+                .unwrap_or_default();
+            let before = support.clone();
+            support.union(row.clone());
+            if support == before {
+                return;
+            }
+            support
+        } else if matches!(attestation, Attestation::Join { .. }) {
+            // The inputs it consumed may have been what alone covered a
+            // foundation: another join consumes its result, or the host
+            // signed a cycle.
+            let nodes: Vec<_> = self.published.frontier(collection).collect();
+            self.published.union_over(collection, nodes).0
+        } else {
+            // A foundation a driven join consumed: that join is driven again
+            // for it, and widens the support through its result.
+            return;
+        };
+        self.published
+            .supports
+            .replace(&Entry::with_value(&collection.raw, support));
     }
 
     /// Move one collection's frontier for an attestation that has just been
